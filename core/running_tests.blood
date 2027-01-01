@@ -1,0 +1,134 @@
+namespace core
+
+priv fn proc_stat(dir: str, parent: u64, ticks: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/ns")?
+    std.sys.write_text("$dir/status", "Uid:\t1000\t1000\t1000\t1000\n")?
+    std.sys.write_text("$dir/stat", "123 (a ) name) S $parent 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 $ticks 23\n")?
+    std.sys.Fs.symlink("mnt:[8]", "$dir/ns/mnt")?
+}
+
+priv fn load_image(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(path)?
+    std.sys.Fs.symlink("/tools/Proton/files/bin/wine64", "$dir/exe")?
+    std.sys.Fs.symlink("/", "$dir/root")?
+    let windows = path.replace("/", "\\")
+    std.sys.write_text("$dir/cmdline", "Z:$windows\0")?
+    std.sys.write_text("$dir/maps", "140000000-140001000 r--p 00000000 00:24 ${info.inode}   $path\n")?
+    std.sys.write_text("$dir/environ", "STEAM_COMPAT_DATA_PATH=/sample\0")?
+}
+
+priv fn test_library() -> Library needs { std.sys.Fs } fails { std.sys.IoError } {
+    proc_stat("/proc/self", 1, 150)?
+    std.sys.Fs.make_dir_all("/tools/Proton/files/bin")?
+    std.sys.write_text("/tools/Proton/version", "123 experimental-11\n")?
+    std.sys.Fs.make_dir_all("/etc")?
+    std.sys.write_text("/etc/os-release", "ID=linux\n")?
+    std.sys.Fs.make_dir_all("/games/Pier One/bin")?
+    std.sys.write_text("/games/Pier One/bin/Game.exe", "fictional PE")?
+    Library {
+        steam: [SteamGame { app_id: 77, name: "Pier", install_dir: "/games/Pier One", build_id: "1" }],
+        local: [LocalGame { local_id: "pier", executable: "/games/Pier One/bin/Game.exe", available: true }],
+    }
+}
+
+test "process match excludes launch arguments, adjacent installs, helpers and a replaced executable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let library = test_library()?
+        let path = library.local[0].executable
+        std.sys.Fs.make_dir_all("/games/Pier One demo")?
+        std.sys.write_text("/games/Pier One demo/Game.exe", "demo")?
+        proc_stat("/proc/11", 1, 120)?
+        load_image("/proc/11", "/games/Pier One demo/Game.exe")?
+        proc_stat("/proc/12", 1, 135)?
+        load_image("/proc/12", path)?
+        std.sys.write_text("/proc/12/cmdline", "Launcher.exe\0$path\0")?
+        proc_stat("/proc/13", 1, 136)?
+        load_image("/proc/13", path)?
+        std.sys.write_text("/proc/13/cmdline", "services.exe\0")?
+        proc_stat("/proc/14", 1, 140)?
+        load_image("/proc/14", path)?
+        let target = GameTarget.Steam { app_id: 77, executable: "game.exe" }
+        let result = running_games("/home", library, target, 0)?
+        assert result.candidates.len() == 1 && result.candidates[0].pid == 14
+        assert result.candidates[0].route == "manual_proton"
+        assert result.candidates[0].launch_order == "game_first"
+        assert result.candidates[0].runtime_app_id.is_none()
+        std.sys.write_text("/games/update.exe", "new PE")?
+        std.sys.Fs.rename("/games/update.exe", path)?
+        assert running_games("/home", library, target, 0)?.candidates.is_empty()
+    }
+}
+
+test "selection requires the same PID and start ticks, including when two instances share a file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let library = test_library()?
+        for pid in 21u64..23 {
+            proc_stat("/proc/$pid", 1, 200 + pid)?
+            load_image("/proc/$pid", library.local[0].executable)?
+        }
+        let result = running_games("/home", library, .Local("pier"), 0)?
+        assert result.selection_required && result.candidates.len() == 2
+        assert !result.select(22, "221")
+        assert result.select(22, "222")
+        assert !result.selection_required && result.candidates.len() == 1
+        assert result.candidates[0].pid == 22 && result.candidates[0].launch_order == "trainer_first"
+        assert result.local_id == .Some("pier") && result.game_app_id.is_none()
+    }
+}
+
+test "steam launch tracks the game's app ID separately from runtime and configured tool" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let library = test_library()?
+        std.sys.Fs.make_dir_all("/home/.local/share/Steam/config")?
+        std.sys.write_text("/home/.local/share/Steam/config/config.vdf",
+            "InstallConfigStore { Software { Valve { Steam { CompatToolMapping { 77 { name preferred } } } } } }")?
+        std.sys.write_text("/etc/os-release", "ID=steamrt\nVERSION_ID=\"4\"\nBUILD_ID=\"4.1.2\"\n")?
+        proc_stat("/proc/35", 1, 125)?
+        std.sys.write_text("/proc/35/comm", "reaper\n")?
+        std.sys.Fs.symlink("/Steam/ubuntu12_32/reaper", "/proc/35/exe")?
+        std.sys.write_text("/proc/35/cmdline", "reaper\0SteamLaunch\0AppId=77\0--\0")?
+        proc_stat("/proc/36", 35, 150)?
+        load_image("/proc/36", library.local[0].executable)?
+        std.sys.write_text("/proc/36/environ", "SteamAppId=77\0STEAM_COMPAT_APP_ID=77\0")?
+        let target = GameTarget.Steam { app_id: 77, executable: "Game.exe" }
+        let result = running_games("/home", library, target, 0)?
+        assert result.game_app_id == .Some(77) && result.configured_tool == .Some("preferred")
+        assert result.candidates.len() == 1
+        let hit = result.candidates[0]
+        assert hit.route == "steam" && hit.launch_order == "unknown"
+        assert hit.proton_version == .Some("experimental-11")
+        assert hit.runtime_app_id == .Some(4183110) && hit.runtime_version == .Some("4.1.2")
+        std.sys.Fs.remove("/proc/35/comm")?
+        let unconfirmed = running_games("/home", library, target, 0)?
+        assert unconfirmed.candidates[0].route == "unknown"
+        std.sys.write_text("/proc/36/environ", "SteamAppId=4183110\0")?
+        assert running_games("/home", library, target, 0)?.candidates.is_empty()
+    }
+}
+
+test "runtime evidence comes from the game, and missing metadata stays unknown" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let library = test_library()?
+        proc_stat("/proc/38", 1, 10)?
+        std.sys.write_text("/proc/38/comm", "systemd\n")?
+        proc_stat("/proc/42", 38, 120)?
+        load_image("/proc/42", library.local[0].executable)?
+        std.sys.write_text("/etc/os-release", "ID=steamrt\nVERSION_ID=4\nBUILD_ID=4.3.2\n")?
+        let local = GameTarget.Local("pier")
+        let result = running_games("/home", library, local, 0)?
+        assert result.candidates[0].route == "manual_runtime"
+        assert result.candidates[0].runtime_version == .Some("4.3.2")
+        std.sys.Fs.remove("/etc/os-release")?
+        std.sys.Fs.remove("/tools/Proton/version")?
+        let unknown = running_games("/home", library, local, 0)?
+        assert unknown.candidates[0].route == "unknown"
+        assert unknown.candidates[0].proton_version.is_none()
+        assert unknown.candidates[0].runtime_version.is_none()
+        std.sys.Fs.remove("/proc/42/maps")?
+        let denied = running_games("/home", library, local, 0)?
+        assert denied.candidates.is_empty() && denied.warnings.len() == 1
+        std.sys.write_text("/proc/42/status", "Uid:\t2000\t2000\t2000\t2000\n")?
+        let foreign = running_games("/home", library, local, 0)?
+        assert foreign.candidates.is_empty() && foreign.warnings.is_empty()
+    }
+}

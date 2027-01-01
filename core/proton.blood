@@ -1,0 +1,142 @@
+namespace core
+
+@derive(Copy)
+priv struct ProcessTime {
+    parent: u64,
+    started: u64,
+}
+
+priv fn proc_text(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) ?? return .None
+    try bytes.to_str()
+}
+
+priv fn process_time(dir: str) -> Option<ProcessTime> needs { std.sys.Fs } {
+    let stat = proc_text("$dir/stat", 4096)?
+    // comm in field 2 can itself contain spaces and closing parentheses.
+    let tail = std.text.rsplit_once(stat, ") ") ?? return .None
+    let fields = std.text.split_whitespace(tail.after)
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" { return .None }
+    let parent = std.num.parse_u64(fields[1]) ?? return .None
+    let started = std.num.parse_u64(fields[19]) ?? return .None
+    .Some(ProcessTime { parent, started })
+}
+
+priv fn effective_uid(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let status = proc_text("$dir/status", 65536)?
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() >= 3 { return .Some(fields[2].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn wine_loader(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let loader = std.sys.Fs.read_link("$dir/exe") ?? return .None
+    let name = std.path.file_name(loader) ?? return .None
+    if name == "wine" || name == "wine64" || name == "wine-preloader" || name == "wine64-preloader" {
+        return .Some(loader)
+    }
+    .None
+}
+
+priv fn proton_version(loader: str) -> Option<str> needs { std.sys.Fs } {
+    let tools = std.text.rsplit_once(loader, "/files/") ?? return .None
+    let version = proc_text("${tools.before}/version", 4096)?
+    let parts = std.text.split_whitespace(version)
+    if parts.len() != 2 || (std.num.parse_u64(parts[0]) ?? 0) == 0 { return .None }
+    .Some(parts[1].clone())
+}
+
+priv fn setting(text: str, name: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("$name=") {
+            let value = line.strip_prefix("$name=") ?? return .None
+            let clean = std.text.trim_matches(value, "\"'")
+            if clean.is_empty() { return .None }
+            return .Some(clean)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum SteamSource { Unknown, Absent, Launcher(u64) }
+
+priv fn steam_launcher(parent: u64) -> SteamSource needs { std.sys.Fs } {
+    let pid = parent
+    while pid > 1 {
+        let dir = "/proc/$pid"
+        // A user service manager may adopt the game and deny access to exe.
+        // Only Steam's launcher needs executable and argument verification.
+        let .Some(name) = proc_text("$dir/comm", 256) else { return .Unknown }
+        if name.trim() == "reaper" {
+            let exe = std.sys.Fs.read_link("$dir/exe") ?? return .Unknown
+            if !exe.ends_with("/reaper") { return .Unknown }
+            let .Some(cmd) = proc_text("$dir/cmdline", 131072) else { return .Unknown }
+            let args = cmd.split("\0")
+            if args.len() < 3 || args[1] != "SteamLaunch" { return .Unknown }
+            let id = args[2].strip_prefix("AppId=") ?? return .Unknown
+            return .Launcher(std.num.parse_u64(id) ?? return .Unknown)
+        }
+        let .Some(info) = process_time(dir) else { return .Unknown }
+        if info.parent == pid { return .Unknown }
+        pid = info.parent
+    }
+    if pid == 1 { .Absent } else { .Unknown }
+}
+
+priv struct Launch {
+    route: str = "unknown",
+    proton: Option<str> = .None,
+    runtime: Option<str> = .None,
+    runtime_app_id: Option<u64> = .None,
+}
+
+// Look only at an already matched game's identity fields. Do not expose its
+// command line or environment in diagnostics.
+priv fn launch_for(dir: str, loader: str, parent: u64, app_id: Option<u64>)
+    -> Option<Launch> needs { std.sys.Fs } {
+    let launch = Launch { proton: proton_version(loader) }
+    let os = proc_text("$dir/root/etc/os-release", 65536)
+    let platform = setting(os ?? "", "ID")
+    if platform == .Some("steamrt") {
+        launch.runtime = setting(os ?? "", "BUILD_ID")
+        if setting(os ?? "", "VERSION_ID") == .Some("4") {
+            launch.runtime_app_id = .Some(4183110)
+        }
+    }
+    let steam = steam_launcher(parent)
+    if steam is .Launcher(id) && app_id.is_some() && app_id != .Some(id) { return .None }
+    let env = proc_text("$dir/environ", 2 * 1024 * 1024)
+    let steam_hint = false
+    let compat_data = false
+    if env is .Some(values) {
+        for item in std.text.split_views(values, "\0") {
+            if item.starts_with("STEAM_COMPAT_DATA_PATH=/") { compat_data = true }
+            if item.starts_with("SteamGameId=") && item != "SteamGameId=0" { steam_hint = true }
+            if !item.starts_with("SteamAppId=") && !item.starts_with("STEAM_COMPAT_APP_ID=") {
+                continue
+            }
+            let pair = std.text.split_once(item, "=") ?? return .None
+            if pair.after == "0" || pair.after.is_empty() { continue }
+            let id = std.num.parse_u64(pair.after) ?? return .None
+            if app_id.is_some() && app_id != .Some(id) { return .None }
+            steam_hint = true
+        }
+    }
+    if steam is .Launcher(_) {
+        launch.route = "steam"
+    } else if steam is .Absent && compat_data && !steam_hint && launch.proton.is_some() {
+        if platform == .Some("steamrt") {
+            launch.route = "manual_runtime"
+        } else if platform.is_some() {
+            let host = std.sys.Fs.read_link("/proc/self/ns/mnt") ?? return .Some(launch)
+            let guest = std.sys.Fs.read_link("$dir/ns/mnt") ?? return .Some(launch)
+            if host == guest { launch.route = "manual_proton" }
+        }
+    }
+    .Some(launch)
+}

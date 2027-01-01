@@ -234,3 +234,52 @@ pub fn manifest(text: str) -> Manifest fails { InvalidVdf } {
     }
     Manifest { app_id, name, install_dir, build_id }
 }
+
+priv fn unique_index(fields: [Field], key: str) -> Option<u64> fails { InvalidVdf } {
+    let found: Option<u64> = .None
+    for i in 0..fields.len() {
+        if !std.text.eq_ignore_ascii_case(fields[i].key, key) { continue }
+        if found.is_some() {
+            fail InvalidVdf { at: fields[i].at, message: "duplicate '$key'" }
+        }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn mapped_tool(fields: [Field], app_id: u64) -> Option<str> fails { InvalidVdf } {
+    let selected = unique_index(fields, "$app_id")?
+    // The global preference applies only when there is no per-game entry.
+    let index = match selected {
+        .Some(i) => i,
+        .None => {
+            let .Some(i) = unique_index(fields, "0")? else { return .None }
+            i
+        },
+    }
+    match fields[index].value {
+        .Text(_) => fail InvalidVdf { at: fields[index].at, message: "expected compatibility tool mapping object" },
+        .Object(entry) => {
+            let .Some(i) = unique_index(entry, "name")? else { return .None }
+            match entry[i].value {
+                .Object(_) => fail InvalidVdf { at: entry[i].at, message: "expected compatibility tool name string" },
+                .Text(name) => if name.trim().is_empty() { .None } else { .Some(name.clone()) },
+            }
+        },
+    }
+}
+
+priv fn find_tool_mapping(fields: [Field], keys: [str], app_id: u64) -> Option<str> fails { InvalidVdf } {
+    if keys.is_empty() { return mapped_tool(fields, app_id)? }
+    let .Some(i) = unique_index(fields, keys[0])? else { return .None }
+    match fields[i].value {
+        .Object(entries) => find_tool_mapping(entries, keys[1..keys.len()], app_id)?,
+        .Text(_) => fail InvalidVdf { at: fields[i].at, message: "expected compatibility configuration object" },
+    }
+}
+
+/// User preference from config.vdf. This identifies a configured candidate only.
+pub fn configured_tool(text: str, app_id: u64) -> Option<str> fails { InvalidVdf } {
+    let fields = root(text, "InstallConfigStore")?
+    find_tool_mapping(fields, ["Software", "Valve", "Steam", "CompatToolMapping"], app_id)?
+}

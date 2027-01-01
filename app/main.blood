@@ -1,6 +1,6 @@
 namespace bloodtrainer
 
-priv const USAGE: str = "bloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]"
+priv const USAGE: str = "bloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--wait SECONDS | --select PID START_TICKS] [--json]"
 
 @derive(std.Json)
 priv struct Response<T> {
@@ -49,7 +49,7 @@ priv fn display(move library: core.Library, json: bool)
 }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let json = args.contains("--json")
     let words = [arg.clone() for arg in args if arg != "--json"]
     if !json && words.len() == 1 && words[0] == "--help" {
@@ -58,14 +58,16 @@ priv fn run(args: Vec<str>) -> u8
     }
     let register = words.len() == 4 && words[1] == "--register"
     let unregister = words.len() == 3 && words[1] == "--unregister"
+    let running = words.len() >= 2 && words[1] == "--running"
     if words.is_empty() || words[0] != "games" || args.len() > words.len() + 1 ||
-        (words.len() != 1 && !register && !unregister) {
+        (words.len() != 1 && !register && !unregister && !running) {
         return error(json, 2, "arguments", USAGE)?
     }
     let home = std.sys.Env.var("HOME") ?? ""
     if !std.path.is_abs(home) { return error(json, 1, "HOME", "absolute home directory required")? }
     let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     let data = if std.path.is_abs(xdg) { xdg } else { std.path.join(home, ".local/share") }
+    if running { return show_running(home, data, words, json)? }
     try {
         if register {
             core.register(data, words[2], words[3])?
