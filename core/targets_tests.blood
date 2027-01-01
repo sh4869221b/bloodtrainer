@@ -1,0 +1,145 @@
+namespace core
+
+priv fn targets_fixture(targets: str) -> str {
+    "[[builds]]\nid = '1.0'\n[builds.targets]\n$targets\n"
+}
+
+priv fn target_failure(text: str) -> str fails { toml.Error } {
+    match try read_targets(toml.parse(text)?) {
+        .Err(error) => error.field.clone(),
+        .Ok(_) => "",
+    }
+}
+
+test "load independent target locations by build and check identity types within builds" {
+    let doc = toml.parse(r#"
+[[builds]]
+id = "v1"
+[builds.targets.counter]
+module = "Game.exe"
+offset = 4096
+type = "u64"
+access = "read"
+lifetime = "process"
+[builds.targets.health]
+module = "Game.exe"
+offset = 1024
+pointer_offsets = [12, -4]
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "counter"
+invalid_identities = ["0", "18446744073709551615"]
+
+[[builds]]
+id = "v2"
+[builds.targets.health]
+module = "Player.dll"
+offset = 8192
+pointer_offsets = [20]
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "counter"
+invalid_identities = ["4294967296"]
+[builds.targets.counter]
+module = "Game.exe"
+offset = 4096
+type = "u64"
+access = "read"
+lifetime = "process"
+"#)?
+    let builds = read_targets(doc)?
+    assert builds.len() == 2
+    let first = builds[0].targets.get("health")?
+    assert first.offset == 1024 && first.pointer_offsets.len() == 2
+    assert first.pointer_offsets[1] == -4
+    assert first.kind == .I32 && first.writable && first.lifetime == .Instance
+    assert first.invalid_identities[1].kind == .U64 && first.invalid_identities[1].bits == std.u64.MAX
+    let second = builds[1].targets.get("health")?
+    assert second.module == "Player.dll" && second.offset == 8192
+}
+
+test "reject malformed locations and unsupported lifetime combinations" {
+    let base = r#"module = "Game.exe", offset = 32, type = "i16", access = "read", lifetime = "process""#
+    assert target_failure(targets_fixture("upper-Case = {$base}"))? == "builds[0].targets.upper-Case"
+    assert target_failure(targets_fixture(r#"t = { module = "/game.exe", offset = 16, type = "i16", access = "read", lifetime = "process" }"#))? == "builds[0].targets.t.module"
+    assert target_failure(targets_fixture("t = {$base, pointer_offsets = [0]}"))? == "builds[0].targets.t.pointer_offsets"
+    assert target_failure(targets_fixture("t = {$base, pointer_offsets = []}"))? == "builds[0].targets.t.pointer_offsets"
+    assert target_failure(targets_fixture("t = {$base, pointer_offsets = [0.0]}"))? == "builds[0].targets.t.pointer_offsets[0]"
+    assert target_failure(targets_fixture("t = {$base, invalid_identities = [0]}"))? == "builds[0].targets.t.invalid_identities"
+    assert target_failure(targets_fixture("t = {$base, identity_target = 't'}"))? == "builds[0].targets.t.identity_target"
+    assert target_failure(targets_fixture("t = {$base, command = 'run'}"))? == "builds[0].targets.t.command"
+    assert target_failure(targets_fixture(r#"t = { module = "Game.exe", offset = -1, type = "i16", access = "read", lifetime = "process" }"#))? == "builds[0].targets.t.offset"
+    assert target_failure(targets_fixture(r#"t = { module = "Game.exe", offset = 16, type = "i16", access = "read_write", lifetime = "observation" }"#))? == "builds[0].targets.t.access"
+}
+
+test "require independent read-only integer identities with in-range invalid values" {
+    let base = r#"module = "Game.exe", offset = 32, type = "i16", access = "read_write", lifetime = "instance""#
+    assert target_failure(targets_fixture("t = {$base}"))? == "builds[0].targets.t.identity_target"
+    assert target_failure(targets_fixture("t = {$base, identity_target = 'missing'}"))? == "builds[0].targets.t.identity_target"
+    assert target_failure(targets_fixture("t = {$base, identity_target = 't'}"))? == "builds[0].targets.t.identity_target"
+    let identity = r#"identity = { module = "Game.exe", offset = 80, type = "u8", access = "read", lifetime = "process" }"#
+    assert target_failure(targets_fixture("t = {$base, identity_target = 'identity', invalid_identities = [256]}\n$identity"))? == "builds[0].targets.t.invalid_identities[0]"
+    let chained = "t = {$base, identity_target = 'identity'}\nidentity = {$base, identity_target = 't'}"
+    assert target_failure(targets_fixture(chained))? == "builds[0].targets.t.identity_target"
+    let floating = r#"identity = { module = "Game.exe", offset = 80, type = "f32", access = "read", lifetime = "observation" }"#
+    assert target_failure(targets_fixture("t = {$base, identity_target = 'identity'}\n$floating"))? == "builds[0].targets.t.identity_target"
+    let good = read_targets(toml.parse(targets_fixture("t = {$base, identity_target = 'identity', invalid_identities = [0, 255]}\n$identity"))?)?
+    assert good[0].targets.get("t")?.invalid_identities[1].bits == 255
+}
+
+test "reject incompatible meanings for a shared reference ID across builds" {
+    let first = r#"
+[[builds]]
+id = "v1"
+[builds.targets]
+t = { module = "Game.exe", offset = 12, type = "i32", access = "read_write", lifetime = "process" }
+"#
+    let second = r#"
+[[builds]]
+id = "v2"
+[builds.targets]
+t = { module = "Other.dll", offset = 48, type = "u32", access = "read_write", lifetime = "process" }
+"#
+    assert target_failure("$first$second")? == "builds[1].targets.t"
+}
+
+test "detect statically known overlaps without rejecting display-only aliases" {
+    let body = r#"
+a = { module = "Game.exe", offset = 10, type = "i32", access = "read_write", lifetime = "process" }
+b = { module = "game.EXE", offset = 12, type = "i16", access = "read_write", lifetime = "process" }
+c = { module = "Game.exe", offset = 14, type = "i32", access = "read_write", lifetime = "process" }
+read_alias = { module = "Game.exe", offset = 11, type = "i8", access = "read", lifetime = "process" }
+"#
+    let builds = read_targets(toml.parse(targets_fixture(body))?)?
+    let writes = Set.new<str>()
+    writes.insert("a")
+    writes.insert("c")
+    check_overlaps(builds.view_of(), writes)?
+    writes.insert("b")
+    let conflict = try check_overlaps(builds.view_of(), writes)
+    assert conflict is .Err(e) && e.field == "builds[0].targets.a" && e.message.contains("b")
+}
+
+test "detect same-chain indirect overlaps and identity range conflicts" {
+    let body = r#"
+identity = { module = "Game.exe", offset = 90, type = "u32", access = "read", lifetime = "observation" }
+a = { module = "Game.exe", offset = 32, pointer_offsets = [8, -3], type = "i32", access = "read_write", lifetime = "instance", identity_target = "identity" }
+b = { module = "Game.exe", offset = 32, pointer_offsets = [8, 0], type = "i32", access = "read_write", lifetime = "instance", identity_target = "identity" }
+c = { module = "Game.exe", offset = 32, pointer_offsets = [9, 0], type = "i32", access = "read_write", lifetime = "instance", identity_target = "identity" }
+d = { module = "Game.exe", offset = 93, type = "u8", access = "read_write", lifetime = "process" }
+"#
+    let builds = read_targets(toml.parse(targets_fixture(body))?)?
+    let writes = Set.new<str>()
+    writes.insert("a")
+    writes.insert("c")
+    check_overlaps(builds.view_of(), writes)?
+    writes.insert("d")
+    let identity = try check_overlaps(builds.view_of(), writes)
+    assert identity is .Err(e) && e.field == "builds[0].targets.d" && e.message.contains("identity")
+    writes.remove("d")
+    writes.insert("b")
+    let indirect = try check_overlaps(builds.view_of(), writes)
+    assert indirect is .Err(e) && e.field == "builds[0].targets.a"
+}

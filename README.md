@@ -1,6 +1,6 @@
 # BloodTrainer
 
-Linux 向けのゲームトレーナーです。現在は Steam のゲーム検出、ローカルゲームの登録、Proton で起動した本体の識別、起動環境の診断、定義の対応ビルドとの照合が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
+Linux 向けのゲームトレーナーです。現在は Steam のゲーム検出、ローカルゲームの登録、Proton で起動した本体の識別、起動環境の診断、ゲーム別定義の静的検証と対応ビルドの照合が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
 
 ## ビルド
 
@@ -48,6 +48,17 @@ blood --frozen build bloodtrainer.main -o ./bloodtrainer
 | `unknown` または JSON の `null` | 確認できない項目。起動時刻が同じ単位に収まる場合も順序は未確認 |
 
 Steam の `configured_tool` は設定上の候補です。`proton_version` は実際のローダーに対応する版、`runtime_version` は実行環境の版です。Runtime 4 の App ID `4183110` は `runtime_app_id` に表示します。候補の検出や選択だけでは、実行ビルドの互換性やメモリ操作の可否は確定しません。
+
+## ゲーム別定義を検証する
+
+```sh
+./bloodtrainer validate --file trainer.toml
+./bloodtrainer validate --project /path/to/project --json
+```
+
+`--file` では指定したファイル、`--project` では指定したディレクトリ直下の `trainer.toml` を読みます。ゲームの登録や起動は不要です。スキーマ第1版の必須項目、全ビルドの参照先、操作部品と値の型、範囲、刻み、固定・復元の設定を検証します。`u64` の値、上下限、刻みには引用符で囲んだ符号なし十進文字列を使ってください。
+
+成功すると終了コード 0 を返します。JSON の `data.static_valid` は `true`、`data.runtime` は `unverified` です。実際のゲーム上の位置や読み書きの可否は未確認です。定義が不正なら終了コード 2 で、ファイル名、項目、原因と、特定できた行・列を標準エラーに表示します。`--json` では同じ情報を `data` に入れて標準出力に返します。
 
 ## 定義の対応ビルドと照合する
 

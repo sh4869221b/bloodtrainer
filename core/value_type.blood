@@ -1,0 +1,25 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum ValueType { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64 }
+
+pub fn ValueType.width(kind: ValueType) -> u64 {
+    match kind {
+        .I8 | .U8 => 1,
+        .I16 | .U16 => 2,
+        .I32 | .U32 | .F32 => 4,
+        .I64 | .U64 | .F64 => 8,
+    }
+}
+
+pub fn ValueType.floating(kind: ValueType) -> bool { kind is .F32 | .F64 }
+
+/// Raw bits occupy the low bytes of bits, including two's-complement integers.
+@derive(Copy, Eq, Show)
+pub struct Scalar {
+    pub kind: ValueType,
+    pub bits: u64,
+}
+
+@derive(Show)
+pub struct InvalidNumber { pub message: str }

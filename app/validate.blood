@@ -1,0 +1,72 @@
+namespace bloodtrainer
+
+priv const DEFINITION_LIMIT: u64 = 16 * 1024 * 1024
+
+@derive(std.Json)
+priv struct Validation {
+    target: str,
+    definition_id: str,
+    name: str,
+    version: str,
+    builds: Vec<str>,
+    features: u64,
+    static_valid: bool,
+    runtime: str,
+}
+
+@derive(std.Json)
+priv struct DefinitionProblem {
+    target: str,
+    cause: str,
+    retryable: bool,
+    field: str,
+    line: Option<u64>,
+    column: Option<u64>,
+}
+
+priv fn file_error(json: bool, path: str, e: std.sys.IoError) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let code: u8 = match e.kind {
+        .NotFound => 3,
+        .Denied | .NotPermitted => 4,
+        _ => 1,
+    }
+    error(json, code, path, e.kind.message())?
+}
+
+priv fn definition_problem(json: bool, e: core.DefinitionError) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let data = DefinitionProblem {
+            target: e.file.clone(), cause: e.message.clone(), retryable: false,
+            field: e.field.clone(), line: e.line, column: e.column,
+        }
+        let response = Response { ok: false, code: 2u8, data, message: e.message.clone() }
+        std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
+    } else {
+        let position = if e.line is .Some(line) && e.column is .Some(col) { ":$line:$col" } else { "" }
+        std.sys.Stdio.eprintln("${std.json.encode(e.file)}$position: ${std.json.encode(e.field)}: ${e.message}")
+    }
+    2
+}
+
+priv fn validate(path: str, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_regular_bounded(path, DEFINITION_LIMIT) catch { e => return file_error(json, path, e)? }
+    let text = raw.to_str() ?? return error(json, 2, path, "definition must be UTF-8")?
+    let definition = core.parse_definition(text, path) catch { e => return definition_problem(json, e)? }
+    let v = definition.trainer.version
+    let version = "${v.major}.${v.minor}.${v.patch}"
+    let count = definition.features.len()
+    if json {
+        let data = Validation {
+            target: path.clone(), definition_id: definition.trainer.id, name: definition.trainer.name,
+            version, builds: definition.game.builds, features: count, static_valid: true, runtime: "unverified",
+        }
+        let response = Response { ok: true, code: 0u8, data, message: "" }
+        std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
+    } else {
+        std.sys.Stdio.write_out("Valid definition ${definition.trainer.id} $version   Builds ${definition.builds.len()}   Features $count\nRuntime unverified.\n")?
+    }
+    0
+}

@@ -1,0 +1,111 @@
+namespace core
+
+@derive(Show, std.Json)
+pub struct DefinitionError {
+    pub file: str,
+    pub field: str,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    pub message: str,
+}
+
+@derive(Copy)
+priv struct FieldLocation {
+    key: u64,
+    value: toml.Span,
+}
+
+// The TOML value tree has already rounded floats to binary64. Keep source
+// spans for decimal inputs and diagnostics, including inline and dotted keys.
+priv struct DefinitionSource {
+    text: str,
+    fields: Map<str, FieldLocation>,
+}
+
+priv fn key_path(base: str, keys: [toml.KeySegment]) -> str {
+    let path = base.clone()
+    for key in keys { path = field_path(path, key.name) }
+    path
+}
+
+priv fn index_field(mut fields: Map<str, FieldLocation>, path: str, at: u64, span: toml.Span, value: toml.CstValue) {
+    fields.insert(path.clone(), FieldLocation { key: at, value: span })
+    match value {
+        .Scalar { .. } => (),
+        .Array { arr } => {
+            for i in 0..arr.items.len() {
+                let item = arr.items[i]
+                index_field(mut fields, "$path[$i]", item.value_span.start, item.value_span, item.value)
+            }
+        },
+        .InlineTable { table } => {
+            for entry in table.entries {
+                index_field(mut fields, key_path(path, entry.keys), entry.key_span.start, entry.value_span, entry.value)
+            }
+        },
+    }
+}
+
+priv fn definition_source(text: str) -> DefinitionSource fails { toml.Error } {
+    let cst = toml.parse_cst_bytes_with(text, .V1_1)?
+    let fields = Map.new<str, FieldLocation>()
+    for section in cst.sections {
+        let path: str = ""
+        for part in section.addr {
+            path = field_path(path, part.key)
+            if part.aot_index is .Some(i) { path.push("[$i]") }
+        }
+        if !path.is_empty() {
+            let header = section.header_line_span
+            fields.insert(path.clone(), FieldLocation { key: header.start, value: header })
+        }
+        for item in section.items {
+            if item is .Entry { entry } {
+                index_field(mut fields, key_path(path, entry.keys), entry.key_span.start, entry.value_span, entry.value)
+            }
+        }
+    }
+    DefinitionSource { text: text.clone(), fields }
+}
+
+priv fn decimal_text(source: DefinitionSource, field: str) -> str fails { FieldError } {
+    let location = source.fields.lookup(field) ?? fail FieldError {
+        field: field.clone(), message: "supply the original decimal value",
+    }
+    let span = location.value
+    source.text[span.start..span.end].clone().replace("_", "")
+}
+
+// A syntax error can precede construction of the TOML tree. Report a bare key
+// when the offending line contains one, without guessing a containing table.
+priv fn syntax_field(text: str, line: u64) -> str {
+    let n = 0u64
+    for row in text.lines() {
+        n += 1
+        if n != line { continue }
+        let pair = std.text.split_once(row, "=") ?? break
+        let key = pair.before.trim()
+        if (try validate_id(key)) is .Err(_) { break }
+        return key.clone()
+    }
+    "TOML"
+}
+
+priv fn field_diagnostic(source: DefinitionSource, file: str, move error: FieldError) -> DefinitionError {
+    let path = error.field.clone()
+    let line: Option<u64> = .None
+    let column: Option<u64> = .None
+    // For a missing value point at the nearest containing table.
+    while !path.is_empty() {
+        if source.fields.lookup(path) is .Some(location) {
+            let prefix = source.text[0..location.key]
+            let after_newline = if (try std.text.rfind(prefix, "\n")) is .Ok(pos) { pos + 1 } else { 0u64 }
+            line = .Some(prefix.count("\n") + 1)
+            column = .Some(std.text.char_count(prefix[after_newline..prefix.len()]) + 1)
+            break
+        }
+        let parent = std.text.rsplit_once(path, ".") ?? break
+        path = parent.before
+    }
+    DefinitionError { file: file.clone(), field: error.field, line, column, message: error.message }
+}

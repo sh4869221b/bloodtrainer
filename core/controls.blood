@@ -1,0 +1,162 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub min: Scalar,
+    pub max: Scalar,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FreezeMode { Current, Custom, Preset(Scalar) }
+
+pub struct NumberControl {
+    pub limits: Limits,
+    pub step: Scalar,
+    pub last: u64,
+    pub initial: Option<Scalar> = .None,
+    pub freeze_modes: Vec<FreezeMode> = [],
+    priv grid: Option<core.decimal.Grid> = .None,
+}
+
+pub fn NumberControl.at(control: NumberControl, index: u64) -> Scalar fails { InvalidNumber } {
+    if index > control.last { fail InvalidNumber { message: "step index outside range" } }
+    let min = control.limits.min
+    if control.grid is .Some(grid) {
+        let bits = grid.at(index) catch { e => fail InvalidNumber { message: e.message } }
+        return Scalar { kind: min.kind, bits }
+    }
+    integer_from_rank(min.kind, min.integer_rank() + index * control.step.bits)?
+}
+
+pub struct Choice {
+    pub name: str,
+    pub value: Scalar,
+}
+
+pub enum Control {
+    Display,
+    Number(NumberControl),
+    Slider(NumberControl),
+    Toggle { on: Scalar, off: Scalar },
+    Freeze(Scalar),
+    Select(Vec<Choice>),
+    Button(Scalar),
+}
+
+priv fn literal(source: DefinitionSource, table: toml.Value, path: str, key: str, kind: ValueType)
+    -> Scalar fails { FieldError } {
+    let field = field_path(path, key)
+    let value = table.get(key) ?? fail FieldError { field: field.clone(), message: "supply the required numeric value" }
+    if !kind.floating() { return integer_literal(kind, value, field)? }
+    if !(value is .Int { .. } | .Float { .. }) {
+        fail FieldError { field, message: "use a finite decimal number" }
+    }
+    let text = decimal_text(source, field)?
+    let bits = core.decimal.bits(text, kind == .F32) catch { e => fail FieldError { field, message: e.message } }
+    Scalar { kind, bits }
+}
+
+priv fn limits(source: DefinitionSource, table: toml.Value, path: str, kind: ValueType, lo: str, hi: str)
+    -> Limits fails { FieldError } {
+    let min = literal(source, table, path, lo, kind)?
+    let max = literal(source, table, path, hi, kind)?
+    let reversed = if kind.floating() {
+        let a = decimal_text(source, "$path.$lo")?
+        let b = decimal_text(source, "$path.$hi")?
+        let order = core.decimal.compare(a, b) catch { e => fail FieldError { field: "$path.$hi", message: e.message } }
+        order == .Greater
+    } else {
+        min.integer_rank() > max.integer_rank()
+    }
+    if reversed { fail FieldError { field: "$path.$hi", message: "choose a maximum at least as large as $lo" } }
+    Limits { min, max }
+}
+
+priv fn input_value(control: NumberControl, source: DefinitionSource, table: toml.Value, path: str, key: str)
+    -> Scalar fails { FieldError } {
+    let value = literal(source, table, path, key, control.step.kind)?
+    let field = "$path.$key"
+    let valid = if control.grid is .Some(grid) {
+        let text = decimal_text(source, field)?
+        grid.contains(text) catch { e => fail FieldError { field: field.clone(), message: e.message } }
+    } else {
+        let rank = value.integer_rank()
+        let base = control.limits.min.integer_rank()
+        rank >= base && rank <= control.limits.max.integer_rank() && (rank - base) % control.step.bits == 0
+    }
+    if !valid { fail FieldError { field, message: "choose a value between min and max on a step starting at min" } }
+    value
+}
+
+priv fn number_control(source: DefinitionSource, table: toml.Value, path: str, kind: ValueType)
+    -> NumberControl fails { FieldError } {
+    let range = limits(source, table, path, kind, "min", "max")?
+    let step = literal(source, table, path, "step", kind)?
+    let control = NumberControl { limits: range, step, last: 0 }
+    if kind.floating() {
+        let min = decimal_text(source, "$path.min")?
+        let max = decimal_text(source, "$path.max")?
+        let increment = decimal_text(source, "$path.step")?
+        let grid = core.decimal.grid(min, max, increment, kind == .F32) catch { e =>
+            fail FieldError { field: "$path.step", message: e.message }
+        }
+        control.last = grid.last
+        control.grid = .Some(grid)
+    } else {
+        let zero = Scalar { kind, bits: 0 }
+        if step.integer_rank() <= zero.integer_rank() {
+            fail FieldError { field: "$path.step", message: "use a positive integer step" }
+        }
+        let span = range.max.integer_rank() - range.min.integer_rank()
+        if span % step.bits != 0 {
+            fail FieldError { field: "$path.step", message: "choose a step that reaches max from min" }
+        }
+        control.last = span / step.bits
+    }
+    if table.get("default").is_some() {
+        control.initial = .Some(input_value(control, source, table, path, "default")?)
+    }
+    let seen = Set.new<str>()
+    if table.get("freeze_modes") is .Some(modes) {
+        let .Array { items } = modes else {
+            fail FieldError { field: "$path.freeze_modes", message: "use an array of freeze modes" }
+        }
+        for i in 0..items.len() {
+            let field = "$path.freeze_modes[$i]"
+            let .Str { v } = items[i] else { fail FieldError { field, message: "use a string for each mode" } }
+            if !seen.insert(v.clone()) { fail FieldError { field, message: "remove the duplicate freeze mode" } }
+            let mode = match v {
+                "current" => FreezeMode.Current,
+                "custom" => FreezeMode.Custom,
+                "preset" => FreezeMode.Preset(input_value(control, source, table, path, "freeze_value")?),
+                _ => fail FieldError { field, message: "use current, custom or preset" },
+            }
+            control.freeze_modes.push(mode)
+        }
+    }
+    if !seen.contains("preset") && table.get("freeze_value").is_some() {
+        fail FieldError { field: "$path.freeze_value", message: "add the preset mode or remove freeze_value" }
+    }
+    control
+}
+
+priv fn choices(source: DefinitionSource, table: toml.Value, path: str, kind: ValueType)
+    -> Vec<Choice> fails { FieldError } {
+    let items = table.get_array("options") ?? fail FieldError { field: "$path.options", message: "supply an array of options" }
+    if items.is_empty() { fail FieldError { field: "$path.options", message: "add at least one option" } }
+    let options: Vec<Choice> = []
+    let seen = Set.new<u64>()
+    for i in 0..items.len() {
+        let field = "$path.options[$i]"
+        allowed_fields(items[i], field, ["name", "value"])?
+        let name = required_string(items[i], field, "name")?
+        let value = literal(source, items[i], field, "value", kind)?
+        // Both signs of floating-point zero denote the same choice.
+        let key = if value.number_equal(Scalar { kind, bits: 0 }) { 0u64 } else { value.bits }
+        if !seen.insert(key) {
+            fail FieldError { field: "$field.value", message: "choose a value distinct after conversion to $kind" }
+        }
+        options.push(Choice { name, value })
+    }
+    options
+}

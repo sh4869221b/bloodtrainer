@@ -1,0 +1,127 @@
+namespace core
+
+test "decimal integer input covers all target boundaries without floating point" {
+    let cases: Vec<(ValueType, str, str, str, str)> = [
+        (.I8, "-128", "127", "-129", "128"),
+        (.I16, "-32768", "32767", "-32769", "32768"),
+        (.I32, "-2147483648", "2147483647", "-2147483649", "2147483648"),
+        (.I64, "-9223372036854775808", "9223372036854775807", "-9223372036854775809", "9223372036854775808"),
+        (.U8, "0", "255", "-1", "256"),
+        (.U16, "0", "65535", "-1", "65536"),
+        (.U32, "0", "4294967295", "-1", "4294967296"),
+        (.U64, "0", "18446744073709551615", "-1", "18446744073709551616"),
+    ]
+    for item in cases {
+        let (kind, lo, hi, too_low, too_high) = item
+        let minimum = integer_value(kind, lo)?
+        let maximum = integer_value(kind, hi)?
+        assert minimum.integer_rank() == 0
+        assert maximum.integer_rank() == std.u64.MAX >> (64 - kind.width() * 8)
+        assert integer_from_rank(kind, maximum.integer_rank())? == maximum
+        assert integer_from_rank(kind, minimum.integer_rank())? == minimum
+        assert (try integer_value(kind, too_low)) is .Err(_)
+        assert (try integer_value(kind, too_high)) is .Err(_)
+        for rejected in ["", "+", "-", "1.0", "1e2", " 1", "1 ", "1_000", "0xff"] {
+            assert (try integer_value(kind, rejected)) is .Err(_)
+        }
+        for value in [minimum, maximum] {
+            assert observe(kind, value.encode_le()) == .Ok(value)
+            let json = value.observation().to_json()?
+            let loaded = std.json.Value.parse(json.encode())?
+            assert observation_from_json(kind, loaded)? == .Ok(value)
+        }
+    }
+    assert integer_value(.I64, "+42")?.integer_rank() == 9223372036854775850u64
+    assert (try integer_value(.U64, "+42")) is .Err(_)
+}
+
+test "little-endian bytes encode integer and floating observations and preserve negative zero" {
+    let value = integer_value(.I16, "-256")?
+    assert value.encode_le() == [0, 255]
+    let value = integer_value(.U32, "305419896")?
+    assert value.encode_le() == [0x78, 0x56, 0x34, 0x12]
+    assert observe(.I64, [0xff, 0xff]) == .Missing
+    assert observe(.U8, [0, 0]) == .Missing
+    let cases = [
+        Scalar { kind: .F32, bits: 0x3dcccccd },
+        Scalar { kind: .F32, bits: 0x80000000 },
+        Scalar { kind: .F32, bits: 0x7f7fffff },
+        Scalar { kind: .F32, bits: 1 },
+        Scalar { kind: .F64, bits: 0x3fb999999999999a },
+        Scalar { kind: .F64, bits: 0x8000000000000000 },
+        Scalar { kind: .F64, bits: 0x7fefffffffffffff },
+        Scalar { kind: .F64, bits: 1 },
+    ]
+    for value in cases {
+        assert observe(value.kind, value.encode_le()) == .Ok(value)
+        let json = std.json.Value.parse(value.observation().to_json()?.encode())?
+        assert observation_from_json(value.kind, json)? == .Ok(value)
+    }
+    let positive_zero = Scalar { kind: .F32, bits: 0 }
+    let negative_zero = Scalar { kind: .F32, bits: 0x80000000 }
+    assert positive_zero.number_equal(negative_zero)
+}
+
+test "JSON integer encoding uses exact strings at 64 bit width and rejects exponent syntax" {
+    let signed = integer_value(.I64, "-9223372036854775808")?
+    let unsigned = integer_value(.U64, "18446744073709551615")?
+    assert signed.to_json_value()?.encode() == "\"-9223372036854775808\""
+    assert unsigned.to_json_value()?.encode() == "\"18446744073709551615\""
+    assert integer_value(.U32, "4294967295")?.to_json_value()?.encode() == "4294967295"
+    assert integer_value(.I32, "-2147483648")?.to_json_value()?.encode() == "-2147483648"
+    for kind in [ValueType.I64, ValueType.U64] {
+        assert (try scalar_from_json(kind, std.json.Value.parse("42")?)) is .Err(_)
+        assert (try scalar_from_json(kind, std.json.Value.parse("\"1e2\"")?)) is .Err(_)
+    }
+    assert (try scalar_from_json(.I8, std.json.Value.parse("127.0")?)) is .Err(_)
+    assert (try scalar_from_json(.U32, std.json.Value.parse("1e2")?)) is .Err(_)
+}
+
+test "incomplete and nonfinite observations preserve categories without numeric data" {
+    let cases = [
+        (Scalar { kind: .F32, bits: 0x7f800000 }, NonfiniteKind.PositiveInfinity),
+        (Scalar { kind: .F32, bits: 0xff800000 }, NonfiniteKind.NegativeInfinity),
+        (Scalar { kind: .F32, bits: 0x7fc00000 }, NonfiniteKind.NaN),
+        (Scalar { kind: .F64, bits: 0x7ff0000000000000 }, NonfiniteKind.PositiveInfinity),
+        (Scalar { kind: .F64, bits: 0xfff0000000000000 }, NonfiniteKind.NegativeInfinity),
+        (Scalar { kind: .F64, bits: 0x7ff8000000000000 }, NonfiniteKind.NaN),
+    ]
+    for (value, kind) in cases {
+        assert observe(value.kind, value.encode_le()) == .Nonfinite(kind)
+        assert !value.number_equal(value)
+        assert (try value.to_json_value()) is .Err(_)
+        let json = value.observation().to_json()?
+        assert !json.get_view("value").is_some()
+        assert observation_from_json(value.kind, std.json.Value.parse(json.encode())?)? == .Nonfinite(kind)
+    }
+    let missing = Observation.Missing
+    assert missing.to_json()?.encode() == "{\"state\":\"missing\"}"
+    assert observation_from_json(.U64, missing.to_json()?)? == .Missing
+    assert (try observation_from_json(.U64, std.json.Value.parse("{\"state\":\"nonfinite\",\"kind\":\"nan\"}")?)) is .Err(_)
+}
+
+test "differences span the entire signed and unsigned integer ranges" {
+    for kind in [ValueType.I64, ValueType.U64] {
+        let lo = integer_from_rank(kind, 0)?.observation()
+        let hi = integer_from_rank(kind, std.u64.MAX)?.observation()
+        assert difference(lo, hi)?.to_json().encode() == "{\"state\":\"ok\",\"value\":\"18446744073709551615\"}"
+        assert difference(hi, lo)?.to_json().encode() == "{\"state\":\"ok\",\"value\":\"-18446744073709551615\"}"
+        assert difference(lo, lo)?.to_json().encode() == "{\"state\":\"ok\",\"value\":\"0\"}"
+    }
+}
+
+test "float difference uses f64 and distinguishes overflow from missing and nonfinite" {
+    let largest = Scalar { kind: .F64, bits: 0x7fefffffffffffff }.observation()
+    let smallest = Scalar { kind: .F64, bits: 0xffefffffffffffff }.observation()
+    assert difference(smallest, largest)? is .Overflow(.Increase)
+    assert difference(largest, smallest)? is .Overflow(.Decrease)
+    let overflow = difference(smallest, largest)?.to_json()
+    assert overflow.encode() == "{\"state\":\"overflow\",\"direction\":\"increase\"}"
+    let from = Scalar { kind: .F32, bits: 0xff7fffff }.observation()
+    let to = Scalar { kind: .F32, bits: 0x7f7fffff }.observation()
+    let .Float(delta) = difference(from, to)? else { assert false; return }
+    assert std.f64.is_finite(delta) && delta > std.f32.from_bits(0x7f7fffff).to_f64()
+    assert difference(.Missing, .Nonfinite(.NaN))? is .Missing
+    assert difference(.Nonfinite(.NaN), largest)? is .Nonfinite
+    assert difference(.Nonfinite(.PositiveInfinity), .Nonfinite(.PositiveInfinity))? is .Nonfinite
+}

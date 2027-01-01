@@ -1,0 +1,76 @@
+namespace core
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Version { pub major: u64, pub minor: u64, pub patch: u64 }
+
+pub struct Trainer {
+    pub id: str,
+    pub name: str,
+    pub author: str,
+    pub license: str,
+    pub language: str,
+    pub version: Version,
+}
+
+pub struct Definition {
+    pub trainer: Trainer,
+    pub game: BuildFields,
+    pub builds: Vec<Build>,
+    pub features: Vec<Feature>,
+}
+
+priv fn release_version(text: str) -> Version fails { FieldError } {
+    let invalid = FieldError { field: "trainer.version", message: "use three nonnegative integers such as 1.0.0" }
+    let parts = text.split(".")
+    if parts.len() != 3 { fail invalid }
+    let numbers = [0u64, 0u64, 0u64]
+    for i in 0..3 {
+        for j in 0..parts[i].len() {
+            if !std.text.is_ascii_digit(parts[i].byte(j)) { fail invalid }
+        }
+        numbers[i] = std.num.parse_u64(parts[i]) ?? fail invalid
+    }
+    Version { major: numbers[0], minor: numbers[1], patch: numbers[2] }
+}
+
+priv fn read_trainer(document: toml.Value) -> Trainer fails { FieldError } {
+    let table = document.get_table("trainer") ?? fail FieldError { field: "trainer", message: "add a [trainer] table" }
+    allowed_fields(table, "trainer", ["id", "name", "author", "license", "language", "version"])?
+    let id = required_string(table, "trainer", "id")?
+    check_id(id, "trainer.id")?
+    Trainer {
+        id,
+        name: required_string(table, "trainer", "name")?,
+        author: required_string(table, "trainer", "author")?,
+        license: required_string(table, "trainer", "license")?,
+        language: required_string(table, "trainer", "language")?,
+        version: release_version(required_string(table, "trainer", "version")?)?,
+    }
+}
+
+priv fn read_definition(source: DefinitionSource, document: toml.Value) -> Definition fails { FieldError } {
+    allowed_fields(document, "", ["schema_version", "trainer", "game", "builds", "features"])?
+    let game = build_fields(document)?
+    if document.get_table("game") is .Some(table) {
+        allowed_fields(table, "game", ["source", "executable", "steam_app_id", "local_id", "offline_only"])?
+    }
+    let trainer = read_trainer(document)?
+    let builds = read_targets(document)?
+    let features = read_features(source, document, builds)?
+    Definition { trainer, game, builds, features }
+}
+
+/// Static validation does not inspect the host, a running game or its memory.
+pub fn parse_definition(text: str, file: str) -> Definition fails { DefinitionError } {
+    try {
+        let document = toml.parse(text)?
+        let source = definition_source(text)?
+        read_definition(source, document) catch { e => fail field_diagnostic(source, file, move e) }
+    } catch {
+        toml.Error { line, col, msg, .. } => fail DefinitionError {
+            file: file.clone(), field: syntax_field(text, line), line: .Some(line), column: .Some(col),
+            message: if msg == "duplicate key" { "remove the duplicate key" } else { msg },
+        },
+        _ => ?,
+    }
+}

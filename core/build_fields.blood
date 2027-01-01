@@ -21,55 +21,66 @@ priv fn positive_build_id(id: [u8]) -> bool {
     positive
 }
 
-/// Read only the game identification and build declarations needed for compatibility.
+/// Compatibility diagnostics can also inspect an incomplete definition.
 pub fn read_build_fields(text: str) -> BuildFields fails { InvalidBuildFields } {
     let document = toml.parse(text) catch { e =>
         fail InvalidBuildFields { message: "TOML at ${e.line}:${e.col}: ${e.msg}" }
     }
+    build_fields(document) catch { e =>
+        fail InvalidBuildFields { message: "${e.field}: ${e.message}" }
+    }
+}
+
+priv fn build_fields(document: toml.Value) -> BuildFields fails { FieldError } {
     if document.get_int("schema_version") != .Some(1) {
-        fail InvalidBuildFields { message: "schema_version must be 1" }
+        fail FieldError { field: "schema_version", message: "use schema version 1" }
     }
-    let game = document.get_table("game") ?? fail InvalidBuildFields { message: "game table is required" }
-    let source = game.get_str("source") ?? fail InvalidBuildFields { message: "game.source is required" }
+    let game = document.get_table("game") ?? fail FieldError { field: "game", message: "add a [game] table" }
+    let source = required_string(game, "game", "source")?
     if game.get_bool("offline_only") != .Some(true) {
-        fail InvalidBuildFields { message: "game.offline_only must be true" }
+        fail FieldError { field: "game.offline_only", message: "set offline_only to true" }
     }
-    let executable = game.get_str("executable") ?? fail InvalidBuildFields { message: "game.executable is required" }
-    if executable.trim().is_empty() || executable == "." || executable == ".." ||
-        executable.contains("/") || executable.contains("\\") || executable.contains(":") ||
-        executable.contains("\0") {
-        fail InvalidBuildFields { message: "game.executable must be a file name" }
+    let executable = required_string(game, "game", "executable")?
+    if executable == "." || executable == ".." || executable.contains("/") ||
+        executable.contains("\\") || executable.contains(":") {
+        fail FieldError { field: "game.executable", message: "use a file name without a path" }
     }
     let result = BuildFields { executable, builds: [] }
     match source {
         "steam" => {
-            let app_id = game.get_int("steam_app_id") ?? fail InvalidBuildFields { message: "game.steam_app_id is required" }
-            if app_id <= 0 || app_id > 4294967295 || game.get("local_id").is_some() {
-                fail InvalidBuildFields { message: "Steam games require only a valid positive game.steam_app_id" }
+            let app_id = game.get_int("steam_app_id") ?? 0
+            if app_id <= 0 || app_id > 4294967295 {
+                fail FieldError { field: "game.steam_app_id", message: "use a positive 32-bit Steam app ID" }
+            }
+            if game.get("local_id").is_some() {
+                fail FieldError { field: "game.local_id", message: "remove local_id for a Steam game" }
             }
             result.steam_app_id = .Some(app_id.to_u64())
         },
         "local" => {
-            let id = game.get_str("local_id") ?? fail InvalidBuildFields { message: "game.local_id is required" }
-            validate_id(id) catch { _ => fail InvalidBuildFields { message: "invalid game.local_id" } }
+            let id = required_string(game, "game", "local_id")?
+            check_id(id, "game.local_id")?
             if game.get("steam_app_id").is_some() {
-                fail InvalidBuildFields { message: "local games may only specify game.local_id" }
+                fail FieldError { field: "game.steam_app_id", message: "remove steam_app_id for a local game" }
             }
             result.local_id = .Some(id)
         },
-        _ => fail InvalidBuildFields { message: "game.source must be steam or local" },
+        _ => fail FieldError { field: "game.source", message: "use steam or local" },
     }
-    let declarations = document.get_array("builds") ?? fail InvalidBuildFields { message: "builds array is required" }
+    let declarations = document.get_array("builds") ?? fail FieldError { field: "builds", message: "supply [[builds]]" }
     if declarations.is_empty() {
-        fail InvalidBuildFields { message: "at least one build is required" }
+        fail FieldError { field: "builds", message: "supply at least one build" }
     }
     let seen = Set.new<str>()
-    for declaration in declarations {
-        let id = declaration.get_str("id") ?? fail InvalidBuildFields { message: "builds.id must be a string" }
-        if id.trim().is_empty() || id.contains("\0") || (source == "steam" && !positive_build_id(id)) {
-            fail InvalidBuildFields { message: "invalid builds.id" }
+    for i in 0..declarations.len() {
+        let path = "builds[$i]"
+        let id = required_string(declarations[i], path, "id")?
+        if source == "steam" && !positive_build_id(id) {
+            fail FieldError { field: "$path.id", message: "use a positive decimal build number in quotes" }
         }
-        if !seen.insert(id.clone()) { fail InvalidBuildFields { message: "duplicate builds.id: $id" } }
+        if !seen.insert(id.clone()) {
+            fail FieldError { field: "$path.id", message: "use a unique build ID" }
+        }
         result.builds.push(id)
     }
     result
