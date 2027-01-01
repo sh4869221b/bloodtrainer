@@ -1,0 +1,9 @@
+namespace core
+
+test "read the schema version from a compressed trainer definition without a display" {
+    let archive = zip.Archive.new()
+    archive.put("trainer.toml", std.bytes.of_str("schema_version = 1\n"), .Deflated)?
+    let loaded = zip.Archive.from_bytes(zip.Archive.to_bytes(archive))?
+    let definition = toml.parse_bytes(loaded.bytes("trainer.toml", zip.Options.default())?)?
+    assert definition.get_int("schema_version") == .Some(1)
+}

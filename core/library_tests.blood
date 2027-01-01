@@ -1,0 +1,103 @@
+namespace core
+
+priv fn install(root: str, id: u64, folder: str, build: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/steamapps/common/$folder")?
+    std.sys.write_text("$root/steamapps/appmanifest_${id}.acf",
+        "AppState { appid $id name \"Game $id\" installdir \"$folder\" buildid $build }")?
+}
+
+test "rescan libraries once, continue past missing roots and broken manifests, keep both installations" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-steam")?
+        defer std.r#test.TempDir.close(move temp)?
+        let first = temp.join(".local/share/Steam")?
+        let second = temp.join("別の Library")?
+        let missing = temp.join("offline")?
+        install(first, 41, "Sample", "7")?
+        install(second, 41, "Sample", "8")?
+        install(second, 42, "Other", "9")?
+        std.sys.write_text("$first/steamapps/libraryfolders.vdf",
+            "libraryfolders { 0 { path \"$first\" } 1 \"$missing\" 2 { path \"$second\" } }")?
+        std.sys.write_text("$first/steamapps/appmanifest_40.acf", "AppState {")?
+        let result = discover(temp.path(), temp.path())
+        assert result.steam.len() == 3
+        assert result.steam[0].app_id == 41 && result.steam[1].app_id == 41
+        assert result.steam[2].name == "Game 42"
+        assert result.steam[2].build_id == "9"
+        assert result.steam[2].install_dir == "$second/steamapps/common/Other"
+        assert result.warnings.len() == 3
+        assert result.warnings[0].path.ends_with("appmanifest_40.acf")
+        assert result.warnings[1].path == "$missing/steamapps"
+        assert result.warnings[2].reason.contains("multiple installations")
+
+        std.sys.Fs.remove("$first/steamapps/appmanifest_41.acf")?
+        install(second, 42, "Other", "10")?
+        let after = discover(temp.path(), temp.path())
+        assert after.steam.len() == 2
+        assert after.steam[0].build_id == "8" && after.steam[1].build_id == "10"
+        assert !std.sys.Fs.exists(database_path(temp.path()))?
+    }
+}
+
+test "exclude tools, inconsistent IDs, missing installations and paths outside common" {
+    provide { std.sys.MemFs } {
+        install("/home/.steam/root", 4183110, "Runtime", "1")?
+        install("/home/.steam/root", 51, "Tool", "2")?
+        std.sys.write_text("/home/.steam/root/steamapps/common/Tool/toolmanifest.vdf", "toolmanifest {}")?
+        std.sys.write_text("/home/.steam/root/steamapps/libraryfolders.vdf", "libraryfolders {}")?
+        std.sys.write_text("/home/.steam/root/steamapps/appmanifest_52.acf",
+            "AppState { appid 52 name Old installdir Gone buildid 3 }")?
+        std.sys.write_text("/home/.steam/root/steamapps/appmanifest_53.acf",
+            "AppState { appid 54 name Mismatch installdir Tool buildid 4 }")?
+        std.sys.write_text("/home/.steam/root/steamapps/appmanifest_55.acf",
+            "AppState { appid 55 name Escape installdir ../common buildid 5 }")?
+        let result = discover("/home", "/data")
+        assert result.steam.is_empty()
+        assert result.warnings.len() == 3
+        assert result.warnings[0].path.ends_with("common/Gone")
+        assert result.warnings[1].reason.contains("ID")
+        assert result.warnings[2].reason.contains("installdir")
+    }
+}
+
+test "local bindings survive reopens and missing executables, stay per PC and can be removed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-local")?
+        defer std.r#test.TempDir.close(move temp)?
+        let file = temp.join("Player's 試験.exe")?
+        let other = temp.join("Next.exe")?
+        let data = temp.join("pc1")?
+        let home = temp.path()
+        std.sys.write_text(file, "fixture")?
+        std.sys.write_text(other, "other")?
+        register(data, "local-1", file)?
+        let result = discover(home, data)
+        assert result.warnings.is_empty()
+        assert result.local.len() == 1 && result.local[0].local_id == "local-1"
+        assert result.local[0].available && result.local[0].executable == file
+        assert discover(home, temp.join("pc2")?).local.is_empty()
+
+        std.sys.Fs.remove(file)?
+        let stale = discover(home, data)
+        assert !stale.local[0].available && stale.warnings[0].path == file
+        register(data, "local-1", other)?
+        let updated = discover(home, data)
+        assert updated.local.len() == 1 && updated.local[0].executable == other
+        unregister(data, "local-1")?
+        assert discover(home, data).local.is_empty()
+        assert std.sys.Fs.exists(other)?
+        assert (try unregister(data, "local-1")) is .Err(.NotRegistered)
+    }
+}
+
+test "invalid IDs, relative paths and directories cannot create registrations" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games")?
+        assert (try register("/data", "-bad", "/games/game.exe")) is .Err(.InvalidId)
+        assert (try register("/data", "UPPER", "/games/game.exe")) is .Err(.InvalidId)
+        assert (try register("/data", "game", "game.exe")) is .Err(.InvalidPath)
+        assert (try register("/data", "game", "/games")) is .Err(.InvalidPath)
+        assert !std.sys.Fs.exists(database_path("/data"))?
+    }
+}

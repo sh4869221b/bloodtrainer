@@ -1,0 +1,85 @@
+namespace core.vdf
+
+test "modern and legacy Steam library paths are returned in file order" {
+    let paths = libraries(r#"
+    "LibraryFolders"
+    {
+        // Generated metadata
+        "TimeNextStatsReport" "0"
+        "2"
+        {
+            "path" "/mnt/Steam Library"
+            "apps" { "123" "456" "path" "/not/a/library" }
+        }
+        0 "/home/player/.local/share/Steam"
+        1 { path "/games/日本語" }
+    }
+    "#)?.paths
+    assert paths.len() == 3
+    assert paths[0] == "/mnt/Steam Library"
+    assert paths[1] == "/home/player/.local/share/Steam"
+    assert paths[2] == "/games/日本語"
+}
+
+test "manifest reads only immediate AppState fields and decodes quoted escapes" {
+    let game = manifest(r#"
+    "appstate"
+    {
+        "appid" "12345"
+        "UserConfig" { "name" "incorrect" "buildid" "22" }
+        "Name" "A \"quoted\" game // 日本語"
+        "installdir" "A\\B"
+        buildid 987654
+        "InstalledDepots" { "789" { "manifest" "12345678" } }
+    }
+    // trailing comment
+    "#)?
+    assert game.app_id == "12345"
+    assert game.name == "A \"quoted\" game // 日本語"
+    assert game.install_dir == "A\\B"
+    assert game.build_id == "987654"
+}
+
+test "a UTF-8 BOM and a foreign path do not hide a Linux library" {
+    let folders = libraries("\u{feff}\"libraryfolders\" { 0 \"D:\\\\SteamLibrary\" 1 \"/my/games\" }")?
+    assert folders.problems.len() == 1
+    assert folders.paths.len() == 1 && folders.paths[0] == "/my/games"
+}
+
+test "malformed syntax is rejected instead of returning partial data" {
+    let samples: [str; 5] = [
+        r#"libraryfolders { 0 "/correct" 1 { path "/unfinished" }"#,
+        r#"libraryfolders { 0 "unfinished }"#,
+        r#"libraryfolders { 0 }"#,
+        r#"libraryfolders { 0 "/good" } extra"#,
+        r#"AppState { 0 "/good" }"#,
+    ]
+    for input in samples {
+        let parsed = try libraries(input)
+        assert parsed is .Err(_)
+    }
+}
+
+test "missing or ambiguous manifest fields and nonpositive identifiers fail" {
+    let samples: [str; 5] = [
+        r#"AppState { appid 123 name Game installdir Game UserConfig { buildid 987 } }"#,
+        r#"AppState { appid 123 name Game NAME Other installdir Game buildid 987 }"#,
+        r#"AppState { appid 000 name Game installdir Game buildid 987 }"#,
+        r#"AppState { appid 123 name Game installdir Game buildid -1 }"#,
+        r#"AppState { appid 123 name Game installdir Game buildid 1.2 }"#,
+    ]
+    for input in samples {
+        let parsed = try manifest(input)
+        assert parsed is .Err(_)
+    }
+}
+
+test "nested library metadata cannot supply or duplicate the direct path" {
+    let folders = libraries(r#"libraryfolders {
+        0 { apps { path "/other" } }
+        1 { path "/first" PATH "/second" }
+        2 { path "/valid" }
+    }"#)?
+    assert folders.problems.len() == 2
+    assert folders.paths.len() == 1 && folders.paths[0] == "/valid"
+}

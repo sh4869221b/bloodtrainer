@@ -1,0 +1,63 @@
+namespace gui
+
+extern service Cairo {
+    fn create_image(format: i32, width: i32, height: i32) -> u64 = "cairo_image_surface_create"
+    fn data(surface: u64) -> u64 = "cairo_image_surface_get_data"
+    fn stride(surface: u64) -> i32 = "cairo_image_surface_get_stride"
+    fn surface_status(surface: u64) -> i32 = "cairo_surface_status"
+    fn flush(surface: u64) = "cairo_surface_flush"
+    fn destroy_surface(surface: u64) = "cairo_surface_destroy"
+    fn create(surface: u64) -> u64 = "cairo_create"
+    fn status(context: u64) -> i32 = "cairo_status"
+    fn destroy(context: u64) = "cairo_destroy"
+    fn source_rgb(context: u64, red: f64, green: f64, blue: f64) = "cairo_set_source_rgb"
+    fn paint(context: u64) = "cairo_paint"
+    fn rectangle(context: u64, x: f64, y: f64, width: f64, height: f64) = "cairo_rectangle"
+    fn fill(context: u64) = "cairo_fill"
+}
+
+extern service Xkb {
+    fn keysym(name: std.ffi.CStr, flags: u32) -> u32 = "xkb_keysym_from_name"
+    fn lower(keysym: u32) -> u32 = "xkb_keysym_to_lower"
+    fn unicode(keysym: u32) -> u32 = "xkb_keysym_to_utf32"
+}
+
+test "Cairo draws a rectangle into an ARGB32 image" {
+    provide { Cairo, std.Unsafe } {
+        let surface = Cairo.create_image(0, 2, 2) // CAIRO_FORMAT_ARGB32
+        defer Cairo.destroy_surface(surface)
+        assert Cairo.surface_status(surface) == 0
+        let context = Cairo.create(surface)
+        defer Cairo.destroy(context)
+        assert Cairo.status(context) == 0
+
+        Cairo.source_rgb(context, 0.0, 0.0, 1.0)
+        Cairo.paint(context)
+        Cairo.source_rgb(context, 1.0, 0.0, 0.0)
+        Cairo.rectangle(context, 1.0, 1.0, 1.0, 1.0)
+        Cairo.fill(context)
+        assert Cairo.status(context) == 0
+        Cairo.flush(surface)
+
+        let row = Cairo.stride(surface).to_u64() / 4
+        assert row >= 2
+        let address = Cairo.data(surface)
+        assert address != 0
+        let pixels = std.ffi.Ptr.from_raw<u32>(address)
+        assert pixels.read_at(0) == 0xff0000ff
+        assert pixels.read_at(1) == 0xff0000ff
+        assert pixels.read_at(row) == 0xff0000ff
+        assert pixels.read_at(row + 1) == 0xffff0000
+    }
+}
+
+test "XKB resolves keysyms and converts printable keys into Unicode" {
+    provide { Xkb } {
+        let letter = Xkb.keysym(c"A", 0)
+        assert letter == 0x41
+        assert Xkb.lower(letter) == 0x61
+        assert Xkb.unicode(letter) == 0x41
+        assert Xkb.unicode(Xkb.keysym(c"U3042", 0)) == 0x3042
+        assert Xkb.keysym(c"Escape", 0) == 0xff1b
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "bloodtrainer"
+    entry: "bloodtrainer.main"
+    deps: [
+        Dep { name: "core", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}
