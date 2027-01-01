@@ -1,6 +1,6 @@
 # BloodTrainer
 
-Linux 向けのゲームトレーナーです。現在は Steam のインストール情報の検出と、ローカルゲームの登録・一覧表示が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
+Linux 向けのゲームトレーナーです。現在は Steam のゲーム検出、ローカルゲームの登録、Proton で起動した本体の識別と起動環境の診断が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
 
 ## ビルド
 
@@ -27,6 +27,27 @@ blood --frozen build bloodtrainer.main -o ./bloodtrainer
 手動登録には定義の `local_id` とゲーム本体の絶対パスを指定します。ID の先頭は英小文字か数字で、2文字目以降は `-` と `_` も使えます。同じ ID を再登録するとパスが更新されます。ファイルが見つからなくなっても登録は残り、登録を解除してもファイルは削除されません。
 
 保存先は `$XDG_DATA_HOME/bloodtrainer/library.sqlite3` です。`XDG_DATA_HOME` が未設定または相対パスの場合は `~/.local/share` を使います。
+
+## 起動中のゲームを確認する
+
+```sh
+./bloodtrainer games --running --local harbor-relay --json
+./bloodtrainer games --running --local harbor-relay --wait 30
+./bloodtrainer games --running --steam 12345 Game.exe
+```
+
+手動登録したゲームはローカル ID、Steam のゲームは App ID と本体ファイル名を指定します。`12345` と `Game.exe` は例です。`--wait 30` は起動を最大30秒待ちます。候補が複数あるときは同じコマンドに `--select PID START_TICKS` を付け、一覧に表示された PID と起動時刻を指定します。選択時に再検出し、どちらかが変わっていれば終了コード 3 を返します。`--wait` と `--select` は別々に使います。
+
+通常の一覧ではプロセスを調べません。`--running` では Linux の `/proc` から同じ利用者の Wine ローダー、起動引数の先頭、本体のファイル対応を照合します。対象に一致したプロセスについて、親の起動経路、Steam 関連の環境情報と実行環境の版を確認します。引数や環境変数の一覧は出力しません。
+
+| 表示 | 意味 |
+| --- | --- |
+| `steam` | Steam の起動元と App ID を確認 |
+| `manual_runtime` / `manual_proton` | Steam Linux Runtime 経由の手動起動 / Proton 単体の手動起動 |
+| `game_first` / `trainer_first` | ゲーム / 今回の BloodTrainer プロセスが先に起動 |
+| `unknown` または JSON の `null` | 確認できない項目。起動時刻が同じ単位に収まる場合も順序は未確認 |
+
+Steam の `configured_tool` は設定上の候補です。`proton_version` は実際のローダーに対応する版、`runtime_version` は実行環境の版です。Runtime 4 の App ID `4183110` は `runtime_app_id` に表示します。候補の検出や選択だけでは、実行ビルドの互換性やメモリ操作の可否は確定しません。
 
 ## Windows 試験ゲーム Harbor Relay
 

@@ -1,7 +1,7 @@
 namespace bloodtrainer
 
 test "games uses the XDG data directory and emits one JSON result per request" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         std.sys.Env.Test.set("HOME", "/home/player")
         std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
         std.sys.write_text("/test.exe", "test")?
@@ -26,11 +26,32 @@ test "games uses the XDG data directory and emits one JSON result per request" {
 }
 
 test "an incomplete registration reports usage and does not write to disk" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         std.sys.Env.Test.set("HOME", "/home/player")
         assert run(["games", "--register", "test"])? == 2
         assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
         assert std.sys.Stdio.Capture.stderr_text()?.contains("--register")
         assert !std.sys.Fs.exists("/home/player/.local/share/bloodtrainer")?
+    }
+}
+
+test "running games waits only for the requested duration and rejects stale selection" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/player")
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/status", "Uid:\t1000\t1000\t1000\t1000\n")?
+        std.sys.write_text("/game.exe", "test")?
+        core.register("/home/player/.local/share", "pier", "/game.exe")?
+        let timer = std.time.Timer.start()
+        assert run(["games", "--running", "--local", "pier", "--wait", "1", "--json"])? == 0
+        let response = std.json.decode<Response<core.RunningGames>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert response.ok && response.data.candidates.is_empty() && !response.data.selection_required
+        assert timer.elapsed_ms() == 1000
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["games", "--running", "--local", "pier", "--select", "42", "123", "--json"])? == 3
+        let stale = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !stale.ok && stale.data.target == "--select"
+        assert run(["games", "--running", "--local", "pier", "--select", "42"])? == 2
+        assert run(["games", "--running", "--steam", "77", "../Game.exe"])? == 2
     }
 }

@@ -1,0 +1,196 @@
+namespace core
+
+pub enum GameTarget {
+    Local(str),
+    Steam { app_id: u64, executable: str },
+}
+
+@derive(std.Json)
+pub struct RunningGame {
+    pub pid: u64,
+    pub start_ticks: str,
+    pub executable: str,
+    pub launch_order: str,
+    pub route: str,
+    pub proton_version: Option<str>,
+    pub runtime_version: Option<str>,
+    pub runtime_app_id: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct RunningGames {
+    pub game_app_id: Option<u64> = .None,
+    pub local_id: Option<str> = .None,
+    pub configured_tool: Option<str> = .None,
+    pub candidates: Vec<RunningGame> = [],
+    pub selection_required: bool = false,
+    pub warnings: Vec<Warning> = [],
+}
+
+@derive(Show)
+pub enum DetectionError { NotInstalled, InvalidExecutable, Io(std.sys.IoError) }
+
+pub fn RunningGames.select(mut result: RunningGames, pid: u64, started: str) -> bool {
+    for i in 0..result.candidates.len() {
+        if result.candidates[i].pid == pid && result.candidates[i].start_ticks == started {
+            let chosen = result.candidates[i].clone()
+            result.candidates = [chosen]
+            result.selection_required = false
+            return true
+        }
+    }
+    false
+}
+
+priv struct TargetFiles {
+    name: str,
+    local: Option<str> = .None,
+    installs: Vec<str> = [],
+}
+
+priv fn target_files(library: Library, target: GameTarget) -> TargetFiles
+    needs { std.sys.Fs } fails { DetectionError } {
+    match target {
+        .Local(id) => {
+            for game in library.local {
+                if game.local_id != id || !game.available { continue }
+                let path = std.sys.Fs.resolve(game.executable) catch { e => fail .Io(e) }
+                let name = std.path.file_name(path) ?? fail .InvalidExecutable
+                return TargetFiles { name, local: .Some(path) }
+            }
+            fail .NotInstalled
+        },
+        .Steam { app_id, executable } => {
+            if executable.contains("/") || executable.contains("\\") || executable.contains("\0") ||
+                !std.text.ascii_lower_str(executable).ends_with(".exe") || executable.len() <= 4 {
+                fail .InvalidExecutable
+            }
+            let files = TargetFiles { name: executable.clone() }
+            for game in library.steam {
+                if game.app_id == app_id {
+                    let install = std.sys.Fs.resolve(game.install_dir) catch { e => fail .Io(e) }
+                    files.installs.push("$install/")
+                }
+            }
+            if files.installs.is_empty() { fail .NotInstalled }
+            files
+        },
+    }
+}
+
+priv fn in_library(files: TargetFiles, path: str) -> bool {
+    if files.local is .Some(file) { return file == path }
+    for root in files.installs {
+        if path.starts_with(root) { return true }
+    }
+    false
+}
+
+priv fn launch_path(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    // Wine puts the Windows main executable in argv[0]. A launcher's later
+    // arguments may contain the game's full path and must not qualify it.
+    let args = proc_text("$dir/cmdline", 1024 * 1024)?
+    let first = std.text.split_once(args, "\0") ?? return .None
+    let exe = std.text.trim_matches(first.before, "\"").replace("\\", "/")
+    let leaf = std.path.file_name(exe) ?? return .None
+    if !std.text.eq_ignore_ascii_case(name, leaf) { return .None }
+    if exe.starts_with("Z:/") || exe.starts_with("z:/") {
+        return try std.sys.Fs.resolve(exe[2..exe.len()].clone())
+    }
+    .Some(exe)
+}
+
+priv fn mapped_game(dir: str, files: TargetFiles, arg: str, maps: str)
+    -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    for line in std.text.lines_views(maps) {
+        let start = line.find("/") ?? continue
+        let path = line[start..line.len()].clone()
+        let leaf = std.path.file_name(path) ?? continue
+        if !std.text.eq_ignore_ascii_case(leaf, files.name) { continue }
+        let fields = std.text.split_whitespace(line[0..start])
+        if fields.len() != 5 || fields[2] != "00000000" { continue }
+        let inode = std.num.parse_u64(fields[4]) ?? return .None
+        if inode == 0 || !in_library(files, path) || (std.path.is_abs(arg) && arg != path) {
+            return .None
+        }
+        // Match the mapped inode and both filesystem views. A replacement at
+        // the same path must not be mistaken for the still running image.
+        let disk = stat_follow(path) ?? return .None
+        let live = stat_follow("$dir/root$path") ?? return .None
+        if disk.kind != .File || disk.inode != inode || disk.file_id().is_none() ||
+            disk.file_id() != live.file_id() { return .None }
+        if found is .Some(other) && path != other { return .None }
+        found = .Some(path)
+    }
+    found
+}
+
+priv fn candidate(pid: u64, files: TargetFiles, uid: str, trainer: Option<ProcessTime>,
+                  mut result: RunningGames) -> Option<RunningGame> needs { std.sys.Fs } {
+    let dir = "/proc/$pid"
+    let loader = wine_loader(dir)?
+    if effective_uid(dir)? != uid { return .None }
+    let before = process_time(dir)?
+    let arg = launch_path(dir, files.name)?
+    let .Some(maps) = proc_text("$dir/maps", 16 * 1024 * 1024) else {
+        result.warnings.push(Warning { path: "$dir/maps", reason: "cannot verify the loaded game file" })
+        return .None
+    }
+    let path = mapped_game(dir, files, arg, maps)?
+    let launch = launch_for(dir, loader, before.parent, result.game_app_id)?
+    if process_time(dir)?.started != before.started { return .None }
+    let order = match trainer {
+        .Some(t) if before.started < t.started => "game_first",
+        .Some(t) if before.started > t.started => "trainer_first",
+        _ => "unknown",
+    }
+    .Some(RunningGame {
+        pid, start_ticks: "${before.started}", executable: path, launch_order: order,
+        route: launch.route, proton_version: launch.proton,
+        runtime_version: launch.runtime, runtime_app_id: launch.runtime_app_id,
+    })
+}
+
+priv fn preference(home: str, app_id: u64) -> Option<str> needs { std.sys.Fs } {
+    for relative in [".local/share/Steam", ".steam/root"] {
+        let path = std.path.join(home, "$relative/config/config.vdf")
+        if proc_text(path, 16 * 1024 * 1024) is .Some(text) {
+            return core.vdf.configured_tool(text, app_id) ?? .None
+        }
+    }
+    .None
+}
+
+/// A diagnostic snapshot, not a session or permission to operate on a game.
+pub fn running_games(home: str, library: Library, target: GameTarget, wait_ms: u64)
+    -> RunningGames needs { std.sys.Fs, std.sys.Clock } fails { DetectionError } {
+    let files = target_files(library, target)?
+    let result = RunningGames {}
+    match target {
+        .Local(id) => result.local_id = .Some(id.clone()),
+        .Steam { app_id, .. } => {
+            result.game_app_id = .Some(app_id)
+            result.configured_tool = preference(home, app_id)
+        },
+    }
+    let uid = effective_uid("/proc/self") ?? fail .Io(std.sys.io(.Invalid, "/proc/self/status"))
+    let trainer = process_time("/proc/self")
+    let timer = std.time.Timer.start()
+    loop {
+        result.warnings.clear()
+        let entries = std.sys.Fs.list("/proc") catch { e => fail .Io(e) }
+        for entry in entries {
+            if entry.kind != .Dir { continue }
+            let pid = std.num.parse_u64(entry.name) ?? continue
+            if candidate(pid, files, uid, trainer, mut result) is .Some(hit) {
+                result.candidates.push(hit)
+            }
+        }
+        let elapsed = timer.elapsed_ms()
+        if !result.candidates.is_empty() || elapsed >= wait_ms { break }
+        std.time.sleep(std.time.millis(std.num.min(250u64, wait_ms - elapsed).to_i64()))
+    }
+    result.selection_required = result.candidates.len() > 1
+    result
+}

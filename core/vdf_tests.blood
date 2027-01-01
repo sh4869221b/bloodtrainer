@@ -83,3 +83,43 @@ test "nested library metadata cannot supply or duplicate the direct path" {
     assert folders.problems.len() == 2
     assert folders.paths.len() == 1 && folders.paths[0] == "/valid"
 }
+
+test "compatibility tool settings prefer the selected game and fall back to the global entry" {
+    let config = r#"
+    InstallConfigStore {
+        Software { Valve { Steam {
+            CompatToolMapping {
+                0 { name "Default Proton" config "" priority 75 }
+                127 { name "Custom Proton" }
+                128 { name "" }
+                130 { config "" }
+            }
+            unrelated { CompatToolMapping { 129 { name "Ignored" } } }
+        } } }
+    }
+    "#
+    assert configured_tool(config, 127)? == .Some("Custom Proton")
+    assert configured_tool(config, 129)? == .Some("Default Proton")
+    assert configured_tool(config, 128)?.is_none()
+    assert configured_tool(config, 130)?.is_none()
+    assert configured_tool("InstallConfigStore { Software { Valve { Steam {} } } }", 127)?.is_none()
+}
+
+test "compatibility tool configuration rejects ambiguous or wrongly typed entries" {
+    let variants: [str; 5] = [
+        r#"0 { name "Default" } 127 { name "A" } 127 { name "B" }"#,
+        r#"127 { name "A" NAME "B" }"#,
+        r#"127 { name {} }"#,
+        r#"127 "Unknown""#,
+        r#"0 { name "A" } 0 { name "B" }"#,
+    ]
+    for mapping in variants {
+        let config = "InstallConfigStore { Software { Valve { Steam { CompatToolMapping { $mapping } } } } }"
+        assert (try configured_tool(config, 127)) is .Err(_)
+    }
+    let duplicate = r#"InstallConfigStore { Software { Valve { Steam {
+        CompatToolMapping { 127 { name "A" } }
+        compattoolmapping { 127 { name "B" } }
+    } } } }"#
+    assert (try configured_tool(duplicate, 127)) is .Err(_)
+}
