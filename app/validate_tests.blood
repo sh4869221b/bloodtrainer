@@ -1,0 +1,47 @@
+namespace bloodtrainer
+
+test "validate a project definition without a game, display or home directory" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/pier")?
+        std.sys.write_text("/pier/trainer.toml", r#"
+schema_version = 1
+trainer = { id = 'pier', name = 'Pier', version = '1.0.2', author = 'A', language = 'ja', license = 'MIT' }
+game = { source = 'local', local_id = 'pier', executable = 'Game.exe', offline_only = true }
+[[builds]]
+id = '1.0.0.0'
+targets.time = { module = 'Game.exe', offset = 32, access = 'read', type = 'f64', lifetime = 'process' }
+[[features]]
+id = 'clock'
+name = '時計'
+target = 'time'
+control = 'display'
+action = 'read'
+"#)?
+        assert run(["validate", "--project", "/pier", "--json"])? == 0
+        let response = std.json.decode<Response<Validation>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert response.ok && response.data.static_valid && response.data.runtime == "unverified"
+        assert response.data.definition_id == "pier" && response.data.version == "1.0.2"
+        assert response.data.builds[0] == "1.0.0.0" && response.data.features == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert run(["validate", "--file", "/missing.toml"])? == 3
+        assert run(["validate", "--file", "/pier/trainer.toml", "--project", "/pier"])? == 2
+    }
+}
+
+test "validate reports invalid fields and TOML syntax at the original source location" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let args: Vec<str> = ["validate", "--file", "/bad.toml", "--json"]
+        std.sys.write_text("/bad.toml", "schema_version = 1\n[game]\nsource = 'local'\n  offline_only = false\n")?
+        assert run(args)? == 2
+        let response = std.json.decode<Response<DefinitionProblem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !response.ok && !response.data.retryable && response.data.target == "/bad.toml"
+        assert response.data.field == "game.offline_only" && response.data.cause.contains("true")
+        assert response.data.line == .Some(4) && response.data.column == .Some(3)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/bad.toml", "schema_version = 1\nschema_version = 2")?
+        assert run(["validate", "--file", "/bad.toml"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        let diagnostic = std.sys.Stdio.Capture.stderr_text()?
+        assert diagnostic.contains(":2:1") && diagnostic.contains("schema_version") && diagnostic.contains("duplicate")
+    }
+}

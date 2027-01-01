@@ -1,0 +1,214 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Lifetime { Process, Instance, Observation }
+
+pub struct Target {
+    pub module: str,
+    pub offset: u64,
+    pub pointer_offsets: Vec<i64>,
+    pub kind: ValueType,
+    pub writable: bool,
+    pub lifetime: Lifetime,
+    pub identity_target: Option<str>,
+    pub invalid_identities: Vec<Scalar>,
+}
+
+pub struct Build {
+    pub id: str,
+    pub targets: Map<str,Target>,
+}
+
+priv fn target_kind(name: str, field: str) -> ValueType fails { FieldError } {
+    match name {
+        "i8" => .I8,
+        "i16" => .I16,
+        "i32" => .I32,
+        "i64" => .I64,
+        "u8" => .U8,
+        "u16" => .U16,
+        "u32" => .U32,
+        "u64" => .U64,
+        "f32" => .F32,
+        "f64" => .F64,
+        _ => fail FieldError { field: field.clone(), message: "expected i8, i16, i32, i64, u8, u16, u32, u64, f32 or f64" },
+    }
+}
+
+priv fn read_target(table: toml.Value, path: str) -> Target fails { FieldError } {
+    allowed_fields(table, path, ["module", "offset", "pointer_offsets", "type", "access", "lifetime", "identity_target", "invalid_identities"])?
+    let module = required_string(table, path, "module")?
+    if module == "." || module == ".." ||
+        module.contains("/") || module.contains("\\") || module.contains(":") {
+        fail FieldError { field: "$path.module", message: "expected a module file name" }
+    }
+    let offset = table.get_int("offset") ?? fail FieldError { field: "$path.offset", message: "expected a nonnegative integer" }
+    if offset < 0 {
+        fail FieldError { field: "$path.offset", message: "expected a nonnegative integer" }
+    }
+    let offsets: Vec<i64> = []
+    if table.get("pointer_offsets").is_some() {
+        let items = table.get_array("pointer_offsets") ?? fail FieldError { field: "$path.pointer_offsets", message: "expected a nonempty integer array" }
+        if items.is_empty() {
+            fail FieldError { field: "$path.pointer_offsets", message: "expected a nonempty integer array" }
+        }
+        for i in 0..items.len() {
+            let toml.Value.Int { v } = items[i] else {
+                fail FieldError { field: "$path.pointer_offsets[${i}]", message: "expected an integer byte offset" }
+            }
+            offsets.push(v)
+        }
+    }
+    let kind = target_kind(required_string(table, path, "type")?, "$path.type")?
+    let writable = match required_string(table, path, "access")? {
+        "read" => false,
+        "read_write" => true,
+        _ => fail FieldError { field: "$path.access", message: "expected read or read_write" },
+    }
+    let lifetime = match required_string(table, path, "lifetime")? {
+        "process" => Lifetime.Process,
+        "instance" => Lifetime.Instance,
+        "observation" => Lifetime.Observation,
+        _ => fail FieldError { field: "$path.lifetime", message: "expected process, instance or observation" },
+    }
+    if lifetime == .Process && !offsets.is_empty() {
+        fail FieldError { field: "$path.pointer_offsets", message: "process targets require a direct reference" }
+    }
+    if lifetime == .Observation && writable {
+        fail FieldError { field: "$path.access", message: "observation targets must use read access" }
+    }
+    let identity: Option<str> = if lifetime == .Instance {
+        let id = required_string(table, path, "identity_target")?
+        check_id(id, "$path.identity_target")?
+        .Some(id)
+    } else {
+        if table.get("identity_target").is_some() {
+            fail FieldError { field: "$path.identity_target", message: "only instance targets may specify an identity" }
+        }
+        if table.get("invalid_identities").is_some() {
+            fail FieldError { field: "$path.invalid_identities", message: "only instance targets may specify invalid identities" }
+        }
+        .None
+    }
+    Target { module, offset: offset.to_u64(), pointer_offsets: offsets, kind, writable, lifetime, identity_target: identity, invalid_identities: [] }
+}
+
+priv fn read_invalid_identities(table: toml.Value, kind: ValueType, path: str) -> Vec<Scalar> fails { FieldError } {
+    let values: Vec<Scalar> = []
+    if table.get("invalid_identities").is_some() {
+        let items = table.get_array("invalid_identities") ?? fail FieldError { field: "$path.invalid_identities", message: "expected an integer array" }
+        for i in 0..items.len() {
+            let field = "$path.invalid_identities[${i}]"
+            let value = integer_literal(kind, items[i], field)?
+            if values.contains(value) {
+                fail FieldError { field, message: "duplicate invalid identity" }
+            }
+            values.push(value)
+        }
+    }
+    values
+}
+
+priv fn read_build_targets(build: toml.Value, path: str) -> Build fails { FieldError } {
+    allowed_fields(build, path, ["id", "targets"])?
+    let id = required_string(build, path, "id")?
+    let toml.Value.Table { entries } = build.get("targets") ?? fail FieldError { field: "$path.targets", message: "expected a table of target references" } else {
+        fail FieldError { field: "$path.targets", message: "expected a table of target references" }
+    }
+    let targets = Map.new<str,Target>()
+    for entry in entries {
+        let field = "$path.targets.${entry.key}"
+        check_id(entry.key, field)?
+        let target = read_target(entry.value, field)?
+        targets.insert(entry.key.clone(), target)
+    }
+    for entry in entries {
+        let field = "$path.targets.${entry.key}"
+        // Read invalid identities only after all references in the build are known.
+        let target = targets.lookup(entry.key) ?? fail FieldError { field: field.clone(), message: "missing target" }
+        if target.identity_target is .Some(identity) {
+            let identity_field = "$field.identity_target"
+            let referenced = targets.lookup(identity) ?? fail FieldError {
+                field: identity_field.clone(), message: "identity target '$identity' is missing from this build",
+            }
+            if referenced.writable || referenced.kind.floating() || referenced.lifetime == .Instance {
+                fail FieldError { field: identity_field, message: "identity target must be a separate read-only integer with process or observation lifetime" }
+            }
+            target.invalid_identities = read_invalid_identities(entry.value, referenced.kind, field)?
+            targets.insert(entry.key.clone(), target)
+        }
+    }
+    Build { id, targets }
+}
+
+priv fn read_targets(document: toml.Value) -> Vec<Build> fails { FieldError } {
+    let declarations = document.get_array("builds") ?? fail FieldError { field: "builds", message: "expected a build array" }
+    let builds: Vec<Build> = []
+    let prior = Map.new<str,Target>()
+    for i in 0..declarations.len() {
+        let path = "builds[$i]"
+        let build = read_build_targets(declarations[i], path)?
+        let ids = build.targets.keys_view()
+        let targets = build.targets.values_view()
+        for j in 0..ids.len() {
+            let id = ids[j]
+            let target = targets[j]
+            if prior.get_view(id) is .Some(previous) {
+                if previous.kind != target.kind || previous.writable != target.writable ||
+                    previous.lifetime != target.lifetime || previous.identity_target != target.identity_target {
+                    fail FieldError { field: "$path.targets.$id", message: "target must have the same type, access, lifetime and identity across builds" }
+                }
+            } else {
+                prior.insert(id.clone(), target.clone())
+            }
+        }
+        builds.push(build)
+    }
+    builds
+}
+
+// Signed offsets ordered into u64 so a byte distance can be measured at either
+// signed extreme without overflow.
+priv fn signed_rank(offset: i64) -> u64 {
+    if offset < 0 { (offset - std.i64.MIN).to_u64() } else { offset.to_u64() + 0x8000000000000000u64 }
+}
+
+priv fn intersects(a: u64, width_a: u64, b: u64, width_b: u64) -> bool {
+    if a <= b { b - a < width_a } else { a - b < width_b }
+}
+
+priv fn target_overlap(a: Target, b: Target) -> bool {
+    if !std.text.eq_ignore_ascii_case(a.module, b.module) { return false }
+    let steps = a.pointer_offsets.len()
+    if steps != b.pointer_offsets.len() { return false }
+    if steps == 0 {
+        return intersects(a.offset, a.kind.width(), b.offset, b.kind.width())
+    }
+    if a.offset != b.offset { return false }
+    for i in 0..steps - 1 {
+        if a.pointer_offsets[i] != b.pointer_offsets[i] { return false }
+    }
+    intersects(signed_rank(a.pointer_offsets[steps - 1]), a.kind.width(),
+        signed_rank(b.pointer_offsets[steps - 1]), b.kind.width())
+}
+
+priv fn check_overlaps(builds: [Build], writes: Set<str>) fails { FieldError } {
+    for i in 0..builds.len() {
+        let build = builds[i]
+        let identities = Set.new<str>()
+        for target in build.targets.values_view() {
+            if target.identity_target is .Some(id) { identities.insert(id.clone()) }
+        }
+        let keys = build.targets.keys_view()
+        let targets = build.targets.values_view()
+        for a in 0..keys.len() {
+            if !writes.contains(keys[a]) { continue }
+            for b in 0..keys.len() {
+                if a == b || (!identities.contains(keys[b]) && (b < a || !writes.contains(keys[b]))) { continue }
+                if target_overlap(targets[a], targets[b]) {
+                    fail FieldError { field: "builds[$i].targets.${keys[a]}", message: "write range overlaps target '${keys[b]}'" }
+                }
+            }
+        }
+    }
+}

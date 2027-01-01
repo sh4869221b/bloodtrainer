@@ -16,14 +16,7 @@ priv fn show_running(home: str, data: str, words: Vec<str>, json: bool) -> u8
     let definition: Option<core.BuildFields> = .None
     if words.len() >= end + 2 && words[end] == "--file" {
         let path = words[end + 1]
-        let raw = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) catch { e => {
-            let code: u8 = match e.kind {
-                .NotFound => 3,
-                .Denied | .NotPermitted => 4,
-                _ => 1,
-            }
-            return error(json, code, path, e.kind.message())?
-        } }
+        let raw = std.sys.Fs.read_regular_bounded(path, DEFINITION_LIMIT) catch { e => return file_error(json, path, e)? }
         let text = raw.to_str() ?? return error(json, 2, path, "definition must be UTF-8")?
         let fields = core.read_build_fields(text) catch { e => return error(json, 2, path, e.message)? }
         definition = .Some(fields)

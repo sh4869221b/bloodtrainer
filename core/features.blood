@@ -1,0 +1,137 @@
+namespace core
+
+pub struct Feature {
+    pub id: str,
+    pub name: str,
+    pub target: str,
+    pub control: Control,
+    pub description: Option<str>,
+    pub group: Option<str>,
+    pub unit: Option<str>,
+    pub restore: Option<Limits>,
+}
+
+priv fn optional_text(table: toml.Value, path: str, key: str) -> Option<str> fails { FieldError } {
+    let .Some(value) = table.get(key) else { return .None }
+    if value is .Str { v } && !v.contains("\0") { return .Some(v.clone()) }
+    fail FieldError { field: "$path.$key", message: "use a string" }
+}
+
+priv fn feature_fields(table: toml.Value, path: str, extra: [str]) fails { FieldError } {
+    let keys: Vec<str> = ["id", "name", "target", "control", "action", "description", "unit", "group",
+                          "restore", "restore_min", "restore_max"]
+    for key in extra { keys.push(key.clone()) }
+    allowed_fields(table, path, keys)?
+}
+
+priv fn read_control(source: DefinitionSource, table: toml.Value, path: str, kind: ValueType)
+    -> Control fails { FieldError } {
+    let control = required_string(table, path, "control")?
+    let action = required_string(table, path, "action")?
+    match (control, action) {
+        ("display", "read") => {
+            feature_fields(table, path, [])?
+            .Display
+        },
+        ("number", "set") | ("slider", "set") => {
+            feature_fields(table, path, ["min", "max", "step", "default", "freeze_modes", "freeze_value"])?
+            let number = number_control(source, table, path, kind)?
+            if control == "number" { .Number(number) } else { .Slider(number) }
+        },
+        ("switch", "toggle") => {
+            feature_fields(table, path, ["on_value", "off_value"])?
+            let on = literal(source, table, path, "on_value", kind)?
+            let off = literal(source, table, path, "off_value", kind)?
+            if on.number_equal(off) {
+                fail FieldError { field: "$path.off_value", message: "use distinct on and off values after conversion to $kind" }
+            }
+            .Toggle { on, off }
+        },
+        ("switch", "freeze") | ("button", "set") => {
+            feature_fields(table, path, ["value"])?
+            let value = literal(source, table, path, "value", kind)?
+            if action == "freeze" { .Freeze(value) } else { .Button(value) }
+        },
+        ("select", "set") => {
+            feature_fields(table, path, ["options"])?
+            .Select(choices(source, table, path, kind)?)
+        },
+        ("display", _) => fail FieldError { field: "$path.action", message: "display requires read" },
+        ("switch", _) => fail FieldError { field: "$path.action", message: "switch requires toggle or freeze" },
+        ("button", _) | ("number", _) | ("slider", _) | ("select", _) =>
+            fail FieldError { field: "$path.action", message: "$control requires set" },
+        _ => fail FieldError { field: "$path.control", message: "use display, number, slider, switch, button or select" },
+    }
+}
+
+priv fn restore_limits(source: DefinitionSource, table: toml.Value, path: str, kind: ValueType, control: Control)
+    -> Option<Limits> fails { FieldError } {
+    let enabled = if table.get("restore") is .Some(value) {
+        let .Bool { v } = value else { fail FieldError { field: "$path.restore", message: "use true or false" } }
+        v
+    } else { false }
+    let lower = table.get("restore_min").is_some()
+    let upper = table.get("restore_max").is_some()
+    if !enabled {
+        if lower || upper {
+            fail FieldError { field: "$path.restore", message: "enable restore or remove the restore bounds" }
+        }
+        return .None
+    }
+    if control is .Display {
+        fail FieldError { field: "$path.restore", message: "remove restore from a display feature" }
+    }
+    if !lower && !upper {
+        if control is .Number(n) { return .Some(n.limits) }
+        if control is .Slider(n) { return .Some(n.limits) }
+    }
+    .Some(limits(source, table, path, kind, "restore_min", "restore_max")?)
+}
+
+priv fn read_features(source: DefinitionSource, document: toml.Value, builds: [Build])
+    -> Vec<Feature> fails { FieldError } {
+    let entries = document.get_array("features") ?? fail FieldError { field: "features", message: "add [[features]]" }
+    if entries.is_empty() { fail FieldError { field: "features", message: "add at least one feature" } }
+    let features: Vec<Feature> = []
+    let ids = Set.new<str>()
+    let writes = Set.new<str>()
+    for i in 0..entries.len() {
+        let path = "features[$i]"
+        let table = entries[i]
+        let id = required_string(table, path, "id")?
+        check_id(id, "$path.id")?
+        if !ids.insert(id.clone()) {
+            fail FieldError { field: "$path.id", message: "give each feature a unique ID" }
+        }
+        let name = required_string(table, path, "name")?
+        let target = required_string(table, path, "target")?
+        check_id(target, "$path.target")?
+        for build in builds {
+            if !build.targets.contains(target) {
+                fail FieldError { field: "$path.target", message: "define '$target' in build ${std.json.encode(build.id)}" }
+            }
+        }
+        // read_targets verified that a shared ID means the same thing in every build.
+        let reference = builds[0].targets.get_view(target) ?? fail FieldError {
+            field: "$path.target", message: "choose a target from the first build",
+        }
+        let control = read_control(source, table, path, reference.kind)?
+        if !(control is .Display) {
+            if !reference.writable {
+                fail FieldError { field: "$path.target", message: "use display/read for a read-only target" }
+            }
+            if !writes.insert(target.clone()) {
+                fail FieldError { field: "$path.target", message: "keep all changes to this target in one feature" }
+            }
+        }
+        let restore = restore_limits(source, table, path, reference.kind, control)?
+        features.push(Feature {
+            id, name, target, control, restore,
+            description: optional_text(table, path, "description")?,
+            group: optional_text(table, path, "group")?,
+            unit: optional_text(table, path, "unit")?,
+        })
+    }
+    check_overlaps(builds, writes)?
+    features
+}

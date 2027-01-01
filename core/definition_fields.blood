@@ -1,0 +1,53 @@
+namespace core
+
+@derive(Show)
+pub struct FieldError {
+    pub field: str,
+    pub message: str,
+}
+
+priv fn field_path(path: str, key: str) -> str {
+    if path.is_empty() { key.clone() } else { "$path.$key" }
+}
+
+priv fn allowed_fields(table: toml.Value, path: str, allowed: [str]) fails { FieldError } {
+    let .Table { entries } = table else {
+        fail FieldError { field: path.clone(), message: "expected a TOML table" }
+    }
+    for entry in entries {
+        let known = for key in allowed {
+            if entry.key == key { break true }
+        } else { false }
+        if !known {
+            fail FieldError { field: field_path(path, entry.key), message: "remove this unsupported key" }
+        }
+    }
+}
+
+priv fn required_string(table: toml.Value, path: str, key: str) -> str fails { FieldError } {
+    if table.get_str(key) is .Some(value) && !value.trim().is_empty() && !value.contains("\0") {
+        return value.clone()
+    }
+    fail FieldError { field: field_path(path, key), message: "supply a non-empty string" }
+}
+
+priv fn check_id(id: str, field: str) fails { FieldError } {
+    validate_id(id) catch { _ => fail FieldError {
+        field: field.clone(), message: "start the ID with a lowercase letter or digit, then use a-z, 0-9, - or _",
+    } }
+}
+
+priv fn integer_literal(kind: ValueType, value: toml.Value, field: str) -> Scalar fails { FieldError } {
+    let text = if kind == .U64 {
+        let .Str { v } = value else {
+            fail FieldError { field: field.clone(), message: "write u64 as a quoted unsigned decimal string" }
+        }
+        v.clone()
+    } else {
+        let .Int { v } = value else {
+            fail FieldError { field: field.clone(), message: "use an integer without a decimal point or exponent" }
+        }
+        "$v"
+    }
+    integer_value(kind, text) catch { e => fail FieldError { field: field.clone(), message: e.message } }
+}

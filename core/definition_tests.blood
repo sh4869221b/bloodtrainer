@@ -1,0 +1,135 @@
+namespace core
+
+priv const HEADER: str = r#"schema_version = 1
+[trainer]
+id = 'pier-2'
+name = 'Pier'
+version = '1.10.0'
+author = 'Harbor'
+license = 'MIT'
+language = 'ja'
+[game]
+source = 'steam'
+steam_app_id = 77
+executable = 'Game.exe'
+offline_only = true
+"#
+
+priv fn build_text(id: str, kind: str, offset: u64) -> str {
+    "[[builds]]\nid = '$id'\n[builds.targets]\ncoins = { module = 'Game.exe', type = '$kind', offset = $offset, lifetime = 'process', access = 'read_write' }\n"
+}
+
+priv fn feature_text(id: str, control: str, action: str) -> str {
+    "[[features]]\nid = '$id'\nname = '所持金'\ntarget = 'coins'\ncontrol = '$control'\naction = '$action'\n"
+}
+
+priv fn definition_failure(text: str) -> str {
+    match try parse_definition(text, "trainer.toml") {
+        .Err(error) => error.field.clone(),
+        .Ok(_) => "",
+    }
+}
+
+test "features retain declaration order across builds with independent offsets" {
+    let text = HEADER.clone()
+    text.push(build_text("9", "i16", 4))
+    text.push(build_text("10", "i16", 80))
+    text.push(feature_text("view", "display", "read"))
+    text.push(feature_text("set", "number", "set"))
+    text.push("min = -5\nmax = 5\nstep = 2\ndefault = -1\nfreeze_modes = ['current','custom','preset']\nfreeze_value = 3\nrestore = true\n")
+    let d = parse_definition(text, "trainer.toml")?
+    assert d.trainer.version > release_version("1.2.99")?
+    assert d.game.steam_app_id == .Some(77) && d.builds[1].targets.get("coins")?.offset == 80
+    assert d.features[0].control is .Display && d.features[0].restore.is_none()
+    let .Number(n) = d.features[1].control else { assert false; return }
+    assert n.last == 5 && n.initial == .Some(n.at(2)?)
+    assert n.at(0)? == integer_value(.I16, "-5")? && n.at(5)? == integer_value(.I16, "5")?
+    assert n.freeze_modes[2] == .Preset(n.at(4)?) && d.features[1].restore == .Some(n.limits)
+}
+
+test "reject invalid trainer metadata, unknown keys and incomplete feature references" {
+    let build = build_text("9", "i16", 4)
+    let view = feature_text("view", "display", "read")
+    let text = "$HEADER$build$view"
+    assert definition_failure(text.replace("pier-2", "_pier")) == "trainer.id"
+    assert definition_failure(text.replace("1.10.0", "1.-2.0")) == "trainer.version"
+    assert definition_failure(text.replace("language = 'ja'", "")) == "trainer.language"
+    assert definition_failure(text.replace("license = 'MIT'", "license = ''")) == "trainer.license"
+    assert definition_failure("script = 'x'\n$text") == "script"
+    assert definition_failure(text.replace("[game]", "[game]\ncommand = 'x'")) == "game.command"
+    assert definition_failure("$text$view") == "features[1].id"
+    let other = build_text("10", "i16", 80).replace("coins", "gold")
+    assert definition_failure("$HEADER$build$other$view") == "features[0].target"
+    let button = feature_text("reset", "button", "set")
+    button.push("value = 4\n")
+    let freeze = feature_text("keep", "switch", "freeze")
+    assert definition_failure("$text$button${freeze}value = 1") == "features[2].target"
+    assert definition_failure("$text$button".replace("read_write", "read")) == "features[1].target"
+    assert definition_failure("${text}monitor = 1") == "features[0].monitor"
+    assert definition_failure("${text}restore = true") == "features[0].restore"
+}
+
+test "slider defaults and preset values are exact decimal candidates but restore bounds need no step" {
+    let base = HEADER.clone()
+    base.push(build_text("9", "f32", 4))
+    base.push(feature_text("speed", "slider", "set"))
+    base.push("min = 0.1\nmax = 0.5\nstep = 1e-1\ndefault = 0.3\nfreeze_modes = ['preset']\nfreeze_value = 0.2\n")
+    let d = parse_definition("${base}restore = true\nrestore_min = 0.15\nrestore_max = 0.45", "trainer.toml")?
+    let .Slider(n) = d.features[0].control else { assert false; return }
+    assert n.initial == .Some(n.at(2)?) && n.freeze_modes[0] == .Preset(n.at(1)?)
+    assert d.features[0].restore is .Some(bounds) && bounds.min.bits == core.decimal.bits("0.15", true)?
+    assert definition_failure(base.replace("0.3", "0.30000000000000000001")) == "features[0].default"
+    assert definition_failure(base.replace("0.2", "0.15")) == "features[0].freeze_value"
+    assert definition_failure(base.replace("freeze_value = 0.2", "")) == "features[0].freeze_value"
+    assert definition_failure(base.replace("preset", "current")) == "features[0].freeze_value"
+    assert definition_failure(base.replace("'preset'", "'preset','preset'")) == "features[0].freeze_modes[1]"
+    assert definition_failure("${base}restore = true\nrestore_max = 1") == "features[0].restore_min"
+}
+
+test "inline select values and toggles must differ after direct conversion to the target type" {
+    let base = HEADER.clone()
+    base.push(build_text("9", "f32", 4))
+    let select = base.clone()
+    select.push(feature_text("mode", "select", "set"))
+    select.push("options = [{name='通常', value=1}, {name='速い', value=1.000000059604644775390626}]")
+    let d = parse_definition(select, "trainer.toml")?
+    assert d.features[0].control is .Select(options) && options[1].value.bits == 0x3f800001
+    let duplicate = select.replace("390626", "390625")
+    assert definition_failure(duplicate) == "features[0].options[1].value"
+    let toggle = base.clone()
+    toggle.push(feature_text("run", "switch", "toggle"))
+    toggle.push("on_value = 1\noff_value = -0.0\n")
+    assert parse_definition(toggle, "trainer.toml")?.features[0].control is .Toggle { .. }
+    assert definition_failure(toggle.replace("on_value = 1", "on_value = 0")) == "features[0].off_value"
+    assert definition_failure("${toggle}restore = true") == "features[0].restore_min"
+    let freeze = base.clone()
+    freeze.push(feature_text("hold", "switch", "freeze"))
+    freeze.push("value = 3.5\n")
+    assert parse_definition(freeze, "trainer.toml")?.features[0].control is .Freeze(_)
+    assert definition_failure("${freeze}freeze_modes = ['custom']") == "features[0].freeze_modes"
+    assert definition_failure(freeze.replace("3.5", "inf")) == "features[0].value"
+}
+
+test "u64 and signed ranges use all 64 bits without rounding an input" {
+    let base = HEADER.clone()
+    base.push(build_text("9", "u64", 4))
+    let button = base.clone()
+    button.push(feature_text("max", "button", "set"))
+    button.push("value = '18446744073709551615'\n")
+    assert parse_definition(button, "trainer.toml")?.features[0].control is .Button(v) && v.bits == std.u64.MAX
+    assert definition_failure(button.replace("'18446744073709551615'", "1")) == "features[0].value"
+    let number = base.clone()
+    number.push(feature_text("edit", "number", "set"))
+    number.push("min = '0'\nmax = '18446744073709551615'\nstep = '1'\n")
+    let d = parse_definition(number, "trainer.toml")?
+    assert d.features[0].control is .Number(n) && n.at(std.u64.MAX)?.bits == std.u64.MAX
+    let signed = HEADER.clone()
+    signed.push(build_text("9", "i64", 4))
+    signed.push(feature_text("edit", "number", "set"))
+    signed.push("min = -9223372036854775808\nmax = 9223372036854775807\nstep = 1\n")
+    let s = parse_definition(signed, "trainer.toml")?
+    assert s.features[0].control is .Number(n) && n.at(std.u64.MAX)?.bits == 9223372036854775807
+    for step in ["1.0", "1e0", "-1", "0", "2"] {
+        assert definition_failure(signed.replace("step = 1", "step = $step")) == "features[0].step"
+    }
+}

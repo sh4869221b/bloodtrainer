@@ -1,0 +1,268 @@
+namespace core
+
+pub fn ValueType.signed(kind: ValueType) -> bool {
+    kind is .I8 | .I16 | .I32 | .I64
+}
+
+priv fn width_mask(kind: ValueType) -> u64 {
+    std.u64.MAX >> (64 - kind.width() * 8)
+}
+
+priv fn sign_bit(kind: ValueType) -> u64 {
+    1u64 << (kind.width() * 8 - 1)
+}
+
+/// Parse the user's integer input without applying floating-point conversions.
+pub fn integer_value(kind: ValueType, text: str) -> Scalar fails { InvalidNumber } {
+    if kind.floating() {
+        fail InvalidNumber { message: "expected an integer type" }
+    }
+    let mask = width_mask(kind)
+    if kind.signed() {
+        let value = std.num.parse_i64(text) catch { _ =>
+            fail InvalidNumber { message: "expected an in-range decimal integer" }
+        }
+        let high = (sign_bit(kind) - 1).to_i64()
+        let low = -high - 1
+        if value < low || value > high {
+            fail InvalidNumber { message: "integer exceeds target type range" }
+        }
+        return Scalar { kind, bits: value.to_u64() & mask }
+    }
+    if text.starts_with("+") || text.starts_with("-") {
+        fail InvalidNumber { message: "expected unsigned decimal digits" }
+    }
+    let value = std.num.parse_u64(text) catch { _ =>
+        fail InvalidNumber { message: "expected an in-range unsigned decimal integer" }
+    }
+    if value > mask {
+        fail InvalidNumber { message: "integer exceeds target type range" }
+    }
+    Scalar { kind, bits: value }
+}
+
+/// Ranks all integer values consecutively in numeric order, even for i64.
+pub fn Scalar.integer_rank(value: Scalar) -> u64 {
+    if value.kind.signed() { value.bits ^ sign_bit(value.kind) } else { value.bits }
+}
+
+pub fn integer_from_rank(kind: ValueType, rank: u64) -> Scalar fails { InvalidNumber } {
+    if kind.floating() || rank > width_mask(kind) {
+        fail InvalidNumber { message: "invalid integer rank for target type" }
+    }
+    Scalar { kind, bits: if kind.signed() { rank ^ sign_bit(kind) } else { rank } }
+}
+
+priv fn signed_integer(value: Scalar) -> i64 {
+    let mask = width_mask(value.kind)
+    if value.bits & sign_bit(value.kind) == 0 { value.bits.to_i64() }
+    else { -((mask ^ value.bits).to_i64()) - 1 }
+}
+
+pub fn Scalar.as_float(value: Scalar) -> f64 {
+    if value.kind == .F32 { std.f32.from_bits(value.bits.to_u32()).to_f64() }
+    else { std.f64.from_bits(value.bits) }
+}
+
+/// Numeric equality is used for finite observations and operation candidates.
+pub fn Scalar.number_equal(value: Scalar, other: Scalar) -> bool {
+    if value.kind != other.kind { return false }
+    if value.kind.floating() {
+        let a = value.as_float()
+        let b = other.as_float()
+        std.f64.is_finite(a) && std.f64.is_finite(b) && a == b
+    } else { value.bits == other.bits }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NonfiniteKind {
+    @std.Json(rename_all: "snake_case") NaN,
+    PositiveInfinity,
+    NegativeInfinity,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Observation {
+    Ok(Scalar),
+    Missing,
+    Nonfinite(NonfiniteKind),
+}
+
+pub fn Scalar.observation(value: Scalar) -> Observation {
+    if value.kind.floating() {
+        let number = value.as_float()
+        if std.f64.is_nan(number) { return .Nonfinite(.NaN) }
+        if !std.f64.is_finite(number) {
+            return .Nonfinite(if number > 0.0 { .PositiveInfinity } else { .NegativeInfinity })
+        }
+    }
+    .Ok(value)
+}
+
+/// A partial transfer has no numeric value.
+pub fn observe(kind: ValueType, bytes: [u8]) -> Observation {
+    if bytes.len() != kind.width() { return .Missing }
+    let bits = 0u64
+    for i in 0..bytes.len() {
+        bits |= bytes[i].to_u64() << (i * 8)
+    }
+    Scalar { kind, bits }.observation()
+}
+
+pub fn Scalar.encode_le(value: Scalar) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..value.kind.width() {
+        bytes.push((value.bits >> (i * 8)).to_u8())
+    }
+    bytes
+}
+
+pub fn Scalar.to_json_value(value: Scalar) -> std.json.Value fails { InvalidNumber } {
+    if value.observation() is .Nonfinite(_) {
+        fail InvalidNumber { message: "cannot encode a nonfinite numeric value" }
+    }
+    match value.kind {
+        .I8 | .I16 | .I32 => std.json.Value.from_i64(signed_integer(value)),
+        .I64 => .Str { value: "${signed_integer(value)}" },
+        .U8 | .U16 | .U32 => std.json.Value.from_u64(value.bits),
+        .U64 => .Str { value: "${value.bits}" },
+        .F32 => .Number { value: std.json.Number { text: std.json.encode(std.f32.from_bits(value.bits.to_u32())) } },
+        .F64 => std.json.Value.from_f64(value.as_float()),
+    }
+}
+
+/// JSON keeps 64-bit integers in strings. Smaller integers and floats use JSON numbers.
+pub fn scalar_from_json(kind: ValueType, json: std.json.Value) -> Scalar fails { InvalidNumber } {
+    if kind is .I64 | .U64 {
+        let text = json.as_str() ?? fail InvalidNumber { message: "expected a decimal integer string" }
+        return integer_value(kind, text)?
+    }
+    let .Number { value } = json else {
+        fail InvalidNumber { message: "expected a JSON number" }
+    }
+    if !kind.floating() { return integer_value(kind, value.text)? }
+    let bits = if kind == .F32 {
+        let number = std.json.decode<f32>(value.text) catch { _ =>
+            fail InvalidNumber { message: "expected a finite f32 number" }
+        }
+        std.f32.to_bits(number).to_u64()
+    } else {
+        let number = std.json.decode<f64>(value.text) catch { _ =>
+            fail InvalidNumber { message: "expected a finite f64 number" }
+        }
+        std.f64.to_bits(number)
+    }
+    let result = Scalar { kind, bits }
+    if result.observation() is .Nonfinite(_) {
+        fail InvalidNumber { message: "expected a finite floating-point number" }
+    }
+    result
+}
+
+pub fn Observation.to_json(observation: Observation) -> std.json.Value fails { InvalidNumber } {
+    let object = std.json.object()
+    match observation {
+        .Missing => object.push("state", .Str { value: "missing" }),
+        .Ok(value) => {
+            object.push("state", .Str { value: "ok" })
+            object.push("value", value.to_json_value()?)
+        },
+        .Nonfinite(kind) => {
+            object.push("state", .Str { value: "nonfinite" })
+            let label = match kind {
+                .NaN => "nan",
+                .PositiveInfinity => "positive_infinity",
+                .NegativeInfinity => "negative_infinity",
+            }
+            object.push("kind", .Str { value: label })
+        },
+    }
+    object.finish()
+}
+
+pub fn observation_from_json(kind: ValueType, json: std.json.Value) -> Observation fails { InvalidNumber } {
+    let state = json.get("state") catch { _ => fail InvalidNumber { message: "missing observation state" } }
+    match state.as_str() ?? "" {
+        "missing" => {
+            if json.len() == 1 { return .Missing }
+        },
+        "ok" => {
+            if json.len() == 2 {
+                let value = json.get("value") catch { _ => fail InvalidNumber { message: "missing observation value" } }
+                return .Ok(scalar_from_json(kind, value)?)
+            }
+        },
+        "nonfinite" => {
+            if kind.floating() && json.len() == 2 {
+                let label = json.get("kind") catch { _ => fail InvalidNumber { message: "missing nonfinite kind" } }
+                match label.as_str() ?? "" {
+                    "nan" => return .Nonfinite(.NaN),
+                    "positive_infinity" => return .Nonfinite(.PositiveInfinity),
+                    "negative_infinity" => return .Nonfinite(.NegativeInfinity),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    fail InvalidNumber { message: "invalid observation" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DifferenceDirection {
+    @std.Json(rename_all: "snake_case") Increase,
+    Decrease,
+}
+
+@derive(Show)
+pub enum Difference {
+    Integer(str),
+    Float(f64),
+    Missing,
+    Nonfinite,
+    Overflow(DifferenceDirection),
+}
+
+/// Returns current minus previous as a mathematical difference.
+pub fn difference(previous: Observation, current: Observation) -> Difference fails { InvalidNumber } {
+    if previous is .Missing || current is .Missing { return .Missing }
+    if previous is .Nonfinite(_) || current is .Nonfinite(_) { return .Nonfinite }
+    let .Ok(a) = previous else { return .Missing }
+    let .Ok(b) = current else { return .Missing }
+    if a.kind != b.kind {
+        fail InvalidNumber { message: "cannot compare observations with different types" }
+    }
+    if a.kind.floating() {
+        let from = a.as_float()
+        let to = b.as_float()
+        let delta = to - from
+        if !std.f64.is_finite(delta) {
+            return .Overflow(if to > from { .Increase } else { .Decrease })
+        }
+        return .Float(delta)
+    }
+    let from = a.integer_rank()
+    let to = b.integer_rank()
+    if to < from { .Integer("-${from - to}") } else { .Integer("${to - from}") }
+}
+
+pub fn Difference.to_json(delta: Difference) -> std.json.Value {
+    let object = std.json.object()
+    match delta {
+        .Missing => object.push("state", .Str { value: "missing" }),
+        .Nonfinite => object.push("state", .Str { value: "nonfinite" }),
+        .Integer(value) => {
+            object.push("state", .Str { value: "ok" })
+            object.push("value", .Str { value: value.clone() })
+        },
+        .Float(value) => {
+            object.push("state", .Str { value: "ok" })
+            object.push("value", std.json.Value.from_f64(value))
+        },
+        .Overflow(direction) => {
+            object.push("state", .Str { value: "overflow" })
+            object.push("direction", .Str { value: if direction == .Increase { "increase" } else { "decrease" } })
+        },
+    }
+    object.finish()
+}

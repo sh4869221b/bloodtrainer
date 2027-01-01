@@ -1,0 +1,141 @@
+namespace core.decimal
+
+@derive(Show)
+pub struct InvalidDecimal {
+    pub message: str,
+}
+
+// Blood's binary32 parser resolves decimal midpoints without double rounding.
+pub fn bits(text: str, single: bool) -> u64 fails { InvalidDecimal } {
+    if single {
+        let value = std.num.parse_f32(text) ?? fail InvalidDecimal { message: "expected a decimal number" }
+        if !value.is_finite() { fail InvalidDecimal { message: "expected a finite f32" } }
+        return value.to_bits().to_u64()
+    }
+    let value = std.num.parse_f64(text) ?? fail InvalidDecimal { message: "expected a decimal number" }
+    if !value.is_finite() { fail InvalidDecimal { message: "expected a finite f64" } }
+    value.to_bits()
+}
+
+priv struct Decimal {
+    coefficient: std.bigint.BigInt,
+    exponent: i64,
+    rounded: u64,
+}
+
+priv fn parse(text: str, single: bool) -> Decimal fails { InvalidDecimal } {
+    let rounded = bits(text, single)?
+    let end = text.find("e") ?? text.find("E") ?? text.len()
+    let mantissa = text[0..end].clone()
+    let integer = std.bigint.BigInt.parse_radix(mantissa.replace(".", ""), 10) ??
+        fail InvalidDecimal { message: "expected a decimal number" }
+    if integer.is_zero() { return Decimal { coefficient: integer, exponent: 0, rounded } }
+    let power = if end == text.len() { 0i64 } else {
+        std.num.parse_i64(text[end + 1..text.len()]) ?? fail InvalidDecimal { message: "decimal exponent out of range" }
+    }
+    // Bound exponent expansion before building powers of ten. Even the smallest
+    // f64 rounding midpoint (2^-1075) has a terminating decimal within this span.
+    if power < -1075 - end.to_i64() || power > 309 + end.to_i64() {
+        fail InvalidDecimal { message: "decimal exponent out of range" }
+    }
+    let fraction = if (try mantissa.find(".")) is .Ok(dot) { end - dot - 1 } else { 0 }
+    Decimal { coefficient: integer, exponent: power - fraction.to_i64(), rounded }
+}
+
+priv fn power10(n: i64) -> std.bigint.BigInt fails { InvalidDecimal } {
+    if n < 0 || n.to_u64() > std.bigint.MAX_LIMBS * 16 {
+        fail InvalidDecimal { message: "decimal scale out of range" }
+    }
+    std.bigint.BigInt.from_u64(10).pow(n.to_u32())
+}
+
+priv fn scaled(value: Decimal, exponent: i64) -> std.bigint.BigInt fails { InvalidDecimal } {
+    if value.coefficient.is_zero() || value.exponent == exponent { return value.coefficient.clone() }
+    value.coefficient.mul(power10(value.exponent - exponent)?)
+}
+
+pub fn compare(a: str, b: str) -> std.Ordering fails { InvalidDecimal } {
+    let left = parse(a, false)?
+    let right = parse(b, false)?
+    let e = std.num.min(left.exponent, right.exponent)
+    scaled(left, e)?.cmp(scaled(right, e)?)
+}
+
+/// Exact arithmetic progression in common decimal units. The last index is inclusive.
+pub struct Grid {
+    priv base: std.bigint.BigInt,
+    priv stride: std.bigint.BigInt,
+    priv exponent: i64,
+    priv single: bool,
+    priv first_bits: u64,
+    priv last_bits: u64,
+    pub last: u64,
+}
+
+pub fn Grid.at(g: Grid, index: u64) -> u64 fails { InvalidDecimal } {
+    if index > g.last { fail InvalidDecimal { message: "step index outside range" } }
+    // Exact integer arithmetic does not retain the sign of a declared zero.
+    if index == 0 { return g.first_bits }
+    if index == g.last { return g.last_bits }
+    let n = g.base.add(g.stride.mul(std.bigint.BigInt.from_u64(index)))
+    bits("${n}e${g.exponent}", g.single)?
+}
+
+pub fn Grid.contains(g: Grid, text: str) -> bool fails { InvalidDecimal } {
+    let value = parse(text, g.single)?
+    let e = std.num.min(g.exponent, value.exponent)
+    let unit = power10(g.exponent - e)?
+    let delta = scaled(value, e)?.sub(g.base.mul(unit))
+    if delta.is_neg() { return false }
+    let (index, remainder) = delta.div_rem(g.stride.mul(unit)) ??
+        fail InvalidDecimal { message: "step must be positive" }
+    remainder.is_zero() && index <= std.bigint.BigInt.from_u64(g.last)
+}
+
+// Consecutive finite values have consecutive ranks; both signed zeros share a rank.
+priv fn rank(raw: u64, single: bool) -> u64 {
+    let sign = if single { std.f32.SIGN.to_u64() } else { std.f64.SIGN }
+    if raw >= sign { sign - (raw - sign) } else { sign + raw }
+}
+
+priv fn distinct(g: Grid, lo: u64, hi: u64, first: u64, last: u64) -> bool fails { InvalidDecimal } {
+    let count = hi - lo
+    let gap = rank(last, g.single) - rank(first, g.single)
+    if gap < count { return false }
+    if count <= 1 { return true }
+    let shift = if g.single { 23u64 } else { 52u64 }
+    if first >> shift == last >> shift {
+        // One sign and exponent means uniform spacing. Below one ULP, rank
+        // only advances by 0 or 1, so the gap test suffices. Above it there
+        // are no collisions. At exactly one ULP, halfway ties alternate
+        // jumps of 0 and 2. Only even endpoints within one rank of count
+        // can exhibit that pattern, and the first two steps expose it.
+        if gap > count + 1 || first & 1 != 0 || last & 1 != 0 { return true }
+        let next = g.at(lo + 1)?
+        return next != first && next != g.at(lo + 2)?
+    }
+    let mid = lo + count / 2
+    let middle = g.at(mid)?
+    distinct(g, lo, mid, first, middle)? && distinct(g, mid, hi, middle, last)?
+}
+
+pub fn grid(min: str, max: str, step: str, single: bool) -> Grid fails { InvalidDecimal } {
+    let low = parse(min, single)?
+    let high = parse(max, single)?
+    let increment = parse(step, single)?
+    if !increment.coefficient.is_pos() || increment.rounded == 0 {
+        fail InvalidDecimal { message: "step must be positive in the target type" }
+    }
+    let e = std.num.min(low.exponent, std.num.min(high.exponent, increment.exponent))
+    let base = scaled(low, e)?
+    let stride = scaled(increment, e)?
+    let span = scaled(high, e)?.sub(base)
+    if span.is_neg() { fail InvalidDecimal { message: "minimum exceeds maximum" } }
+    let (steps, remainder) = span.div_rem(stride) ?? fail InvalidDecimal { message: "step must be positive" }
+    if !remainder.is_zero() { fail InvalidDecimal { message: "step does not reach maximum" } }
+    let collision = InvalidDecimal { message: "adjacent values round to the same number" }
+    let last = steps.to_u64_checked() ?? fail collision
+    let g = Grid { base, stride, exponent: e, single, last, first_bits: low.rounded, last_bits: high.rounded }
+    if !distinct(g, 0, last, g.first_bits, g.last_bits)? { fail collision }
+    g
+}

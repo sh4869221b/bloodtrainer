@@ -1,0 +1,51 @@
+namespace core.decimal
+
+test "decimal steps use the original minimum and exact decimal membership" {
+    let g = grid("-0.3", "0.60", "1E-1", true)?
+    assert g.last == 9
+    assert g.at(0)? == bits("-0.3", true)?
+    assert g.at(3)? == 0
+    assert g.at(5)? == bits("0.2", true)?
+    assert g.at(9)? == bits("0.6", true)?
+    assert g.contains("+2.00e-1")?
+    assert !g.contains("0.200000000000000000001")?
+    assert !g.contains("-0.4")? && !g.contains("0.7")?
+    assert (try g.at(10)) is .Err(_)
+    assert compare("0.30000000000000001", "3e-1")? == .Greater
+    assert compare("-2.5e2", "-250.00")? == .Equal
+}
+
+test "direct decimal rounding distinguishes ties from just above a binary32 midpoint" {
+    assert bits("1.000000059604644775390625", true)? == 0x3f800000
+    assert bits("1.000000059604644775390626", true)? == 0x3f800001
+    assert bits("1.000000178813934326171875", true)? == 0x3f800002
+    assert bits("9007199254740993", false)? == 0x4340000000000000
+    assert bits("9007199254740995", false)? == 0x4340000000000002
+    assert bits("5e-324", false)? == 1
+    assert bits("-0.0", true)? == 0x80000000
+    assert grid("-0.0", "1", "0.5", true)?.at(0)? == 0x80000000
+}
+
+test "grid rejects impossible or collapsed settings including alternating halfway ties" {
+    assert (try grid("0", "1", "0.3", false)) is .Err(_)
+    assert (try grid("1", "0", "1", true)) is .Err(_)
+    assert (try grid("0", "1", "-1", false)) is .Err(_)
+    assert (try grid("0", "0", "0", false)) is .Err(_)
+    assert (try grid("0", "0", "1e-99", true)) is .Err(_)
+    assert (try grid("0", "1", "1e-999999999", false)) is .Err(_)
+    assert (try grid("16777217", "16777221", "2", true)) is .Err(_)
+    assert (try grid("-16777221", "-16777217", "2", true)) is .Err(_)
+    assert (try grid("-1e-46", "1e-46", "2e-46", true)) is .Err(_)
+    assert (try grid("0", "1e39", "1e39", true)) is .Err(_)
+    assert (try bits("nan", true)) is .Err(_)
+    assert (try bits("-inf", false)) is .Err(_)
+    assert (try bits("2e308", false)) is .Err(_)
+}
+
+test "large exact ranges stop at the first unrepresentable adjacent integer" {
+    let g = grid("-9007199254740992", "9007199254740992", "1", false)?
+    assert g.last == 18014398509481984
+    assert g.at(g.last - 1)? == bits("9007199254740991", false)?
+    assert (try grid("0", "9007199254740993", "1", false)) is .Err(_)
+    assert (try grid("0", "1e300", "1e-300", false)) is .Err(_)
+}

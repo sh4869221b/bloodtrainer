@@ -1,6 +1,6 @@
 namespace bloodtrainer
 
-priv const USAGE: str = "bloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]"
+priv const USAGE: str = "bloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
 
 @derive(std.Json)
 priv struct Response<T> {
@@ -56,10 +56,15 @@ priv fn run(args: Vec<str>) -> u8
         std.sys.Stdio.write_out("$USAGE\n")?
         return 0
     }
+    if args.len() > words.len() + 1 { return error(json, 2, "arguments", USAGE)? }
+    if words.len() == 3 && words[0] == "validate" && (words[1] == "--file" || words[1] == "--project") {
+        let path = if words[1] == "--project" { std.path.join(words[2], "trainer.toml") } else { words[2].clone() }
+        return validate(path, json)?
+    }
     let register = words.len() == 4 && words[1] == "--register"
     let unregister = words.len() == 3 && words[1] == "--unregister"
     let running = words.len() >= 2 && words[1] == "--running"
-    if words.is_empty() || words[0] != "games" || args.len() > words.len() + 1 ||
+    if words.is_empty() || words[0] != "games" ||
         (words.len() != 1 && !register && !unregister && !running) {
         return error(json, 2, "arguments", USAGE)?
     }
