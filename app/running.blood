@@ -13,6 +13,22 @@ priv fn show_running(home: str, data: str, words: Vec<str>, json: bool) -> u8
         return error(json, 2, "arguments", USAGE)?
     }
     let end: u64 = if local { 4 } else { 5 }
+    let definition: Option<core.BuildFields> = .None
+    if words.len() >= end + 2 && words[end] == "--file" {
+        let path = words[end + 1]
+        let raw = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024) catch { e => {
+            let code: u8 = match e.kind {
+                .NotFound => 3,
+                .Denied | .NotPermitted => 4,
+                _ => 1,
+            }
+            return error(json, code, path, e.kind.message())?
+        } }
+        let text = raw.to_str() ?? return error(json, 2, path, "definition must be UTF-8")?
+        let fields = core.read_build_fields(text) catch { e => return error(json, 2, path, e.message)? }
+        definition = .Some(fields)
+        end += 2
+    }
     let wait_ms = 0u64
     let selection: Option<u64> = .None
     if words.len() == end + 2 && words[end] == "--wait" {
@@ -41,6 +57,10 @@ priv fn show_running(home: str, data: str, words: Vec<str>, json: bool) -> u8
     if selection is .Some(pid) && !result.select(pid, words[end + 2]) {
         return error(json, 3, "--select", "selected game instance is no longer a match")?
     }
+    if definition is .Some(fields) {
+        let check = core.check_build(library, result, fields, [])
+        result.compatibility = .Some(check)
+    }
     if json {
         let response = Response { ok: true, code: 0u8, data: result, message: "" }
         std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
@@ -61,6 +81,10 @@ priv fn show_running(home: str, data: str, words: Vec<str>, json: bool) -> u8
         std.sys.Stdio.write_out("Multiple candidates. Select one with --select PID START_TICKS.\n")?
     } else if result.candidates.is_empty() {
         std.sys.Stdio.write_out("No matching game instance found.\n")?
+    }
+    if result.compatibility is .Some(check) {
+        let build = check.observed_build ?? "unknown"
+        std.sys.Stdio.write_out("Build ${std.json.encode(build)}   ${std.json.encode(check.status)}   ${check.checked_at}\n  ${check.reason}\n")?
     }
     for warning in result.warnings {
         std.sys.Stdio.eprintln("${std.json.encode(warning.path)}: ${warning.reason}")

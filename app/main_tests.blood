@@ -55,3 +55,32 @@ test "running games waits only for the requested duration and rejects stale sele
         assert run(["games", "--running", "--steam", "77", "../Game.exe"])? == 2
     }
 }
+
+test "games --file distinguishes an unconfirmed build from an invalid definition" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/player")
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/self/status", "Uid:\t1000\t1000\t1000\t1000\n")?
+        std.sys.write_text("/Game.exe", "fixture")?
+        core.register("/home/player/.local/share", "pier", "/Game.exe")?
+        std.sys.write_text("/trainer.toml", r#"
+            schema_version = 1
+            [game]
+            source = "local"
+            local_id = "pier"
+            executable = "Game.exe"
+            offline_only = true
+            [[builds]]
+            id = "1.0.0.0"
+        "#)?
+        let args: Vec<str> = ["games", "--running", "--local", "pier", "--file", "/trainer.toml", "--json"]
+        assert run(args)? == 0
+        let response = std.json.decode<Response<core.RunningGames>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert response.data.compatibility is .Some(check) && check.status == .Unconfirmed
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("/trainer.toml", "schema_version = 2")?
+        assert run(args)? == 2
+        let problem = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert problem.data.target == "/trainer.toml" && problem.data.cause.contains("schema_version")
+    }
+}

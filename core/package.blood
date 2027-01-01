@@ -2,9 +2,9 @@ Package {
     name: "core"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "toml", source: .Blood }
     ]
     test_deps: [
-        Dep { name: "toml", source: .Blood }
         Dep { name: "zip", source: .Blood }
     ]
 }

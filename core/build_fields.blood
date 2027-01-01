@@ -1,0 +1,76 @@
+namespace core
+
+pub struct BuildFields {
+    pub steam_app_id: Option<u64> = .None,
+    pub local_id: Option<str> = .None,
+    pub executable: str,
+    pub builds: Vec<str>,
+}
+
+@derive(Show)
+pub struct InvalidBuildFields {
+    pub message: str,
+}
+
+priv fn positive_build_id(id: [u8]) -> bool {
+    let positive = false
+    for byte in id {
+        if !std.text.is_ascii_digit(byte) { return false }
+        if byte != '0' { positive = true }
+    }
+    positive
+}
+
+/// Read only the game identification and build declarations needed for compatibility.
+pub fn read_build_fields(text: str) -> BuildFields fails { InvalidBuildFields } {
+    let document = toml.parse(text) catch { e =>
+        fail InvalidBuildFields { message: "TOML at ${e.line}:${e.col}: ${e.msg}" }
+    }
+    if document.get_int("schema_version") != .Some(1) {
+        fail InvalidBuildFields { message: "schema_version must be 1" }
+    }
+    let game = document.get_table("game") ?? fail InvalidBuildFields { message: "game table is required" }
+    let source = game.get_str("source") ?? fail InvalidBuildFields { message: "game.source is required" }
+    if game.get_bool("offline_only") != .Some(true) {
+        fail InvalidBuildFields { message: "game.offline_only must be true" }
+    }
+    let executable = game.get_str("executable") ?? fail InvalidBuildFields { message: "game.executable is required" }
+    if executable.trim().is_empty() || executable == "." || executable == ".." ||
+        executable.contains("/") || executable.contains("\\") || executable.contains(":") ||
+        executable.contains("\0") {
+        fail InvalidBuildFields { message: "game.executable must be a file name" }
+    }
+    let result = BuildFields { executable, builds: [] }
+    match source {
+        "steam" => {
+            let app_id = game.get_int("steam_app_id") ?? fail InvalidBuildFields { message: "game.steam_app_id is required" }
+            if app_id <= 0 || app_id > 4294967295 || game.get("local_id").is_some() {
+                fail InvalidBuildFields { message: "Steam games require only a valid positive game.steam_app_id" }
+            }
+            result.steam_app_id = .Some(app_id.to_u64())
+        },
+        "local" => {
+            let id = game.get_str("local_id") ?? fail InvalidBuildFields { message: "game.local_id is required" }
+            validate_id(id) catch { _ => fail InvalidBuildFields { message: "invalid game.local_id" } }
+            if game.get("steam_app_id").is_some() {
+                fail InvalidBuildFields { message: "local games may only specify game.local_id" }
+            }
+            result.local_id = .Some(id)
+        },
+        _ => fail InvalidBuildFields { message: "game.source must be steam or local" },
+    }
+    let declarations = document.get_array("builds") ?? fail InvalidBuildFields { message: "builds array is required" }
+    if declarations.is_empty() {
+        fail InvalidBuildFields { message: "at least one build is required" }
+    }
+    let seen = Set.new<str>()
+    for declaration in declarations {
+        let id = declaration.get_str("id") ?? fail InvalidBuildFields { message: "builds.id must be a string" }
+        if id.trim().is_empty() || id.contains("\0") || (source == "steam" && !positive_build_id(id)) {
+            fail InvalidBuildFields { message: "invalid builds.id" }
+        }
+        if !seen.insert(id.clone()) { fail InvalidBuildFields { message: "duplicate builds.id: $id" } }
+        result.builds.push(id)
+    }
+    result
+}

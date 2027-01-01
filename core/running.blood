@@ -24,6 +24,7 @@ pub struct RunningGames {
     pub configured_tool: Option<str> = .None,
     pub candidates: Vec<RunningGame> = [],
     pub selection_required: bool = false,
+    @std.Json(omit_empty: true) pub compatibility: Option<BuildCheck> = .None,
     pub warnings: Vec<Warning> = [],
 }
 
@@ -31,6 +32,7 @@ pub struct RunningGames {
 pub enum DetectionError { NotInstalled, InvalidExecutable, Io(std.sys.IoError) }
 
 pub fn RunningGames.select(mut result: RunningGames, pid: u64, started: str) -> bool {
+    result.compatibility = .None
     for i in 0..result.candidates.len() {
         if result.candidates[i].pid == pid && result.candidates[i].start_ticks == started {
             let chosen = result.candidates[i].clone()

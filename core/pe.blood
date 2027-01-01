@@ -1,0 +1,218 @@
+namespace core.pe
+
+@derive(Show)
+pub struct InvalidPE {
+    pub reason: str,
+}
+
+pub struct Image {
+    pub x64: bool,
+    pub product_version: Option<str>,
+}
+
+@derive(Copy)
+priv struct Region {
+    offset: u64,
+    size: u64,
+}
+
+priv fn read_region(fd: std.os.Fd, bounds: Region, at: u64, count: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    if at > bounds.size || count > bounds.size - at {
+        fail InvalidPE { reason: "PE data extends beyond its bounds" }
+    }
+    std.sys.Fs.read_exact_at(fd, bounds.offset + at, count)?
+}
+
+priv fn word(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(bytes, at).to_u64()
+}
+
+priv fn dword(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+// Version resources are addressed by virtual address, not raw file offset.
+priv fn file_offset(sections: [u8], file: Region, rva: u64, count: u64) -> u64 fails { InvalidPE } {
+    let found: Option<u64> = .None
+    for i in 0u64..sections.len() / 40 {
+        let at = i * 40
+        let virtual_size = dword(sections, at + 8)
+        let start = dword(sections, at + 12)
+        let raw_size = dword(sections, at + 16)
+        let raw = dword(sections, at + 20)
+        let span = std.num.max(virtual_size, raw_size)
+        if rva < start || rva - start >= span { continue }
+        let delta = rva - start
+        if found.is_some() || delta > raw_size || count > raw_size - delta ||
+            count > span - delta || raw > file.size || raw_size > file.size - raw {
+            fail InvalidPE { reason: "invalid or ambiguous PE resource section" }
+        }
+        found = .Some(raw + delta)
+    }
+    found ?? fail InvalidPE { reason: "PE resource address is not file-backed" }
+}
+
+priv fn resource_entries(fd: std.os.Fd, resource: Region, at: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    let header = read_region(fd, resource, at, 16)?
+    let count = word(header, 12) + word(header, 14)
+    read_region(fd, resource, at + 16, count * 8)?
+}
+
+priv fn directory_offset(value: u64) -> u64 fails { InvalidPE } {
+    if value & 0x80000000 == 0 {
+        fail InvalidPE { reason: "expected a PE resource directory" }
+    }
+    value & 0x7fffffff
+}
+
+priv fn version_leaf(fd: std.os.Fd, file: Region, sections: [u8], resource: Region, at: u64) -> Option<str>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    if at & 0x80000000 != 0 {
+        fail InvalidPE { reason: "expected a VERSIONINFO data entry" }
+    }
+    let entry = read_region(fd, resource, at, 16)?
+    let size = dword(entry, 4)
+    if size < 40 {
+        fail InvalidPE { reason: "truncated VERSIONINFO header" }
+    }
+    let offset = file_offset(sections, file, dword(entry, 0), size)?
+    let header = read_region(fd, file, offset, 40)?
+    // VS_VERSIONINFO starts with three words, then its NUL-terminated UTF-16 key.
+    let key = std.bytes.of_str("VS_VERSION_INFO")
+    for i in 0u64..key.len() {
+        if word(header, 6 + 2 * i) != key[i].to_u64() {
+            fail InvalidPE { reason: "invalid VERSIONINFO key" }
+        }
+    }
+    let total = word(header, 0)
+    let value_size = word(header, 2)
+    if total < 40 || total > size || word(header, 4) != 0 || word(header, 36) != 0 {
+        fail InvalidPE { reason: "invalid VERSIONINFO header" }
+    }
+    if value_size == 0 { return .None }
+    if value_size != 52 || total < 40 + value_size {
+        fail InvalidPE { reason: "invalid VS_FIXEDFILEINFO size" }
+    }
+    let fixed = read_region(fd, file, offset + 40, value_size)?
+    if dword(fixed, 0) != 0xfeef04bd || dword(fixed, 4) != 0x00010000 {
+        fail InvalidPE { reason: "invalid VS_FIXEDFILEINFO signature or structure version" }
+    }
+    // dwProductVersionMS/LS (not dwFileVersionMS/LS).
+    let hi = dword(fixed, 16)
+    let lo = dword(fixed, 20)
+    if hi == 0 && lo == 0 { return .None }
+    .Some("${hi >> 16}.${hi & 0xffff}.${lo >> 16}.${lo & 0xffff}")
+}
+
+priv fn product_version(fd: std.os.Fd, file: Region, sections: [u8], resource: Region) -> Option<str>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    let root = resource_entries(fd, resource, 0)?
+    let version_dir: Option<u64> = .None
+    for i in 0u64..root.len() / 8 {
+        if dword(root, i * 8) != 16 { continue } // RT_VERSION
+        if version_dir.is_some() {
+            fail InvalidPE { reason: "duplicate VERSIONINFO resource type" }
+        }
+        version_dir = .Some(directory_offset(dword(root, i * 8 + 4))?)
+    }
+    let .Some(at) = version_dir else { return .None }
+    let names = resource_entries(fd, resource, at)?
+    if names.is_empty() || names.len() / 8 > 4096 {
+        fail InvalidPE { reason: "invalid VERSIONINFO resource directory size" }
+    }
+    let remaining = 4096u64
+    let version: Option<str> = .None
+    let missing = false
+    let name_ids = std.Set.new<u64>()
+    for i in 0u64..names.len() / 8 {
+        let name = dword(names, i * 8)
+        if name_ids.contains(name) {
+            fail InvalidPE { reason: "duplicate VERSIONINFO name" }
+        }
+        name_ids.insert(name)
+        // VERSIONINFO names are usually numeric IDs but PE also permits strings.
+        if name & 0x80000000 != 0 {
+            let name_at = name & 0x7fffffff
+            let length = read_region(fd, resource, name_at, 2)?
+            let _ = read_region(fd, resource, name_at + 2, word(length, 0) * 2)?
+        }
+        let langs = resource_entries(fd, resource, directory_offset(dword(names, i * 8 + 4))?)?
+        let count = langs.len() / 8
+        if count == 0 || count > remaining {
+            fail InvalidPE { reason: "invalid VERSIONINFO language directory size" }
+        }
+        remaining -= count
+        let language_ids = std.Set.new<u64>()
+        for j in 0u64..count {
+            let lang = dword(langs, j * 8)
+            if lang > 0xffff || language_ids.contains(lang) {
+                fail InvalidPE { reason: "invalid or duplicate VERSIONINFO language ID" }
+            }
+            language_ids.insert(lang)
+            let value = version_leaf(fd, file, sections, resource, dword(langs, j * 8 + 4))?
+            if value is .Some(v) {
+                if version.is_some() && version != value {
+                    fail InvalidPE { reason: "conflicting VERSIONINFO product versions" }
+                }
+                version = .Some(v.clone())
+            } else {
+                missing = true
+            }
+        }
+    }
+    if missing { return .None }
+    version
+}
+
+/// Inspect an opened PE file with bounded positional reads. The caller retains the descriptor.
+pub fn inspect(fd: std.os.Fd, size: u64, read_version: bool) -> Image
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    let file = Region { offset: 0, size }
+    let dos = read_region(fd, file, 0, 64)?
+    let pe = dword(dos, 60)
+    if word(dos, 0) != 0x5a4d || pe < 64 {
+        fail InvalidPE { reason: "invalid DOS header" }
+    }
+    let coff = read_region(fd, file, pe, 24)?
+    if dword(coff, 0) != 0x4550 {
+        fail InvalidPE { reason: "invalid PE signature" }
+    }
+    let count = word(coff, 6)
+    let option_size = word(coff, 20)
+    let characteristics = word(coff, 22)
+    if count == 0 || count > 96 || option_size < 2 ||
+        characteristics & 0x0002 == 0 || characteristics & 0x2000 != 0 {
+        fail InvalidPE { reason: "invalid PE executable header" }
+    }
+    let optional = read_region(fd, file, pe + 24, option_size)?
+    let magic = word(optional, 0)
+    if magic != 0x10b && magic != 0x20b {
+        fail InvalidPE { reason: "invalid PE optional-header magic" }
+    }
+    let fixed_size = if magic == 0x20b { 112u64 } else { 96u64 }
+    if option_size < fixed_size {
+        fail InvalidPE { reason: "truncated PE optional header" }
+    }
+    let dirs = dword(optional, fixed_size - 4)
+    if dirs > (option_size - fixed_size) / 8 {
+        fail InvalidPE { reason: "invalid PE data-directory count" }
+    }
+    let sections = read_region(fd, file, pe + 24 + option_size, count * 40)?
+    let x64 = word(coff, 4) == 0x8664 && magic == 0x20b
+    if !x64 || !read_version || dirs < 3 {
+        return Image { x64, product_version: .None }
+    }
+    let resource_rva = dword(optional, fixed_size + 16)
+    let resource_size = dword(optional, fixed_size + 20)
+    if resource_rva == 0 && resource_size == 0 {
+        return Image { x64, product_version: .None }
+    }
+    if resource_rva == 0 || resource_size == 0 {
+        fail InvalidPE { reason: "invalid PE resource-directory location" }
+    }
+    let resource_offset = file_offset(sections, file, resource_rva, resource_size)?
+    let resource = Region { offset: resource_offset, size: resource_size }
+    Image { x64, product_version: product_version(fd, file, sections, resource)? }
+}
