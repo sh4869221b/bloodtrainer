@@ -1,6 +1,6 @@
 # BloodTrainer
 
-Linux 向けのゲームトレーナーです。現在は Steam のゲーム検出、ローカルゲームの登録、Proton で起動した本体の識別と起動環境の診断が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
+Linux 向けのゲームトレーナーです。現在は Steam のゲーム検出、ローカルゲームの登録、Proton で起動した本体の識別、起動環境の診断、定義の対応ビルドとの照合が使えます。ゲームへの接続、メモリの変更、オーバーレイは未実装です。
 
 ## ビルド
 
@@ -48,6 +48,26 @@ blood --frozen build bloodtrainer.main -o ./bloodtrainer
 | `unknown` または JSON の `null` | 確認できない項目。起動時刻が同じ単位に収まる場合も順序は未確認 |
 
 Steam の `configured_tool` は設定上の候補です。`proton_version` は実際のローダーに対応する版、`runtime_version` は実行環境の版です。Runtime 4 の App ID `4183110` は `runtime_app_id` に表示します。候補の検出や選択だけでは、実行ビルドの互換性やメモリ操作の可否は確定しません。
+
+## 定義の対応ビルドと照合する
+
+```sh
+./bloodtrainer games --running --local harbor-relay --file trainer.toml --json
+./bloodtrainer games --running --steam 12345 Game.exe --file trainer.toml --wait 30
+```
+
+`--file` にはゲーム別の TOML 定義を指定します。`--wait` や `--select` を使う場合は `--file trainer.toml` の後に付けてください。対象を1件に絞り、ゲームの ID、読み込まれた本体のファイル名、x86-64 形式、対応ビルドを確認します。手動登録では Windows の製品バージョン、Steam では該当インストール先のビルド番号を使います。
+
+JSON の `ok` は診断処理の成否です。照合結果は `data.compatibility` の `status`、根拠は `reason`、確認日時は `checked_at`、確認できた版は `observed_build` に入ります。
+
+| 判定 | 意味 |
+| --- | --- |
+| `match` | 起動中の本体と定義の対応ビルドが一致 |
+| `unconfirmed` | 候補が一意でない、版が不明、起動後にファイルが更新された可能性があるなど、確認材料が不足 |
+| `mismatch` | ゲーム、ファイル名、対象 CPU、対応ビルドのいずれかが不一致 |
+| `known_issue` | 該当ビルドに既知の不具合の報告がある |
+
+Core は作者確認と利用者報告を区別します。現在の CLI は外部の報告を取得しないため、`reports` は空です。ビルド照合だけでは、定義の操作項目や参照先の正しさ、メモリ変更の可否は確定しません。
 
 ## Windows 試験ゲーム Harbor Relay
 

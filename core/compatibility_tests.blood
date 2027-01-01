@@ -1,0 +1,98 @@
+namespace core
+
+test "only an exact supported build selects references and reports cannot extend support" {
+    let definition = BuildFields { local_id: .Some("pier"), executable: "Game.exe", builds: ["1.0.0.0", "1.2.0.0"] }
+    let checked = "2027-01-01T11:00:00Z"
+    let author = BuildReport {
+        build_id: "1.2.0.0", source: .Author, finding: .Verified,
+        reason: "tested after restart", checked_at: "2027-01-01T09:00:00Z",
+    }
+    let match_result = compare_build(definition, "1.2.0.0", [author.clone()], checked)
+    assert match_result.status == .Match && match_result.matched_build() == .Some("1.2.0.0")
+    assert match_result.checked_at == checked && match_result.reports[0].source == .Author
+    let unsupported = BuildReport { build_id: "1.1.0.0", source: .User, ..author }
+    let other = compare_build(definition, "1.1.0.0", [unsupported], checked)
+    assert other.status == .Mismatch && other.matched_build().is_none()
+}
+
+test "known issues and indistinguishable releases block a listed build without hiding evidence" {
+    let definition = BuildFields { steam_app_id: .Some(77), executable: "Game.exe", builds: ["42", "43"] }
+    let author = BuildReport {
+        build_id: "42", source: .Author, finding: .Verified,
+        reason: "verified", checked_at: "2027-01-01T08:00:00Z",
+    }
+    let issue = BuildReport {
+        build_id: "42", source: .User, finding: .KnownIssue,
+        reason: "wrong value after load", checked_at: "2027-01-01T09:00:00Z",
+    }
+    let at = "2027-01-01T10:00:00Z"
+    let blocked = compare_build(definition, "42", [issue.clone(), author.clone()], at)
+    assert blocked.status == .KnownIssue && blocked.matched_build().is_none()
+    assert blocked.reports.len() == 2 && blocked.reports[0].source == .User
+    assert blocked.reports[0].reason == issue.reason && blocked.reports[0].checked_at == issue.checked_at
+    let unaffected = compare_build(definition, "43", [issue], at)
+    assert unaffected.matched_build() == .Some("43") && unaffected.reports.is_empty()
+    let conflict = BuildReport { finding: .Ambiguous, reason: "two releases use 42", ..author }
+    let unknown = compare_build(definition, "42", [conflict], at)
+    assert unknown.status == .Unconfirmed && unknown.matched_build().is_none()
+}
+
+test "check the selected instance, source, game ID and filename before considering a build" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let library = Library {}
+        let definition = BuildFields { local_id: .Some("pier"), executable: "Pier.exe", builds: ["1.0.0.0"] }
+        let running = RunningGames { game_app_id: .Some(77) }
+        assert check_build(library, running, definition, []).status == .Mismatch
+        running.game_app_id = .None
+        running.local_id = .Some("other")
+        assert check_build(library, running, definition, []).status == .Mismatch
+        running.local_id = .Some("pier")
+        assert check_build(library, running, definition, []).status == .Unconfirmed
+        let game = RunningGame {
+            pid: 21, start_ticks: "100", executable: "/games/Other.exe", launch_order: "game_first",
+            route: "unknown", proton_version: .None, runtime_version: .None, runtime_app_id: .None,
+        }
+        running.candidates.push(game.clone())
+        assert check_build(library, running, definition, []).status == .Mismatch
+        running.candidates.push(RunningGame { pid: 22, ..game })
+        running.selection_required = true
+        assert check_build(library, running, definition, []).status == .Unconfirmed
+    }
+}
+
+test "Steam uses the selected installation and refuses changes since launch" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-build")?
+        defer std.r#test.TempDir.close(move temp)?
+        let apps = temp.join("steamapps")?
+        let install = "$apps/common/Pier"
+        std.sys.Fs.make_dir_all(install)?
+        let file = "$apps/appmanifest_77.acf"
+        std.sys.write_text(file, "AppState { appid 77 name Pier installdir Pier buildid 4312 }")?
+        let info = std.sys.Fs.stat(file)?
+        let before = std.num.max(info.changed.ns, info.modified.ns)
+        let game = SteamGame { app_id: 77, name: "Pier", install_dir: install.clone(), build_id: "4312" }
+        let library = Library { steam: [game] }
+        let path = "$install/bin/Game.exe"
+        assert steam_build(library, 77, path, before + 1) == .Some("4312")
+        assert steam_build(library, 77, path, before).is_none()
+        assert steam_build(library, 77, "$install Demo/Game.exe", before + 1).is_none()
+        assert steam_build(library, 78, path, before + 1).is_none()
+        std.sys.write_text(file, "AppState { appid 77 name Pier installdir Pier buildid 4313 }")?
+        assert steam_build(library, 77, path, std.i64.MAX).is_none()
+    }
+}
+
+test "start-time bound uses the kernel clock rate and refuses missing timing data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.write_text("/proc/stat", "cpu 0 0 0\nbtime 1000\n")?
+        assert started_after_ns(125).is_none()
+        let aux = std.bytes.Bytes.new()
+        aux.push_u64_le(17)
+        aux.push_u64_le(250)
+        std.sys.Fs.write("/proc/self/auxv", std.bytes.Bytes.into_vec(move aux))?
+        assert started_after_ns(125) == .Some(1_000_500_000_000)
+        assert started_after_ns(std.u64.MAX).is_none()
+    }
+}

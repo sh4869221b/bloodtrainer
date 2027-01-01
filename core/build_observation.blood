@@ -1,0 +1,106 @@
+namespace core
+
+/// Linux exposes the start time in clock ticks since boot. Use the kernel's
+/// clock rate and the lower bound of btime, which is rounded to whole seconds.
+priv fn started_after_ns(ticks: u64) -> Option<i64> needs { std.sys.Fs } {
+    let aux = std.sys.Fs.read_regular_bounded("/proc/self/auxv", 65536) ?? return .None
+    let hz = 0u64
+    for i in 0..aux.len() / 16 {
+        let key = std.bytes.load_u64_le(aux.view_of(), i * 16)
+        if key == 0 { break }
+        if key == 17 { // AT_CLKTCK on x86_64 Linux
+            hz = std.bytes.load_u64_le(aux.view_of(), i * 16 + 8)
+            break
+        }
+    }
+    if hz == 0 || hz > 1_000_000_000 { return .None }
+    let stat = proc_text("/proc/stat", 1024 * 1024)?
+    for line in std.text.lines_views(stat) {
+        if !line.starts_with("btime ") { continue }
+        let boot = std.num.parse_u64(line[6..line.len()]) ?? return .None
+        let billion = 1_000_000_000u64
+        let limit = std.i64.MAX.to_u64() / billion
+        if boot == 0 || boot >= limit || ticks / hz >= limit - boot { return .None }
+        return .Some(((boot + ticks / hz) * billion + (ticks % hz) * billion / hz).to_i64())
+    }
+    .None
+}
+
+priv fn predates_launch(info: std.sys.Stat, start: i64) -> bool {
+    info.kind == .File && info.file_id().is_some() &&
+        info.modified.ns > 0 && info.changed.ns > 0 &&
+        info.modified.ns < start && info.changed.ns < start
+}
+
+priv fn steam_build(library: Library, app_id: u64, path: str, start: i64)
+    -> Option<str> needs { std.sys.Fs } {
+    let build: Option<str> = .None
+    for game in library.steam {
+        if game.app_id != app_id { continue }
+        let install = std.sys.Fs.resolve(game.install_dir) ?? return .None
+        if !path.starts_with("$install/") { continue }
+        if build.is_some() { return .None }
+        let common = std.path.parent(game.install_dir) ?? return .None
+        let apps = std.path.parent(common) ?? return .None
+        let file = "$apps/appmanifest_${app_id}.acf"
+        let fd = std.sys.Fs.open(file, .ReadNonBlock) ?? return .None
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = std.sys.Fs.stat_fd(fd) ?? return .None
+        if !predates_launch(info, start) { return .None }
+        let raw = std.sys.Fs.read_regular_bounded_fd(fd, 16 * 1024 * 1024) ?? return .None
+        let text = raw.to_str() ?? return .None
+        let current = core.vdf.manifest(text) ?? return .None
+        let after = stat_follow(file) ?? return .None
+        if after != info || current.app_id != "$app_id" || current.build_id != game.build_id ||
+            std.path.join(common, current.install_dir) != game.install_dir { return .None }
+        build = .Some(current.build_id)
+    }
+    build
+}
+
+priv enum ObservationError { Unconfirmed(str), WrongArchitecture }
+
+priv fn observe_build(library: Library, hit: RunningGame, definition: BuildFields) -> str
+    needs { std.sys.Fs } fails { ObservationError } {
+    let target = if definition.steam_app_id is .Some(id) {
+        GameTarget.Steam { app_id: id, executable: definition.executable.clone() }
+    } else {
+        GameTarget.Local(definition.local_id.clone() ?? fail .Unconfirmed("missing local game ID"))
+    }
+    let files = target_files(library, target) ?? fail .Unconfirmed("installation unavailable")
+    let ticks = std.num.parse_u64(hit.start_ticks) ?? fail .Unconfirmed("unknown process start")
+    let start = started_after_ns(ticks) ?? fail .Unconfirmed("unknown process start")
+    let path = hit.executable
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail .Unconfirmed("cannot open executable")
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? fail .Unconfirmed("cannot identify executable")
+    if !predates_launch(info, start) {
+        fail .Unconfirmed("executable may have changed since launch")
+    }
+
+    let image = core.pe.inspect(fd, info.len, definition.local_id.is_some()) catch {
+        core.pe.InvalidPE { reason } => fail .Unconfirmed(reason),
+        std.sys.IoError { .. } => fail .Unconfirmed("cannot read executable metadata"),
+    }
+    let build = if definition.steam_app_id is .Some(id) {
+        steam_build(library, id, path, start)
+    } else {
+        image.product_version
+    }
+
+    // Recheck the active mapping and process after reading both files. A path,
+    // an installed build number or a prior selection alone cannot prove a match.
+    let dir = "/proc/${hit.pid}"
+    let maps = proc_text("$dir/maps", 16 * 1024 * 1024) ?? fail .Unconfirmed("game mapping unavailable")
+    let after = stat_follow(path) ?? fail .Unconfirmed("executable unavailable")
+    if after != info || mapped_game(dir, files, path, maps) != .Some(path.clone()) {
+        fail .Unconfirmed("loaded file no longer matches the installation")
+    }
+    let live = process_time(dir) ?? fail .Unconfirmed("game is no longer running")
+    if live.started != ticks { fail .Unconfirmed("game instance changed") }
+    if !image.x64 { fail .WrongArchitecture }
+    if definition.steam_app_id.is_some() {
+        return build ?? fail .Unconfirmed("cannot establish the Steam build at launch")
+    }
+    build ?? fail .Unconfirmed("missing executable product version")
+}

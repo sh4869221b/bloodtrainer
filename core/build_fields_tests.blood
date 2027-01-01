@@ -1,0 +1,81 @@
+namespace core
+
+test "build fields use the local product version and preserve declared build order" {
+    let fields = read_build_fields(r#"
+schema_version = 1
+[trainer]
+id = "harbor"
+version = "3.2.1"
+[game]
+source = "local"
+local_id = "harbor-1"
+executable = "Harbor Relay.exe"
+offline_only = true
+[[builds]]
+id = "1.0.0.0"
+[builds.targets.money]
+offset = 0x18000
+[[builds]]
+id = "1.1.0.0"
+"#)?
+    assert fields.local_id == .Some("harbor-1") && fields.steam_app_id.is_none()
+    assert fields.executable == "Harbor Relay.exe"
+    assert fields.builds.len() == 2
+    assert fields.builds[0] == "1.0.0.0" && fields.builds[1] == "1.1.0.0"
+}
+
+test "Steam compatibility fields use the declared game ID and decimal build ID" {
+    let fields = read_build_fields(r#"
+schema_version = 1
+[game]
+source = "steam"
+steam_app_id = 77
+executable = "Game.exe"
+offline_only = true
+[[builds]]
+id = "987654"
+"#)?
+    assert fields.steam_app_id == .Some(77) && fields.local_id.is_none()
+    assert fields.builds.len() == 1 && fields.builds[0] == "987654"
+}
+
+test "compatibility declarations reject unsupported schema and ambiguous or invalid game identities" {
+    let builds = "[[builds]]\nid = \"1\"\n"
+    let variants: [str; 10] = [
+        "source = \"steam\"\nsteam_app_id = 4\nlocal_id = 1\n",
+        "source = \"local\"\nlocal_id = \"game\"\nsteam_app_id = \"4\"\n",
+        "source = \"steam\"\nsteam_app_id = 0\n",
+        "source = \"steam\"\nsteam_app_id = 4294967296\n",
+        "source = \"steam\"\nsteam_app_id = \"77\"\n",
+        "source = \"steam\"\n",
+        "source = \"local\"\n",
+        "source = \"local\"\nlocal_id = \"-invalid\"\n",
+        "source = \"local\"\nlocal_id = \"UPPER\"\n",
+        "source = \"runtime\"\n",
+    ]
+    for variant in variants {
+        let text = "schema_version = 1\n[game]\nexecutable = \"Game.exe\"\noffline_only = true\n$variant$builds"
+        assert (try read_build_fields(text)) is .Err(_)
+    }
+    let game = "[game]\nsource = \"local\"\nlocal_id = \"game\"\nexecutable = \"Game.exe\"\n"
+    assert (try read_build_fields("schema_version = 2\n${game}offline_only = true\n$builds")) is .Err(_)
+    assert (try read_build_fields("schema_version = 1\n${game}offline_only = false\n$builds")) is .Err(_)
+    assert (try read_build_fields("schema_version = 1\n$game$builds")) is .Err(_)
+}
+
+test "compatibility declarations reject paths and missing duplicate or malformed build IDs" {
+    let local = "schema_version = 1\n[game]\nsource = \"local\"\nlocal_id = \"game\"\noffline_only = true\n"
+    for name in ["", " ", ".", "..", "../Game.exe", "sub/Game.exe", "sub\\Game.exe", "C:Game.exe"] {
+        let text = "${local}executable = '$name'\n[[builds]]\nid = \"1\"\n"
+        assert (try read_build_fields(text)) is .Err(_)
+    }
+    let game = "${local}executable = \"Game.exe\"\n"
+    for builds in ["", "[[builds]]\n", "[[builds]]\nid = 1\n", "[[builds]]\nid = \" \"\n", "[[builds]]\nid = \"1\"\n[[builds]]\nid = \"1\"\n"] {
+        assert (try read_build_fields("$game$builds")) is .Err(_)
+    }
+    let steam = "schema_version = 1\n[game]\nsource = \"steam\"\nsteam_app_id = 77\nexecutable = \"Game.exe\"\noffline_only = true\n"
+    for id in ["", "0", "000", "1.0", "-1", "+1", "1e2", "1 2"] {
+        assert (try read_build_fields("${steam}[[builds]]\nid = \"$id\"\n")) is .Err(_)
+    }
+    assert (try read_build_fields("${game}[[builds]]\nid = \"1\"\nid = \"2\"\n")) is .Err(_)
+}

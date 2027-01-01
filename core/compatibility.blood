@@ -1,0 +1,104 @@
+namespace core
+
+@derive(std.Json, Eq, Copy)
+pub enum BuildStatus {
+    @std.Json(rename_all: "snake_case") Match,
+    Unconfirmed,
+    Mismatch,
+    KnownIssue,
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum ReportSource {
+    @std.Json(rename_all: "snake_case") Author,
+    User,
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum BuildFinding {
+    @std.Json(rename_all: "snake_case") Verified,
+    Ambiguous,
+    KnownIssue,
+}
+
+/// Evidence is supplied separately from a definition's list of supported builds.
+@derive(std.Json)
+pub struct BuildReport {
+    pub build_id: str,
+    pub source: ReportSource,
+    pub finding: BuildFinding,
+    pub checked_at: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct BuildCheck {
+    pub status: BuildStatus,
+    pub reason: str,
+    pub checked_at: str,
+    pub observed_build: Option<str> = .None,
+    pub reports: Vec<BuildReport> = [],
+}
+
+/// Only an exact match selects build-specific references. Session permissions
+/// and definition validation remain independent.
+pub fn BuildCheck.matched_build(check: BuildCheck) -> Option<str> {
+    if check.status == .Match { check.observed_build.clone() } else { .None }
+}
+
+priv fn compare_build(definition: BuildFields, build: str, reports: [BuildReport], at: str) -> BuildCheck {
+    let check = BuildCheck {
+        status: .Mismatch, reason: "build is not listed in the definition",
+        checked_at: at.clone(), observed_build: .Some(build.clone()),
+    }
+    let ambiguous = false
+    let issue = false
+    for report in reports {
+        if report.build_id != build { continue }
+        check.reports.push(report.clone())
+        if report.finding == .Ambiguous { ambiguous = true }
+        if report.finding == .KnownIssue { issue = true }
+    }
+    if ambiguous {
+        check.status = .Unconfirmed
+        check.reason = "different releases share this build ID"
+    } else if issue {
+        check.status = .KnownIssue
+        check.reason = "a known issue affects this build"
+    } else if definition.builds.contains(build) {
+        check.status = .Match
+        check.reason = if definition.steam_app_id.is_some() {
+            "Steam app, installation, x64 executable and build match"
+        } else {
+            "local ID, x64 executable and product version match"
+        }
+    }
+    check
+}
+
+/// Reports must be scoped to this definition. A report never substitutes for
+/// observing the selected game or adds a build to the supported list.
+pub fn check_build(library: Library, running: RunningGames, definition: BuildFields, reports: [BuildReport])
+    -> BuildCheck needs { std.sys.Fs, std.sys.Clock } {
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    if definition.steam_app_id != running.game_app_id || definition.local_id != running.local_id {
+        return BuildCheck { status: .Mismatch, reason: "game ID or source differs", checked_at: at }
+    }
+    if running.candidates.len() != 1 || running.selection_required {
+        return BuildCheck { status: .Unconfirmed, reason: "a single running game is required", checked_at: at }
+    }
+    let hit = running.candidates[0]
+    let name = std.path.file_name(hit.executable) ?? ""
+    if !std.text.eq_ignore_ascii_case(name, definition.executable) {
+        return BuildCheck { status: .Mismatch, reason: "executable name differs", checked_at: at }
+    }
+    let build = observe_build(library, hit, definition) catch {
+        ObservationError.WrongArchitecture => return BuildCheck {
+            status: .Mismatch, reason: "expected an x86-64 Windows executable", checked_at: at,
+        },
+        ObservationError.Unconfirmed(reason) => return BuildCheck {
+            status: .Unconfirmed, reason, checked_at: at,
+        },
+    }
+    compare_build(definition, build, reports, at)
+}

@@ -1,0 +1,155 @@
+namespace core.pe
+
+priv fn put_version(mut bytes: std.bytes.Bytes, at: u64, hi: u32, lo: u32) {
+    bytes.put_u16_le(at, 92)
+    bytes.put_u16_le(at + 2, 52)
+    let key = std.bytes.of_str("VS_VERSION_INFO")
+    for i in 0u64..key.len() {
+        bytes.put_u16_le(at + 6 + i * 2, key[i].to_u16())
+    }
+    bytes.put_u32_le(at + 40, 0xfeef04bd)
+    bytes.put_u32_le(at + 44, 0x10000)
+    bytes.put_u32_le(at + 48, 0x90000) // File version differs from product version.
+    bytes.put_u32_le(at + 56, hi)
+    bytes.put_u32_le(at + 60, lo)
+}
+
+// Minimal PE32+ fixture with RT_VERSION -> name -> two language entries.
+priv fn fixture() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.zeroed(1024)
+    bytes.put_u16_le(0, 0x5a4d)
+    bytes.put_u32_le(60, 0x80)
+    bytes.put_u32_le(0x80, 0x4550)
+    bytes.put_u16_le(0x84, 0x8664)
+    bytes.put_u16_le(0x86, 1)
+    bytes.put_u16_le(0x94, 0xf0)
+    bytes.put_u16_le(0x96, 2)
+    let optional = 0x98u64
+    bytes.put_u16_le(optional, 0x20b)
+    bytes.put_u32_le(optional + 108, 16)
+    bytes.put_u32_le(optional + 128, 0x1000)
+    bytes.put_u32_le(optional + 132, 0x200)
+    let section = optional + 0xf0
+    bytes.put_u32_le(section + 8, 0x200)
+    bytes.put_u32_le(section + 12, 0x1000)
+    bytes.put_u32_le(section + 16, 0x200)
+    bytes.put_u32_le(section + 20, 0x200)
+
+    let res = 0x200u64
+    bytes.put_u16_le(res + 14, 1)
+    bytes.put_u32_le(res + 16, 16)
+    bytes.put_u32_le(res + 20, 0x80000020)
+    bytes.put_u16_le(res + 0x20 + 14, 1)
+    bytes.put_u32_le(res + 0x30, 1)
+    bytes.put_u32_le(res + 0x34, 0x80000040)
+    bytes.put_u16_le(res + 0x40 + 14, 2)
+    bytes.put_u32_le(res + 0x50, 0x409)
+    bytes.put_u32_le(res + 0x54, 0x60)
+    bytes.put_u32_le(res + 0x58, 0x411)
+    bytes.put_u32_le(res + 0x5c, 0x70)
+    bytes.put_u32_le(res + 0x60, 0x1080)
+    bytes.put_u32_le(res + 0x64, 92)
+    bytes.put_u32_le(res + 0x70, 0x10e0)
+    bytes.put_u32_le(res + 0x74, 92)
+    put_version(mut bytes, res + 0x80, 0x10002, 0x30004)
+    put_version(mut bytes, res + 0xe0, 0x10002, 0x30004)
+    bytes
+}
+
+priv fn inspect_fixture(move bytes: std.bytes.Bytes, version: bool) -> Image
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    std.sys.Fs.write("/fixture.exe", std.bytes.Bytes.into_vec(move bytes))?
+    let fd = std.sys.Fs.open("/fixture.exe", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    inspect(fd, std.sys.Fs.size(fd)?, version)?
+}
+
+test "PE metadata accepts x64 and reads consistent product version rather than file version" {
+    provide { std.sys.MemFs } {
+        let image = inspect_fixture(fixture(), true)?
+        assert image.x64 && image.product_version == .Some("1.2.3.4")
+        let no_version = inspect_fixture(fixture(), false)?
+        assert no_version.x64 && no_version.product_version.is_none()
+    }
+}
+
+test "PE metadata distinguishes PE32 and other architectures" {
+    provide { std.sys.MemFs } {
+        let bytes = fixture()
+        bytes.put_u16_le(0x84, 0xaa64)
+        assert !inspect_fixture(bytes.clone(), true)?.x64
+        bytes.put_u16_le(0x84, 0x14c)
+        bytes.put_u16_le(0x98, 0x10b)
+        assert !inspect_fixture(move bytes, true)?.x64
+    }
+}
+
+test "PE metadata treats absent, zero or incomplete language versions as unknown" {
+    provide { std.sys.MemFs } {
+        let bytes = fixture()
+        bytes.put_u32_le(0x98 + 128, 0)
+        bytes.put_u32_le(0x98 + 132, 0)
+        assert inspect_fixture(move bytes, true)?.product_version.is_none()
+
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 0xe0 + 56, 0)
+        bytes.put_u32_le(0x200 + 0xe0 + 60, 0)
+        assert inspect_fixture(move bytes, true)?.product_version.is_none()
+
+        let bytes = fixture()
+        bytes.put_u16_le(0x200 + 0xe0 + 2, 0)
+        assert inspect_fixture(move bytes, true)?.product_version.is_none()
+    }
+}
+
+priv fn invalid(move bytes: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = inspect_fixture(move bytes, true)?
+        false
+    } catch {
+        InvalidPE { .. } => true,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+test "PE metadata rejects conflicting and malformed resource entries" {
+    provide { std.sys.MemFs } {
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 0xe0 + 60, 5)
+        assert invalid(move bytes)?
+
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 0x74, 0xffffffff)
+        assert invalid(move bytes)?
+
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 0x5c, 0x80000040)
+        assert invalid(move bytes)?
+
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 20, 0xffffffff)
+        assert invalid(move bytes)?
+
+        let bytes = fixture()
+        bytes.put_u32_le(0x200 + 0x80 + 40, 0)
+        assert invalid(move bytes)?
+    }
+}
+
+test "PE metadata rejects malformed or truncated headers without trapping" {
+    provide { std.sys.MemFs } {
+        assert invalid(std.bytes.Bytes.zeroed(63))?
+        let bytes = fixture()
+        bytes.put_u32_le(60, 0xffffffff)
+        assert invalid(move bytes)?
+        let bytes = fixture()
+        bytes.put_u16_le(0x94, 2)
+        assert invalid(move bytes)?
+        let bytes = fixture()
+        bytes.put_u16_le(0x96, 0x2002)
+        assert invalid(move bytes)?
+        let bytes = fixture()
+        bytes.truncate(0x18b)
+        assert invalid(move bytes)?
+    }
+}
