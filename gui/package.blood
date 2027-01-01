@@ -1,0 +1,24 @@
+Package {
+    name: "gui"
+    ffi: Ffi {
+        symbols: [
+            "cairo_image_surface_create"
+            "cairo_image_surface_get_data"
+            "cairo_image_surface_get_stride"
+            "cairo_surface_status"
+            "cairo_surface_flush"
+            "cairo_surface_destroy"
+            "cairo_create"
+            "cairo_status"
+            "cairo_destroy"
+            "cairo_set_source_rgb"
+            "cairo_paint"
+            "cairo_rectangle"
+            "cairo_fill"
+            "xkb_keysym_from_name"
+            "xkb_keysym_to_lower"
+            "xkb_keysym_to_utf32"
+        ]
+        linux: Link { libs: ["cairo", "xkbcommon"] }
+    }
+}

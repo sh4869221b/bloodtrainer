@@ -1,0 +1,36 @@
+namespace bloodtrainer
+
+test "games uses the XDG data directory and emits one JSON result per request" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/player")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        std.sys.write_text("/test.exe", "test")?
+        assert run(["games", "--register", "test", "/test.exe", "--json"])? == 0
+        let response = std.json.decode<Response<core.Library>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert response.ok && response.code == 0
+        assert response.data.local.len() == 1 && response.data.local[0].executable == "/test.exe"
+        assert response.data.warnings.is_empty()
+        assert std.sys.Fs.exists("/data/bloodtrainer/library.sqlite3")?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["games", "--unregister", "test", "--json"])? == 0
+        let removed = std.json.decode<Response<core.Library>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert removed.data.local.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["games", "--unregister", "test", "--json"])? == 3
+        let failure = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !failure.ok && failure.code == 3
+        assert failure.data.target == "test" && !failure.data.retryable
+    }
+}
+
+test "an incomplete registration reports usage and does not write to disk" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home/player")
+        assert run(["games", "--register", "test"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--register")
+        assert !std.sys.Fs.exists("/home/player/.local/share/bloodtrainer")?
+    }
+}

@@ -1,0 +1,236 @@
+namespace core.vdf
+
+@derive(Show)
+pub struct InvalidVdf {
+    pub at: u64,
+    pub message: str,
+}
+
+pub struct Manifest {
+    pub app_id: str,
+    pub name: str,
+    pub install_dir: str,
+    pub build_id: str,
+}
+
+priv enum Token {
+    Text(str),
+    Open,
+    Close,
+    End,
+}
+
+priv enum Value {
+    Text(str),
+    Object(Vec<Field>),
+}
+
+priv struct Field {
+    key: str,
+    at: u64,
+    value: Value,
+}
+
+priv fn skip_space(source: [u8], mut at: u64) {
+    while at < source.len() {
+        if std.text.is_ascii_space(source[at]) {
+            at += 1
+        } else if source[at] == '/' && at + 1 < source.len() && source[at + 1] == '/' {
+            at += 2
+            while at < source.len() && source[at] != '\n' {
+                at += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn decode_text(data: [u8], at: u64) -> str fails { InvalidVdf } {
+    std.text.from_utf8_slice(data) catch {
+        _ => fail InvalidVdf { at, message: "invalid UTF-8" }
+    }
+}
+
+priv fn quoted_text(source: [u8], mut at: u64) -> str fails { InvalidVdf } {
+    let start = at
+    at += 1
+    let out = std.bytes.Bytes.new()
+    while at < source.len() {
+        let b = source[at]
+        at += 1
+        if b == '"' {
+            return decode_text(out.view_of(), start)?
+        }
+        if b == 0 {
+            fail InvalidVdf { at: at - 1, message: "NUL in string" }
+        }
+        if b == '\\' && at < source.len() {
+            let escaped = source[at]
+            match escaped {
+                '"' | '\\' => { out.push_byte(escaped); at += 1 }
+                'n' => { out.push_byte('\n'); at += 1 }
+                'r' => { out.push_byte('\r'); at += 1 }
+                't' => { out.push_byte('\t'); at += 1 }
+                _ => out.push_byte(b),
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail InvalidVdf { at: start, message: "unterminated quoted string" }
+}
+
+priv fn next_token(source: [u8], mut at: u64) -> Token fails { InvalidVdf } {
+    skip_space(source, mut at)
+    if at == source.len() { return .End }
+    match source[at] {
+        '{' => { at += 1; .Open }
+        '}' => { at += 1; .Close }
+        '"' => .Text(quoted_text(source, mut at)?),
+        _ => {
+            let start = at
+            while at < source.len() {
+                let b = source[at]
+                if std.text.is_ascii_space(b) || b == '{' || b == '}' || b == '"' {
+                    break
+                }
+                if b == 0 {
+                    fail InvalidVdf { at, message: "NUL in token" }
+                }
+                at += 1
+            }
+            .Text(decode_text(source[start..at], start)?)
+        },
+    }
+}
+
+priv fn object(source: [u8], mut at: u64, depth: u64) -> Vec<Field> fails { InvalidVdf } {
+    // Avoid exhausting the process stack if a local KeyValues file is malformed.
+    if depth > 64 {
+        fail InvalidVdf { at, message: "objects are nested too deeply" }
+    }
+    let fields = Vec.new<Field>()
+    loop {
+        skip_space(source, mut at)
+        let key_at = at
+        let key = match next_token(source, mut at)? {
+            .Text(text) => move text,
+            .Close => break,
+            _ => fail InvalidVdf { at: key_at, message: "expected key or closing brace" },
+        }
+        let value = match next_token(source, mut at)? {
+            .Text(text) => Value.Text(move text),
+            .Open => Value.Object(object(source, mut at, depth + 1)?),
+            _ => fail InvalidVdf { at, message: "expected string or object value" },
+        }
+        fields.push(Field { key, at: key_at, value })
+    }
+    fields
+}
+
+priv fn root(source: [u8], expected: str) -> Vec<Field> fails { InvalidVdf } {
+    let at: u64 = 0
+    // Steam's text files can begin with a UTF-8 BOM.
+    if source.len() >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF {
+        at = 3
+    }
+    let root_at = at
+    let name = match next_token(source, mut at)? {
+        .Text(text) => move text,
+        _ => fail InvalidVdf { at, message: "expected root name" },
+    }
+    if !std.text.eq_ignore_ascii_case(name, expected) {
+        fail InvalidVdf { at: root_at, message: "expected root '$expected'" }
+    }
+    if next_token(source, mut at)? is .Open {
+        let fields = object(source, mut at, 1)?
+        if next_token(source, mut at)? is .End {
+            return fields
+        }
+        fail InvalidVdf { at, message: "unexpected content after root object" }
+    }
+    fail InvalidVdf { at, message: "expected root object" }
+}
+
+priv fn required_text(fields: [Field], key: str, parent_at: u64) -> str fails { InvalidVdf } {
+    let result: Option<str> = .None
+    for field in fields {
+        if !std.text.eq_ignore_ascii_case(field.key, key) { continue }
+        if result is .Some(_) {
+            fail InvalidVdf { at: field.at, message: "duplicate '$key'" }
+        }
+        match field.value {
+            .Text(text) => {
+                if text.len() == 0 {
+                    fail InvalidVdf { at: field.at, message: "empty '$key'" }
+                }
+                result = .Some(text.clone())
+            },
+            .Object(_) => fail InvalidVdf { at: field.at, message: "expected string for '$key'" },
+        }
+    }
+    match move result {
+        .Some(text) => move text,
+        .None => fail InvalidVdf { at: parent_at, message: "missing '$key'" },
+    }
+}
+
+priv fn is_decimal(text: [u8]) -> bool {
+    if text.len() == 0 { return false }
+    for b in text {
+        if !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn is_positive_decimal(text: [u8]) -> bool {
+    if !is_decimal(text) { return false }
+    for b in text {
+        if b != '0' { return true }
+    }
+    false
+}
+
+pub struct Folders {
+    pub paths: Vec<str> = [],
+    pub problems: Vec<InvalidVdf> = [],
+}
+
+/// A broken path entry should not hide the remaining mounted libraries.
+pub fn libraries(text: str) -> Folders fails { InvalidVdf } {
+    let fields = root(text, "libraryfolders")?
+    let folders = Folders {}
+    for field in fields {
+        if !is_decimal(field.key) { continue }
+        let path = match field.value {
+            .Text(path) => path.clone(),
+            .Object(entries) => required_text(entries, "path", field.at) catch { e => {
+                folders.problems.push(e)
+                continue
+            } },
+        }
+        if !std.path.is_abs(path) {
+            folders.problems.push(InvalidVdf { at: field.at, message: "expected an absolute library path" })
+            continue
+        }
+        folders.paths.push(path)
+    }
+    folders
+}
+
+/// Fields belong to AppState itself, not to nested depot or user metadata.
+pub fn manifest(text: str) -> Manifest fails { InvalidVdf } {
+    let fields = root(text, "AppState")?
+    let app_id = required_text(fields, "appid", 0)?
+    let name = required_text(fields, "name", 0)?
+    let install_dir = required_text(fields, "installdir", 0)?
+    let build_id = required_text(fields, "buildid", 0)?
+    if !is_positive_decimal(app_id) {
+        fail InvalidVdf { at: 0, message: "appid must be a positive decimal integer" }
+    }
+    if !is_positive_decimal(build_id) {
+        fail InvalidVdf { at: 0, message: "buildid must be a positive decimal integer" }
+    }
+    Manifest { app_id, name, install_dir, build_id }
+}

@@ -1,0 +1,94 @@
+namespace core
+
+@derive(Show)
+pub enum RegistrationError {
+    InvalidId,
+    InvalidPath,
+    NotRegistered,
+    Io(std.sys.IoError),
+    Database(str),
+}
+
+priv fn validate_id(id: [u8]) fails { RegistrationError } {
+    if id.is_empty() { fail .InvalidId }
+    for i in 0..id.len() {
+        let c = id[i]
+        if std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) { continue }
+        if i > 0 && (c == '-' || c == '_') { continue }
+        fail .InvalidId
+    }
+}
+
+priv fn database_path(data_home: str) -> str {
+    std.path.join(data_home, "bloodtrainer/library.sqlite3")
+}
+
+pub fn register(data_home: str, local_id: str, executable: str)
+    needs { std.sys.Fs } fails { RegistrationError } {
+    validate_id(local_id)?
+    if !std.path.is_abs(executable) || executable.contains("\0") { fail .InvalidPath }
+    let info = stat_follow(executable) catch { e => fail .Io(e) }
+    if info.kind != .File { fail .InvalidPath }
+
+    std.sys.Fs.make_dir_all(std.path.join(data_home, "bloodtrainer")) catch { e => fail .Io(e) }
+    try {
+        let db = bsqlite.Database.open_rw(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS local_games (local_id TEXT PRIMARY KEY NOT NULL, executable TEXT NOT NULL)")?
+        let args = [bsqlite.OwnedVal.text(local_id), bsqlite.OwnedVal.text(executable)]
+        let _ = db.exec_params("INSERT INTO local_games VALUES (?, ?) ON CONFLICT(local_id) DO UPDATE SET executable = excluded.executable", args)?
+    } catch { e => fail .Database(bsqlite.error_text(e)) }
+}
+
+pub fn unregister(data_home: str, local_id: str)
+    needs { std.sys.Fs } fails { RegistrationError } {
+    validate_id(local_id)?
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Io(e) }
+    if !exists { fail .NotRegistered }
+    let deleted = try {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        db.exec_params("DELETE FROM local_games WHERE local_id = ?", [bsqlite.OwnedVal.text(local_id)])?
+    } catch { e => fail .Database(bsqlite.error_text(e)) }
+    if deleted == 0 { fail .NotRegistered }
+}
+
+priv fn scan_local(mut result: Library, data_home: str) needs { std.sys.Fs } {
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => {
+        warn(mut result, path, "${e.kind}")
+        return
+    } }
+    if !exists { return }
+    let rows = try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        db.query("SELECT local_id, executable FROM local_games ORDER BY local_id")?
+    } catch { e => {
+        warn(mut result, path, bsqlite.error_text(e))
+        return
+    } }
+    for row in rows.rows {
+        let .Some(local_id) = row.vals[0].as_str() else {
+            warn(mut result, path, "invalid local ID in database")
+            continue
+        }
+        let .Some(executable) = row.vals[1].as_str() else {
+            warn(mut result, path, "invalid executable path in database")
+            continue
+        }
+        let available = match try stat_follow(executable) {
+            .Ok(info) if info.kind == .File => true,
+            .Ok(_) => {
+                warn(mut result, executable, "not a regular file")
+                false
+            },
+            .Err(e) => {
+                warn(mut result, executable, "${e.kind}")
+                false
+            },
+        }
+        result.local.push(LocalGame { local_id, executable, available })
+    }
+}

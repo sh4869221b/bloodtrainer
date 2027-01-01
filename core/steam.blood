@@ -1,0 +1,92 @@
+namespace core
+
+priv fn read_metadata(mut result: Library, path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 16 * 1024 * 1024)?
+        .Some(bytes.to_str()?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            warn(mut result, path, "$kind")
+            .None
+        },
+        std.Malformed { at } => {
+            warn(mut result, path, "invalid UTF-8 at byte $at")
+            .None
+        },
+    }
+}
+
+priv fn scan_steam(mut result: Library, root: str) needs { std.sys.Fs } {
+    let index = std.path.join(root, "steamapps/libraryfolders.vdf")
+    let roots: Vec<str> = [root.clone()]
+    if read_metadata(mut result, index) is .Some(text) {
+        match try core.vdf.libraries(text) {
+            .Ok(folders) => {
+                for e in folders.problems { warn(mut result, index, "${e.message} at byte ${e.at}") }
+                for path in move folders.paths { roots.push(path) }
+            },
+            .Err(e) => warn(mut result, index, "${e.message} at byte ${e.at}"),
+        }
+    }
+
+    // The primary library may also appear by its real path in libraryfolders.vdf.
+    let seen = Set.new<std.sys.FileId>()
+    let apps = Set.new<u64>()
+    for path in roots {
+        let dir = std.path.join(path, "steamapps")
+        let info = stat_follow(dir) catch { e => {
+            warn(mut result, dir, "${e.kind}")
+            continue
+        } }
+        if info.file_id() is .Some(id) && !seen.insert(id) { continue }
+        let entries = std.sys.Fs.list(dir) catch { e => {
+            warn(mut result, dir, "${e.kind}")
+            continue
+        } }
+        for entry in entries {
+            if !entry.name.starts_with("appmanifest_") || !entry.name.ends_with(".acf") { continue }
+            if read_game(mut result, dir, entry.name) is .Some(game) {
+                if !apps.insert(game.app_id) {
+                    warn(mut result, game.install_dir, "multiple installations of Steam app ${game.app_id}")
+                }
+                result.steam.push(game)
+            }
+        }
+    }
+    result.steam.sort_by { a, b => a.app_id.cmp(b.app_id) }
+}
+
+priv fn read_game(mut result: Library, dir: str, filename: str) -> Option<SteamGame> needs { std.sys.Fs } {
+    let path = std.path.join(dir, filename)
+    let text = read_metadata(mut result, path)?
+    let data = core.vdf.manifest(text) catch { e => {
+        warn(mut result, path, "${e.message} at byte ${e.at}")
+        return .None
+    } }
+    let id = std.num.parse_u64(data.app_id) ?? 0
+    if id == 0 || id > 4294967295 || filename != "appmanifest_${id}.acf" {
+        warn(mut result, path, "invalid or conflicting Steam app ID")
+        return .None
+    }
+    // Steamworks redistributables, Proton Experimental and Steam Linux Runtime 4.
+    if id == 228980 || id == 1493710 || id == 4183110 { return .None }
+    let folder = data.install_dir
+    if folder == "." || folder == ".." || folder.contains("/") || folder.contains("\\") {
+        warn(mut result, path, "invalid installdir")
+        return .None
+    }
+    let install_dir = std.path.join(std.path.join(dir, "common"), folder)
+    let info = stat_follow(install_dir) catch { e => {
+        warn(mut result, install_dir, "${e.kind}")
+        return .None
+    } }
+    if info.kind != .Dir {
+        warn(mut result, install_dir, "not a directory")
+        return .None
+    }
+    if std.sys.Fs.exists(std.path.join(install_dir, "toolmanifest.vdf")) catch { e => {
+        warn(mut result, install_dir, "${e.kind}")
+        return .None
+    } } { return .None }
+    .Some(SteamGame { app_id: id, name: data.name, install_dir, build_id: data.build_id })
+}
