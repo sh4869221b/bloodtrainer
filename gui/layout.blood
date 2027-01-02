@@ -115,7 +115,11 @@ pub fn Input.focused(input: Input) -> Option<u64> { input.selected }
 pub fn Input.widget(input: Input, id: u64) -> Option<Widget> { input.layout.widget(id) }
 
 pub fn Input.update(mut input: Input, layout: Layout) -> bool {
-    if same_layout(input.layout, layout) { return false }
+    input.update_actions(layout, false)
+}
+
+pub fn Input.update_actions(mut input: Input, layout: Layout, changed: bool) -> bool {
+    if !changed && same_layout(input.layout, layout) { return false }
     // The urgent controls are fixed outside the changing list. Keep their
     // press if the same enabled control occupies the same rectangle.
     let urgent: Option<u64> = if input.pressed is .Some(id) &&

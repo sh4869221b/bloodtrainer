@@ -14,17 +14,44 @@ test "a restore click without presentation feedback cannot confirm a changed sel
     let up = gui.Event.Button { x: 677.0, y: 545.0, button: 0x110, pressed: false }
     button_input(mut view, gate, down, .Drawn, 1)
     button_input(mut view, gate, up, .Drawn, 2)
-    assert view.confirming && view.session.review.phase == .Choosing
+    assert view.confirmation == .Pending && view.session.review.phase == .Choosing
     confirm_click(mut view)
     assert view.session.review.phase == .Choosing
     view.pointer.confirmation_drawn()
     view.session.review.rows[0].current = core.integer_value(.I32, "199")?
     update_layout(mut view, 840.0, 580.0)
     confirm_click(mut view)
-    assert !view.confirming && view.session.review.phase == .Choosing
+    assert view.confirmation == .Invalidated && view.session.review.phase == .Choosing
     button_input(mut view, gate, down, .Drawn, 3)
     button_input(mut view, gate, up, .Drawn, 4)
     view.pointer.confirmation_drawn()
     confirm_click(mut view)
+    assert view.session.review.phase == .Applying
+}
+
+test "changing part of a selection needs a new presentation and cancels outstanding Enter" {
+    let view = Desktop {}
+    let gate = core.transfer_gate()
+    view.session.review.phase = .Choosing
+    for i in 0u64..2 {
+        view.session.review.rows.push(core.RestoreOffer {
+            index: i, selected: true, original: core.integer_value(.I32, "100")?,
+            current: core.integer_value(.I32, "200")?,
+        })
+    }
+    update_layout(mut view, 840.0, 580.0)
+    let initial = view.pointer.revision()
+    button_input(mut view, gate, .Button { x: 677.0, y: 545.0, button: 0x110, pressed: true }, .Drawn, 1)
+    button_input(mut view, gate, .Button { x: 677.0, y: 545.0, button: 0x110, pressed: false }, .Drawn, 2)
+    view.pointer.confirmation_drawn()
+    view.session.review.rows[1].selected = false
+    update_layout(mut view, 840.0, 580.0)
+    assert view.pointer.revision() != initial
+    review_key(mut view, 0xff0d)
+    review_key(mut view, 0xff8d)
+    assert view.session.review.phase == .Choosing
+    review_key(mut view, 0x20)
+    review_key(mut view, 0x20)
+    review_key(mut view, 0xff0d)
     assert view.session.review.phase == .Applying
 }

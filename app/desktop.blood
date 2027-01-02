@@ -5,7 +5,7 @@ bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clo
 priv struct Desktop {
     pointer: gui.Input = gui.input(),
     captured: Vec<(u64, core.Scalar, core.Scalar)> = [],
-    confirming: bool = false,
+    confirmation: Confirmation = .Idle,
     session: core.Session = core.session(),
     editor: Editor = Editor {},
     message: str = "",
@@ -215,10 +215,11 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
             let exiting = input is .Close
             if input is .Key { key, pressed, .. } && pressed {
-                if view.confirming && (key == 0xff0d || key == 0xff8d) {
+                if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
                     confirm_click(mut view)
-                } else if view.confirming && key == 0xff1b {
+                } else if view.confirmation != .Idle && key == 0xff1b {
                     reset_pointer(mut view)
+                    view.confirmation = .Idle
                 } else if view.closing && view.session.stopping == .Unconfirmed && key == 'q' {
                     core.note_unconfirmed_exit(data) catch { e => std.sys.Stdio.eprintln("Could not save the unresolved session status: $e") }
                     std.os.exit(1)
@@ -258,7 +259,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
-            if view.confirming { view.pointer.confirmation_drawn() }
+            if view.confirmation == .Pending { view.pointer.confirmation_drawn() }
             view.redraw = false
         }
     }

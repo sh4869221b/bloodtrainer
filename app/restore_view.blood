@@ -7,8 +7,11 @@ priv fn review_key(mut view: Desktop, key: u32) {
     if count > 0 && view.review_cursor >= count { view.review_cursor = count - 1 }
     if key == 0xff52 && view.review_cursor > 0 { view.review_cursor -= 1 }
     if key == 0xff54 && view.review_cursor + 1 < count { view.review_cursor += 1 }
-    if key == 0x20 { view.session.toggle_restore(view.review_cursor) }
-    if key == 0xff0d || key == 0xff8d { view.session.restore_selected() }
+    if key == 0x20 && view.review_cursor < count && view.session.review.rows[view.review_cursor].available {
+        view.confirmation = .Idle
+        view.session.toggle_restore(view.review_cursor)
+    }
+    if (key == 0xff0d || key == 0xff8d) && view.confirmation == .Idle { view.session.restore_selected() }
     if key == 'l' { view.session.keep_changes() }
     if key == 0xff1b { view.session.cancel_review() }
     if key == 'a' && view.review_cursor < count {
@@ -77,12 +80,13 @@ priv fn paint_review(c: gui.Canvas, view: Desktop, def: core.Definition, width: 
                 else { "結果不明です。再取得した現在値を確認して A を押してください" }
         }
     }
-    if view.confirming { note = "選択した項目と復元先を確認して Enter で確定  /  Esc で取消" }
+    if view.confirmation == .Invalidated { note = "確認を取り消しました。対象を再選択するか、復元ボタンを押してください" }
+    if view.confirmation == .Pending { note = "選択した項目と復元先を確認して Enter で確定  /  Esc で取消" }
     c.text(30.0, height - 90.0, label(note, 105), 14.0, 1.0, 0.75, 0.57)?
     if view.pointer.widget(RESTORE_BUTTON) is .Some(button) {
         let b = button.bounds
         c.fill(b.x, b.y, b.width, b.height, 0.13, 0.33, 0.29)
-        let action = if view.confirming { "Enter で復元を確定" } else { "選択分を復元" }
+        let action = if view.confirmation == .Pending { "Enter で復元を確定" } else { "選択分を復元" }
         c.text(b.x + 27.0, b.y + 23.0, action, 15.0, 0.85, 1.0, 0.93)?
     }
     let keys = if available { "↑ ↓   項目移動     Space   選択     Enter   選択分を復元     Esc   取消" }

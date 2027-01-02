@@ -50,3 +50,23 @@ test "a remapped surface does not adopt late presentation from the earlier mappi
         assert window.layout_visibility(1) == .Pending
     }
 }
+
+test "removing the bound presentation global enables separate confirmation on new layouts" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let peer = std.os.into_raw(move b)
+        defer close_fd(peer)
+        let window = Window {
+            wire: Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) },
+            configured: true, globals: Globals { registry: 4 }, presentation: 6, presentation_global: 18,
+        }
+        defer close(move window)
+        let _ = record_layout(mut window, .Some(1))
+        assert dispatch(mut window, removed(17))?.is_none()
+        assert window.layout_visibility(1) == .Pending
+        assert dispatch(mut window, removed(18))?.is_none()
+        assert window.layout_visibility(1) == .Drawn
+        request_layout_feedback(mut window, .Some(2))?
+        assert window.layout_visibility(2) == .Drawn && window.feedbacks.is_empty()
+    }
+}

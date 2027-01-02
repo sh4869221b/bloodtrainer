@@ -51,6 +51,7 @@ pub linear struct Window {
     priv cursor_manager: u32 = 0,
     priv cursor_device: u32 = 0,
     priv presentation: u32 = 0,
+    priv presentation_global: u32 = 0,
     priv feedbacks: Map<u32, LayoutStamp> = Map.new<u32, LayoutStamp>(),
     priv submitted_layout: Option<LayoutStamp> = .None,
     priv presented_layout: Option<LayoutStamp> = .None,
@@ -148,7 +149,8 @@ priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     w.shm = bind_global(mut w.wire, mut w.globals, "wl_shm", 1, true)?
     w.wm_base = bind_global(mut w.wire, mut w.globals, "xdg_wm_base", 1, true)?
     w.seat = bind_global(mut w.wire, mut w.globals, "wl_seat", 5, true)?
-    if find_global(w.globals, "wp_presentation", 1).is_some() {
+    if find_global(w.globals, "wp_presentation", 1) is .Some(global) {
+        w.presentation_global = global
         w.presentation = bind_global(mut w.wire, mut w.globals, "wp_presentation", 1, false)?
     }
     if find_global(w.globals, "wp_cursor_shape_manager_v1", 1).is_some() {
@@ -363,6 +365,12 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         return .None
     } else if id == w.globals.registry {
         update_registry(mut w.globals, event)?
+        if event.opcode == 1 && w.presentation != 0 && arg(event, 0)? == w.presentation_global {
+            request(w.wire, w.presentation, 0, [])?
+            retire_id(mut w.wire, w.presentation, false)
+            w.presentation = 0
+            w.presentation_global = 0
+        }
     } else if w.feedbacks.contains(id) {
         return layout_feedback(mut w, event)?
     } else if id == w.remap {

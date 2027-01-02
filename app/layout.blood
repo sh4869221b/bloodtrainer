@@ -6,6 +6,9 @@ priv const RESTORE_BUTTON: u64 = 3
 priv const FEATURE_ROW: u64 = 16
 priv const RESTORE_ROW: u64 = 17
 
+@derive(Copy, Eq)
+priv enum Confirmation { Idle, Pending, Invalidated }
+
 priv fn widget(id: u64, bounds: gui.Rect, role: gui.Role) -> gui.Widget {
     gui.Widget { id, bounds, clip: bounds, role, focusable: role == .Select }
 }
@@ -61,18 +64,22 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
 
 priv fn reset_pointer(mut view: Desktop) {
     view.pointer.cancel()
-    view.captured.clear()
-    if view.confirming { view.confirming = false; view.redraw = true }
+    if view.confirmation == .Pending {
+        view.confirmation = .Invalidated
+        view.redraw = true
+    }
 }
 
 priv fn update_layout(mut view: Desktop, width: f64, height: f64) {
     let layout = desktop_layout(view, width, height)
-    if view.pointer.update(layout) {
-        view.captured.clear()
-        view.confirming = false
-    } else if !view.captured.is_empty() && view.captured != selected_restores(view) {
-        reset_pointer(mut view)
+    // Even if the button did not move, a different set of writes must first
+    // be presented. A pending Enter belongs to the old selection only.
+    let selected = selected_restores(view)
+    if view.pointer.update_actions(layout, view.captured != selected) {
+        view.captured = selected
+        if view.confirmation == .Pending { view.confirmation = .Invalidated }
     }
+    if view.session.review.phase != .Choosing { view.confirmation = .Idle }
 }
 
 priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Event,
@@ -82,9 +89,8 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
     let .Button { x, y, button, pressed } = input else { return }
     if button != 0x110 || view.previous_exit || view.closing { return }
     if pressed {
-        if view.confirming { reset_pointer(mut view) }
+        if view.confirmation == .Pending { reset_pointer(mut view) }
         view.pointer.press(x, y, visibility)
-        view.captured = selected_restores(view)
         return
     }
     let .Some(click) = view.pointer.release(x, y, visibility) else { return }
@@ -107,6 +113,7 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
             for i in 0..view.session.review.rows.len() {
                 if view.session.review.rows[i].index == index {
                     view.review_cursor = i
+                    if view.session.review.rows[i].available { view.confirmation = .Idle }
                     view.session.toggle_restore(i)
                     break
                 }
@@ -114,7 +121,7 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
         },
         .Activate(id) | .Confirm(id) if id == RESTORE_BUTTON => {
             if view.captured == selected_restores(view) && !view.captured.is_empty() {
-                if click is .Confirm(_) { view.confirming = true }
+                if click is .Confirm(_) { view.confirmation = .Pending }
                 else { view.session.restore_selected() }
             }
         },
@@ -125,7 +132,7 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
 priv fn confirm_click(mut view: Desktop) {
     if view.pointer.confirm() == .Some(RESTORE_BUTTON) && view.captured == selected_restores(view) {
         view.session.restore_selected()
-        reset_pointer(mut view)
+        view.confirmation = .Idle
     }
     view.redraw = true
 }
