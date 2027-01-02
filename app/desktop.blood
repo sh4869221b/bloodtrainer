@@ -20,11 +20,15 @@ priv struct Desktop {
     paused: bool = false,
     closing: bool = false,
     previous_exit: bool = false,
+    menu: bool = false,
+    hide_requested: bool = false,
+    exit_requested: bool = false,
     next_scan: u64 = 0,
     redraw: bool = true,
 }
 
 priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    view.menu = false
     close_inspector(mut view, gate, reason)
     reset_pointer(mut view)
     clear_input(mut view)
@@ -230,7 +234,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         let now = std.sys.Clock.now()
         if event is .Some(input) {
             if input is .Resize { view.redraw = true }
-            if input is .FocusLost {
+            if input is .FocusLost || input is .Close {
                 clear_input(mut view)
                 reset_pointer(mut view)
                 view.probe.saving = .None
@@ -241,9 +245,21 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 }
             }
             button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
-            let exiting = input is .Close
+            if input is .Close { view.hide_requested = true }
+            let exiting = view.exit_requested
+            view.exit_requested = false
             if input is .Key { key, pressed, shift, .. } && pressed {
-                if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
+                if key == 0xffc9 && !view.previous_exit {
+                    halt(mut view, engine.gate, now, "全停止しました")
+                } else if key == 0xffc6 && !view.closing {
+                    view.hide_requested = true
+                } else if key == 0xffc7 && !view.closing && !view.previous_exit && view.session.stopping != .Unconfirmed {
+                    toggle_menu(mut view)
+                } else if view.menu {
+                    if key == 0xff1b { toggle_menu(mut view) }
+                    if key == 'q' { view.menu = false; exiting = true }
+                    if key == 'u' { view.session.release(engine.gate, .None, now) }
+                } else if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
                     (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
                     view.probe.browsing || view.probe.saving.is_some() || view.probe.watching || view.probe.routes.mode != .Closed) {
                     inspector_key(mut view, engine, key, shift, now, data)
@@ -272,6 +288,15 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                     desktop_key(mut view, engine.gate, def, key, now)
                 }
             }
+            if view.hide_requested {
+                view.menu = false
+                view.hide_requested = false
+                view.probe.trial = .None
+                view.probe.saving = .None
+                clear_input(mut view)
+                reset_pointer(mut view)
+                window.hide()?
+            }
             if exiting {
                 if view.session.stopping == .Unconfirmed || view.previous_exit || view.session.consent.is_none() {
                     view.closing = true
@@ -284,14 +309,15 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         if !view.previous_exit { update_engine(mut view, engine, definition, now) }
         if view.closing && view.session.stopping == .Ready { return false }
         if view.session.review.phase == .Done { return view.session.review.destination == .Switch }
-        if view.redraw { update_layout(mut view, window.width.to_f64(), window.height.to_f64()) }
+        if !window.main.visible() { continue }
+        if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64()) }
         if view.redraw && window.begin()? is .Some(canvas) {
-            paint_desktop(canvas, view, definition, window.width.to_f64(), window.height.to_f64()) catch { e => {
+            paint_desktop(canvas, view, definition, window.main.width.to_f64(), window.main.height.to_f64()) catch { e => {
                 window.cancel(move canvas)
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
-            if view.probe.visible && !view.previous_exit && view.session.stopping == .Ready {
+            if view.probe.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
                 trial_drawn(mut view.probe)
                 if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
             }

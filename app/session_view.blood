@@ -81,6 +81,19 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(30.0, 225.0, prompt, 16.0, 0.98, 0.84, 0.73)?
         return
     }
+    if view.menu {
+        c.text(28.0, 106.0, "管理画面", 22.0, 0.97, 0.98, 1.0)?
+        watch_cell(c, 28.0, 140.0, width - 56.0, "閉じても動作を続けます。再表示は bloodtrainer をもう一度起動してください。", 14.0)?
+        for id in [HIDE_BUTTON, EXIT_BUTTON] {
+            let .Some(option) = view.pointer.widget(id) else { continue }
+            let r = option.bounds
+            c.fill(r.x, r.y, r.width, r.height, 0.16, 0.18, 0.22)
+            let text = if id == HIDE_BUTTON { "F9    管理画面を隠す" } else { "Q     アプリを終了" }
+            c.text(r.x + 16.0, r.y + 29.0, text, 15.0, 0.90, 0.94, 0.99)?
+        }
+        c.text(28.0, height - 17.0, "Esc   戻る", 13.0, 0.75, 0.80, 0.87)?
+        return
+    }
     if view.probe.visible {
         paint_inspector(c, view, width, height)?
         return

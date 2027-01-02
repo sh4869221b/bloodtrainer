@@ -1,0 +1,61 @@
+namespace gui
+
+test "hiding a manager while awaiting a frame ignores stale input and configure" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let peer = std.os.into_raw(move b)
+        defer close_fd(peer)
+        let window = Window {
+            wire: Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 20 },
+            main: Surface { id: 8, frame: 10, configured: true },
+            xdg_surface: 4, toplevel: 5, wm_base: 7, keyboard_active: true, pointer_active: true,
+        }
+        defer close(move window)
+        if window.begin()? is .Some(unexpected) { window.cancel(move unexpected); assert false }
+        window.hide()?
+        assert !window.main.visible() && !window.main.configured
+        assert !window.keyboard_active && !window.pointer_active
+        assert window.wire.retired.contains(10)
+        for id in [4u32, 5, 10] {
+            assert dispatch(mut window, WireEvent { object: id, opcode: 0, data: [] })?.is_none()
+        }
+        let ping = WireEvent { object: 7, opcode: 0, data: [42, 0, 0, 0] }
+        assert dispatch(mut window, ping)?.is_none()
+        assert !window.main.configured
+        window.reshow()?
+        assert window.main.id != 8 && window.main.visible() && !window.main.configured
+        assert dispatch(mut window, WireEvent { object: 4, opcode: 0, data: [] })?.is_none()
+        assert !window.main.configured
+    }
+}
+
+test "only release frees a committed buffer and frame feedback separately throttles drawing" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let peer = std.os.into_raw(move b)
+        defer close_fd(peer)
+        let window = Window {
+            wire: Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 20 },
+            main: Surface { id: 8, width: 16, height: 16, configured: true },
+            shm: 3,
+        }
+        defer close(move window)
+        let .Some(first) = window.begin()? else { assert false; return }
+        window.present(move first)?
+        let buffer = window.main.buffers[0].id
+        let callback = window.main.frame
+        assert callback != 0 && window.main.buffers[0].busy
+        assert dispatch(mut window, WireEvent { object: callback, opcode: 0, data: [1, 0, 0, 0] })?.is_none()
+        assert window.main.frame == 0 && window.main.buffers[0].busy
+        let .Some(other) = window.begin()? else { assert false; return }
+        assert other.buffer != buffer
+        window.present(move other)?
+        let second_callback = window.main.frame
+        assert dispatch(mut window, WireEvent { object: second_callback, opcode: 0, data: [2, 0, 0, 0] })?.is_none()
+        if window.begin()? is .Some(unexpected) { window.cancel(move unexpected); assert false }
+        assert dispatch(mut window, WireEvent { object: buffer, opcode: 0, data: [] })?.is_none()
+        let .Some(reused) = window.begin()? else { assert false; return }
+        assert reused.buffer == buffer
+        window.cancel(move reused)
+    }
+}
