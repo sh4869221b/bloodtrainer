@@ -5,6 +5,7 @@ pub struct Operation {
     priv work: Work,
     priv reference: Reference,
     priv access: Connection,
+    priv capture: bool,
     priv order: Order,
 }
 
@@ -58,6 +59,10 @@ pub fn execute_change(library: Library, def: Definition, op: Operation, gate: Tr
     if !target.writable || target.kind != op.order.target.kind || target.lifetime == .Observation {
         return report(op, .Refused)
     }
+    if op.order.action == .Restore {
+        let .Some(bounds) = feature.restore else { return report(op, .Refused) }
+        if !bounds.contains(op.order.target) { return report(op, .Refused) }
+    }
     let fd = std.sys.Fs.open("/proc/${game.pid}/mem", .ReadWriteNoFollow) catch { e => {
         if !same_game(game) { return failed_move(op, ended(), false) }
         let denied = e.kind is .Denied | .NotPermitted
@@ -73,6 +78,9 @@ pub fn execute_change(library: Library, def: Definition, op: Operation, gate: Tr
         return observed_move(op, effect, move frame)
     }
     let .Ok(prior) = old.value else { return report(op, .Refused) }
+    if op.capture && feature.restore is .Some(bounds) && bounds.contains(op.order.from) && !bounds.contains(prior) {
+        return observed_move(op, .RestoreWarning, move frame)
+    }
     let bytes = op.order.target.encode_le()
     if !gate.claim(op.work, std.sys.Clock.now()) { return report(op, .Cancelled) }
     // ReadWriteNoFollow did not open with O_APPEND. The higher-level

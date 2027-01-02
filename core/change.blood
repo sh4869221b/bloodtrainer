@@ -1,7 +1,7 @@
 namespace core
 
 @derive(Copy, Eq, Show)
-pub enum Action { Set(Scalar), Step(bool), Toggle, Choose(u64), Apply, Hold(Goal) }
+pub enum Action { Set(Scalar), Step(bool), Toggle, Choose(u64), Apply, Hold(Goal), Restore }
 
 @derive(Copy, Eq, Show)
 priv struct Order {
@@ -13,7 +13,7 @@ priv struct Order {
 @derive(Copy, Eq, Show)
 pub enum Effect {
     Applied, Unchanged, ChangedSinceDisplay, Mismatch, Denied, Refused,
-    Partial, Unknown, Replaced, Cancelled, HoldFailed,
+    Partial, Unknown, Replaced, Cancelled, HoldFailed, RestoreWarning,
 }
 
 pub struct ChangeResult {
@@ -75,12 +75,15 @@ priv fn before_change(order: Order, control: Control, access: Connection, expect
     if actual.kind != order.target.kind || !(access is .Writable | .Unverified) {
         return .Some(.Refused)
     }
-    if order.action is .Step(_) | .Toggle && !order.from.number_equal(actual) {
+    if order.action is .Step(_) | .Toggle | .Restore && !order.from.number_equal(actual) {
         return .Some(.ChangedSinceDisplay)
     }
-    let target = if order.action is .Hold(goal) {
+    let target = if order.action == .Restore {
         if access != .Writable { return .Some(.Refused) }
-        hold_value(control, goal, order.from) ?? return .Some(.Refused)
+        order.target
+    } else if order.action is .Hold(goal) {
+        if access != .Writable { return .Some(.Refused) }
+        hold_value(control, goal, order.target) ?? return .Some(.Refused)
     } else {
         desired(control, order.action, actual, access) ?? return .Some(.Refused)
     }

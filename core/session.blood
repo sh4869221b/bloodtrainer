@@ -29,9 +29,11 @@ pub fn Selection.matches(selection: Selection, game: RunningGame, build: str, tr
 }
 
 pub struct LiveItem {
+    pub origin: Origin = .Empty,
     pub reading: Option<Reading> = .None,
     pub last: Option<ChangeResult> = .None,
     priv uncertain_at: u64 = 0,
+    priv writable_on_ack: bool = false,
     pub reconnect: bool = false,
     priv denied: bool = false,
     pub access: Connection = .ReadOnly,
@@ -66,6 +68,7 @@ pub fn TransferGate.claim(gate: TransferGate, work: Work, now: u64) -> bool {
 }
 
 pub struct Session {
+    pub review: RestoreReview = RestoreReview {},
     pub connection: Connection = .NotRunning,
     pub selected: Option<Selection> = .None,
     pub items: Vec<LiveItem> = [],
@@ -103,6 +106,13 @@ priv fn collides(work: Work, item: u64, kind: WorkKind) -> bool {
 }
 
 pub fn Session.submit(mut s: Session, item: u64, kind: WorkKind) -> Admission {
+    if s.review.phase != .Idle && (kind == .Manual || kind == .Search || (kind == .Freeze && !(s.review.destination is .Item(_)))) {
+        return .Stopped
+    }
+    queue_work(mut s, item, kind)
+}
+
+priv fn queue_work(mut s: Session, item: u64, kind: WorkKind) -> Admission {
     if s.selected.is_none() || s.stopping != .Ready || s.consent.is_none() { return .Stopped }
     if item >= s.items.len() { return .Disabled }
     let row = s.items[item]
@@ -162,6 +172,7 @@ priv fn disconnected(mut s: Session) {
 
 pub fn Session.stop(mut s: Session, gate: TransferGate, now: u64) {
     s.pending.clear()
+    s.review = RestoreReview {}
     s.consent = .None
     for i in 0..s.items.len() {
         s.items[i].watch = false
@@ -186,6 +197,7 @@ pub fn Session.check_time(mut s: Session, gate: TransferGate, now: u64) {
     }
     if s.cancelled_at is .Some(start) && now - start >= DEADLINE_NS && s.stopping != .Unconfirmed {
         s.stopping = .Unconfirmed
+        s.review = RestoreReview {}
         s.pending.clear()
         for i in 0..s.items.len() { s.items[i].hold = .None }
     }

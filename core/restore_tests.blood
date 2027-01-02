@@ -1,0 +1,200 @@
+namespace core
+
+priv fn restorable_counter() -> Feature {
+    let feature = hold_item()
+    feature.restore = .Some(Limits { min: Scalar { kind: .I32, bits: 0 }, max: Scalar { kind: .I32, bits: 1000 } })
+    feature
+}
+
+priv fn balance(at: u64, value: u64) -> Snapshot {
+    let frame = sample_frame(at, 1)
+    frame.rows[0].value = .Ok(Scalar { kind: .I32, bits: value })
+    frame
+}
+
+priv fn transfer_counter(op: Operation, before: u64, current: u64, now: u64) -> TransferReport {
+    let effect = if op.order.target.bits == current { Effect.Applied } else { Effect.Mismatch }
+    let reply = observed_move(op, effect, balance(now, current))
+    reply.prior = .Some(Scalar { kind: .I32, bits: before })
+    reply
+}
+
+priv fn open_review(mut s: Session, gate: TransferGate, items: [Feature], destination: Destination,
+    value: u64, now: u64) fails { InvalidNumber } {
+    assert s.begin_review(gate, destination, now)
+    s.schedule(true, now + 1)
+    let read = s.dispatch(gate, now + 1) ?? fail InvalidNumber { message: "expected fresh observation" }
+    assert read.kind == .Observe
+    assert s.observed(gate, read.id, items, balance(now + 2, value), now + 2)
+}
+
+test "the original survives repeated changes, holding, retargeting and release until explicit restore" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    assert accept_samples(mut s, items, balance(12, 100))
+    let edit = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(edit, 100, 200, 16), 17) == .Current
+    assert s.begin_hold(gate, items, 0, .Current, 20) == .Accepted
+    let hold = next_cycle(mut s, gate, 21)?
+    assert s.finished_change(gate, items, observed_move(hold, .Unchanged, balance(22, 200)), 23) == .Current
+    assert s.begin_hold(gate, items, 0, .Preset, 25) == .Accepted
+    let next = next_cycle(mut s, gate, 26)?
+    assert s.finished_change(gate, items, transfer_counter(next, 200, 300, 27), 28) == .Current
+    s.release(gate, .None, 29)
+    assert s.items[0].origin == .Saved(integer_value(.I32, "100")?)
+    assert s.items[0].current() is .Some(current) && current.bits == 300
+    assert s.begin_hold(gate, items, 0, .Current, 30) == .Accepted
+    open_review(mut s, gate, items, .Item(0), 300, 40)?
+    assert s.review.phase == .Choosing && s.hold_count() == 0 && s.review.rows[0].selected
+    s.restore_selected()
+    s.schedule(true, 43)
+    let .Some(work) = s.dispatch(gate, 43) else { assert false; return }
+    let .Some(restore) = s.operation() else { assert false; return }
+    assert work.kind == .Manual && restore.order.action == .Restore && restore.order.target.bits == 100
+    assert s.finished_change(gate, items, transfer_counter(restore, 300, 100, 44), 45) == .Current
+    assert s.items[0].origin == .Empty && s.review.phase == .Idle
+    let after = issue_edit(mut s, items, gate, 300, 46)?
+    assert s.finished_change(gate, items, transfer_counter(after, 75, 301, 47), 48) == .Current
+    assert s.items[0].origin == .Saved(integer_value(.I32, "75")?)
+    s.stop(gate, 49)
+    assert !s.begin_review(gate, .Item(0), 50)
+}
+
+test "a first current hold targets the displayed 100 and preserves the actual 98 before transfer" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    assert accept_samples(mut s, items, balance(11, 100))
+    s.items[0].access = .Writable
+    assert s.begin_hold(gate, items, 0, .Current, 12) == .Accepted
+    let hold = next_cycle(mut s, gate, 13)?
+    assert hold.order.target.bits == 100
+    assert s.finished_change(gate, items, transfer_counter(hold, 98, 100, 14), 15) == .Current
+    assert s.items[0].origin == .Saved(integer_value(.I32, "98")?)
+}
+
+test "leaving requires an explicit restore selection and cancellation keeps only manual control" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let edit = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(edit, 100, 200, 16), 17) == .Current
+    assert s.begin_hold(gate, items, 0, .Current, 18) == .Accepted
+    open_review(mut s, gate, items, .Switch, 200, 20)?
+    assert s.review.phase == .Choosing && !s.review.rows[0].selected && s.hold_count() == 0
+    assert s.change(items, 0, .Step(true))? != .Accepted
+    assert s.begin_hold(gate, items, 0, .Current, 24) != .Accepted
+    s.toggle_restore(0)
+    assert accept_samples(mut s, items, balance(25, 199))
+    assert !s.review.rows[0].selected
+    s.restore_selected()
+    assert s.review.phase == .Choosing
+    s.cancel_review()
+    assert s.review.phase == .Idle && s.hold_count() == 0
+    open_review(mut s, gate, items, .Exit, 199, 30)?
+    s.toggle_restore(0)
+    s.restore_selected()
+    s.schedule(true, 35)
+    assert s.dispatch(gate, 35).is_some()
+    let .Some(op) = s.operation() else { assert false; return }
+    assert s.finished_change(gate, items, transfer_counter(op, 199, 99, 36), 37) == .Current
+    assert s.review.phase == .Choosing && !s.review.rows[0].selected
+    s.keep_changes()
+    assert s.review.phase == .Done && s.dispatch(gate, 38).is_none()
+}
+
+test "partial results lose the origin while refusals preserve it and later edits start fresh" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let op = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(op, 105, 203, 16), 17) == .Current
+    let first = Origin.Saved(integer_value(.I32, "105")?)
+    assert s.items[0].origin == first
+    let refused = issue_edit(mut s, items, gate, 300, 18)?
+    assert s.finished_change(gate, items, report(refused, .Refused), 19) == .Current
+    assert s.items[0].origin == first
+    let partial = issue_edit(mut s, items, gate, 400, 20)?
+    assert s.finished_change(gate, items, report(partial, .Partial), 21) == .Current
+    assert s.items[0].origin == .Lost && !s.begin_review(gate, .Item(0), 22)
+    assert accept_samples(mut s, items, balance(23, 303)) && s.acknowledge(0)
+    let fresh = issue_edit(mut s, items, gate, 450, 24)?
+    assert s.finished_change(gate, items, transfer_counter(fresh, 303, 450, 25), 26) == .Current
+    assert s.items[0].origin == .Saved(integer_value(.I32, "303")?)
+    assert accept_samples(mut s, items, sample_frame(27, 2))
+    assert s.items[0].origin == .Empty
+}
+
+test "the first value outside restore limits is never replaced by an intermediate edit" {
+    let item = restorable_counter()
+    item.restore = .Some(Limits { min: integer_value(.I32, "150")?, max: integer_value(.I32, "500")? })
+    let items = [item]
+    let s = editable(items)
+    let gate = transfer_gate()
+    assert accept_samples(mut s, items, balance(12, 100))
+    assert s.items[0].cannot_restore(items[0])
+    let op = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(op, 100, 200, 16), 17) == .Current
+    let next = issue_edit(mut s, items, gate, 300, 20)?
+    assert s.finished_change(gate, items, transfer_counter(next, 200, 300, 21), 22) == .Current
+    assert s.items[0].origin == .Outside && !s.begin_review(gate, .Item(0), 23)
+}
+
+test "a late full transfer permits explicit restore only after fresh observation and acknowledgement" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let edit = issue_edit(mut s, items, gate, 200, 15)?
+    assert gate.claim(edit.work, 16)
+    assert s.finished_change(gate, items, transfer_counter(edit, 100, 200, 30), 1000000020) == .Expired
+    assert s.items[0].origin == .Saved(integer_value(.I32, "100")?)
+    assert s.items[0].current() is .Some(old) && old.bits == 500
+    assert !s.acknowledge(0) && !s.begin_review(gate, .Item(0), 1000000021)
+    assert accept_samples(mut s, items, balance(1000000030, 175))
+    assert !s.begin_review(gate, .Item(0), 1000000031)
+    assert s.acknowledge(0) && s.connection == .Writable && s.hold_count() == 0
+    open_review(mut s, gate, items, .Item(0), 175, 1000000040)?
+    assert s.review.rows[0].original.bits == 100 && s.review.rows[0].current.bits == 175
+}
+
+test "a switch drains a claimed transfer and an emergency stop cancels a confirmed restore" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let op = issue_edit(mut s, items, gate, 200, 15)?
+    assert gate.claim(op.work, 16)
+    assert s.begin_review(gate, .Switch, 17)
+    assert s.finished_change(gate, items, transfer_counter(op, 100, 200, 18), 19) == .Current
+    s.schedule(true, 20)
+    let .Some(read) = s.dispatch(gate, 20) else { assert false; return }
+    assert s.observed(gate, read.id, items, balance(21, 200), 22)
+    assert s.review.rows[0].original.bits == 100 && s.review.rows[0].available
+    s.toggle_restore(0)
+    s.restore_selected()
+    s.schedule(true, 23)
+    let .Some(restore) = s.dispatch(gate, 23) else { assert false; return }
+    s.stop(gate, 24)
+    assert !gate.claim(restore, 25)
+    assert s.complete(gate, restore.id, 26) == .Cancelled
+    assert s.review.phase == .Idle && s.items.is_empty()
+}
+
+test "normal exit during a release waits for the worker and still offers the original" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let edit = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(edit, 100, 200, 16), 17) == .Current
+    assert s.begin_hold(gate, items, 0, .Current, 18) == .Accepted
+    let op = next_cycle(mut s, gate, 19)?
+    s.release(gate, .None, 20)
+    assert s.begin_review(gate, .Exit, 21)
+    assert s.stopping == .Draining && s.review.phase == .Pausing && !gate.claim(op.work, 22)
+    assert s.finished_change(gate, items, report(op, .Cancelled), 23) == .Cancelled
+    s.schedule(true, 24)
+    let .Some(read) = s.dispatch(gate, 24) else { assert false; return }
+    assert s.observed(gate, read.id, items, balance(25, 190), 26)
+    assert s.review.phase == .Choosing && s.review.rows[0].original.bits == 100
+    assert s.review.rows[0].current.bits == 190 && !s.review.rows[0].selected
+}
