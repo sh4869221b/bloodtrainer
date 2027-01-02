@@ -1,0 +1,58 @@
+namespace bloodtrainer
+
+// Every test run owns an isolated abstract address. It never interferes with
+// the user's actual GUI.
+test "GUI owner rejects duplicate listeners, serves same desktop and releases the address" {
+    provide { OwnerUnix, std.sys.Clock.Live } {
+        let addr = owner_address("bloodtrainer-test-${std.os.current_pid()}-owner")
+        let endpoint = "/run/user/test/wayland-0"
+        let uid = OwnerUnix.uid()
+        let .Owned(owner) = claim_owner_at(addr, endpoint, uid)? else { assert false; return }
+        assert owner_listen(addr, endpoint, uid)?.is_none()
+
+        let idle = owner_socket()?
+        defer { let _ = OwnerUnix.close(idle) }
+        let _ = OwnerUnix.connect(idle, addr, addr.len().to_u32())?
+        assert owner_peer_matches(idle, uid)?
+        assert !owner_peer_matches(idle, uid ^ 1)?
+        assert !owner_poll(mut owner)?
+        assert owner.pending.len() == 1
+
+        let other = owner_socket()?
+        defer { let _ = OwnerUnix.close(other) }
+        let _ = OwnerUnix.connect(other, addr, addr.len().to_u32())?
+        assert owner_send(other, "/run/user/test/wayland-1")?
+        assert !owner_poll(mut owner)?
+        let result: [u8; 1] = [0]
+        assert OwnerUnix.recv(other, mut result, 1, MSG_TRUNC)? == 1
+        assert result[0] == 2
+
+        assert owner_send(idle, endpoint)?
+        assert owner_poll(mut owner)?
+        assert OwnerUnix.recv(idle, mut result, 1, MSG_TRUNC)? == 1
+        assert result[0] == 1
+        assert owner.pending.is_empty()
+        owner_close(move owner)
+
+        // No pathname survives the previous listener's close.
+        let .Owned(replacement) = claim_owner_at(addr, endpoint, uid)? else { assert false; return }
+        owner_close(move replacement)
+    }
+}
+
+test "unexpected credentials cannot become an activation request" {
+    provide { OwnerUnix, std.sys.Clock.Live } {
+        let addr = owner_address("bloodtrainer-test-${std.os.current_pid()}-peer")
+        let endpoint = "/run/user/test/wayland-0"
+        let uid = OwnerUnix.uid()
+        let .Owned(owner) = claim_owner_at(addr, endpoint, uid ^ 1)? else { assert false; return }
+        defer owner_close(move owner)
+
+        let client = owner_socket()?
+        defer { let _ = OwnerUnix.close(client) }
+        let _ = OwnerUnix.connect(client, addr, addr.len().to_u32())?
+        assert owner_send(client, endpoint)?
+        assert !owner_poll(mut owner)?
+        assert owner.pending.is_empty()
+    }
+}

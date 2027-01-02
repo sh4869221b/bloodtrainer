@@ -1,0 +1,246 @@
+namespace gui
+
+// Linux x86-64 struct iovec and cmsghdr use 8-byte alignment.
+// Wayland associates SCM_RIGHTS descriptors in stream order with fd arguments.
+priv const IO_BYTES: u64 = 65536
+priv const RIGHTS_BYTES: u64 = 4096
+priv const DATA_OFFSET: u64 = 16 + RIGHTS_BYTES
+priv const DONT_WAIT: i32 = 0x40
+priv const NO_SIGNAL: i32 = 0x4000
+
+priv struct Wire {
+    fd: i32,
+    scratch: u64,
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    head: u64 = 0,
+    descriptors: Vec<i32> = [],
+    next_id: u32 = 2,
+    released_ids: Vec<u32> = [],
+}
+
+priv struct WireEvent {
+    object: u32,
+    opcode: u32,
+    data: Vec<u8>,
+}
+
+priv fn connect_socket(path: str) -> i32 needs { Native } fails { WindowError } {
+    if path.is_empty() || path.len() > 107 || path.contains("\0") {
+        fail WindowError { reason: "Invalid Wayland socket path" }
+    }
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1) // AF_UNIX
+    address.push_str(path)
+    address.push_byte(0)
+    let fd = Native.socket(1, 1 | 0x80000, 0) catch { e => fail io_error("Cannot open Wayland socket", e) }
+    try {
+        let _ = Native.connect(fd, address.view_of(), address.len().to_u32())?
+    } catch {
+        std.os.Errno { code } => {
+            close_fd(fd)
+            fail io_error("Cannot connect to Wayland", std.os.Errno { code })
+        },
+    }
+    fd
+}
+
+priv fn new_wire(path: str) -> Wire needs { Native } fails { WindowError } {
+    let fd = connect_socket(path)?
+    let scratch = Native.malloc(DATA_OFFSET + IO_BYTES)
+    if scratch == 0 {
+        close_fd(fd)
+        fail WindowError { reason: "Cannot allocate Wayland message buffer" }
+    }
+    Wire { fd, scratch }
+}
+
+priv fn close_wire(wire: Wire) needs { Native } {
+    close_fd(wire.fd)
+    for fd in wire.descriptors { close_fd(fd) }
+    Native.free(wire.scratch)
+}
+
+priv fn object_id(mut wire: Wire) -> u32 fails { WindowError } {
+    if !wire.released_ids.is_empty() { return wire.released_ids.pop() ?? 0 }
+    if wire.next_id >= 0xff000000 {
+        fail WindowError { reason: "Wayland client object IDs exhausted" }
+    }
+    let id = wire.next_id
+    wire.next_id += 1
+    id
+}
+
+priv fn words(values: [u32]) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    for value in values { data.push_u32_le(value) }
+    data
+}
+
+priv fn append_string(mut data: std.bytes.Bytes, value: str) {
+    data.push_u32_le((value.len() + 1).to_u32())
+    data.push_str(value)
+    data.push_byte(0)
+    while data.len() % 4 != 0 { data.push_byte(0) }
+}
+
+priv fn message_header(wire: Wire, length: u64, control_len: u64) -> MessageHeader needs { std.Unsafe } {
+    let iovec = std.ffi.MutPtr.from_raw<u64>(wire.scratch)
+    iovec.write(wire.scratch + DATA_OFFSET)
+    iovec.write_at(1, length)
+    MessageHeader {
+        iovec: wire.scratch,
+        control: wire.scratch + 16,
+        control_len,
+    }
+}
+
+priv fn wire_send(wire: Wire, object: u32, opcode: u32, body: std.bytes.Bytes, fd: Option<i32>)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let size = body.len() + 8
+    if size >= IO_BYTES || size % 4 != 0 {
+        fail WindowError { reason: "Invalid Wayland request length" }
+    }
+    let packet = std.bytes.Bytes.with_capacity(size)
+    packet.push_u32_le(object)
+    packet.push_u32_le((size.to_u32() << 16) | opcode)
+    packet.push_bytes(body.view_of())
+    let sent = 0u64
+    if fd is .Some(right) {
+        let message = message_header(wire, size, 24)
+        let control = std.ffi.MutPtr.from_raw<u32>(message.control)
+        control.write_at(0, 20) // CMSG_LEN(sizeof(int))
+        control.write_at(1, 0)
+        control.write_at(2, 1) // SOL_SOCKET
+        control.write_at(3, 1) // SCM_RIGHTS
+        control.write_at(4, right.to_u32())
+        control.write_at(5, 0)
+        let _ = Native.copy_to(wire.scratch + DATA_OFFSET, packet.view_of(), size)
+        let count = Native.sendmsg(wire.fd, message, NO_SIGNAL | DONT_WAIT) catch { e =>
+            fail io_error("Wayland descriptor send failed", e)
+        }
+        if count == 0 { fail WindowError { reason: "Wayland socket closed" } }
+        sent = count.to_u64()
+    }
+    while sent < size {
+        let count = Native.send(wire.fd, packet.view_range(sent, size), size - sent, NO_SIGNAL | DONT_WAIT) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail io_error("Wayland request send failed", std.os.Errno { code })
+            },
+        }
+        if count == 0 { fail WindowError { reason: "Wayland socket closed" } }
+        sent += count.to_u64()
+    }
+}
+
+priv fn request(wire: Wire, object: u32, opcode: u32, args: [u32])
+    needs { Native, std.Unsafe } fails { WindowError } {
+    wire_send(wire, object, opcode, words(args), .None)?
+}
+
+priv fn request_string(wire: Wire, object: u32, opcode: u32, value: str)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let body = std.bytes.Bytes.new()
+    append_string(mut body, value)
+    wire_send(wire, object, opcode, body, .None)?
+}
+
+priv fn receive(mut wire: Wire) needs { Native, std.Unsafe } fails { WindowError } {
+    let header = message_header(wire, IO_BYTES, RIGHTS_BYTES)
+    let count = Native.recvmsg(wire.fd, mut header, 0x40000000 | DONT_WAIT) catch { e => {
+        if e.code == std.os.EINTR || e.code == std.os.EAGAIN { return }
+        fail io_error("Wayland receive failed", e)
+        }
+    }
+    if count == 0 { fail WindowError { reason: "Wayland disconnected" } }
+    // The kernel supplies aligned cmsg headers. Collect every delivered right,
+    // including truncated packets, so disconnect can close all received fds.
+    let pos = 0u64
+    while pos + 16 <= header.control_len {
+        let len = std.ffi.Ptr.from_raw<u64>(header.control + pos).read()
+        if len < 16 || len > header.control_len - pos {
+            fail WindowError { reason: "Invalid Wayland ancillary header" }
+        }
+        let cmsg = std.ffi.Ptr.from_raw<u32>(header.control + pos)
+        if cmsg.read_at(2) == 1 && cmsg.read_at(3) == 1 {
+            for i in 4u64..len / 4 { wire.descriptors.push(cmsg.read_at(i).to_i32()) }
+        }
+        pos += (len + 7) & ~7u64
+    }
+    if (header.flags & 8) != 0 { fail WindowError { reason: "Wayland descriptor queue truncated" } }
+    let bytes = Vec.filled<u8>(count.to_u64(), 0)
+    let _ = Native.copy_from(mut bytes, wire.scratch + DATA_OFFSET, count.to_u64())
+    let pending = std.bytes.Bytes.with_capacity(wire.pending.len() - wire.head + bytes.len())
+    pending.push_bytes(wire.pending.view_range(wire.head, wire.pending.len()))
+    pending.push_bytes(bytes)
+    wire.pending = pending
+    wire.head = 0
+}
+
+priv fn take_frame(mut wire: Wire) -> Option<WireEvent> fails { WindowError } {
+    let remaining = wire.pending.len() - wire.head
+    if remaining < 8 { return .None }
+    let object = std.bytes.load_u32_le(wire.pending.view_of(), wire.head)
+    let word = std.bytes.load_u32_le(wire.pending.view_of(), wire.head + 4)
+    let size = (word >> 16).to_u64()
+    if size < 8 || size % 4 != 0 || object == 0 {
+        fail WindowError { reason: "Invalid Wayland event header" }
+    }
+    if size > remaining { return .None }
+    let data: Vec<u8> = []
+    for b in wire.pending.view_range(wire.head + 8, wire.head + size) { data.push(b) }
+    wire.head += size
+    .Some(WireEvent { object, opcode: word & 0xffff, data })
+}
+
+priv fn next_event(mut wire: Wire, timeout_ms: i32) -> Option<WireEvent>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if take_frame(mut wire)? is .Some(event) { return .Some(event) }
+    let entry = PollEntry { fd: wire.fd }
+    let ready = Native.poll(mut entry, 1, timeout_ms) catch { e => {
+        if e.code == std.os.EINTR { return .None }
+        fail io_error("Wayland event poll failed", e)
+        }
+    }
+    if ready == 0 { return .None }
+    if (entry.revents & 1) == 0 { fail WindowError { reason: "Wayland disconnected" } }
+    receive(mut wire)?
+    take_frame(mut wire)?
+}
+
+priv fn arg(event: WireEvent, i: u64) -> u32 fails { WindowError } {
+    if i >= event.data.len() / 4 { fail WindowError { reason: "Truncated Wayland event" } }
+    std.bytes.load_u32_le(event.data, i * 4)
+}
+
+priv fn read_string(event: WireEvent, i: u64) -> str fails { WindowError } {
+    let size = arg(event, i)?.to_u64()
+    let first = (i + 1) * 4
+    if size == 0 || first + size > event.data.len() || event.data[first + size - 1] != 0 {
+        fail WindowError { reason: "Invalid Wayland string" }
+    }
+    std.text.from_utf8_slice(event.data.view_of()[first..first+size-1]) catch { _ =>
+        fail WindowError { reason: "Invalid UTF-8 in Wayland string" }
+    }
+}
+
+priv fn handle_display(mut wire: Wire, event: WireEvent) fails { WindowError } {
+    if event.opcode == 1 {
+        let id = arg(event, 0)?
+        wire.released_ids.push(id)
+    } else if event.opcode == 0 {
+        let message = read_string(event, 2)?
+        fail WindowError { reason: "Wayland protocol error: $message" }
+    }
+}
+
+priv fn take_descriptor(mut wire: Wire) -> i32 fails { WindowError } {
+    if wire.descriptors.is_empty() { fail WindowError { reason: "Missing Wayland descriptor" } }
+    let fd = wire.descriptors[0]
+    wire.descriptors = wire.descriptors.slice(1, wire.descriptors.len())
+    fd
+}
+
+priv fn signed_word(word: u32) -> i32 {
+    if word <= std.i32.MAX.to_u32() { word.to_i32() } else { (word.to_i64() - 4294967296i64).to_i32() }
+}

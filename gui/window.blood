@@ -1,0 +1,350 @@
+namespace gui
+
+@derive(Copy, Show)
+pub enum Event {
+    Close,
+    Resize,
+    FocusLost,
+    Pointer { x: f64, y: f64 },
+    Button { x: f64, y: f64, button: u32, pressed: bool },
+    Key { key: u32, pressed: bool, shift: bool, ctrl: bool },
+}
+
+priv struct Globals {
+    registry: u32,
+    names: Map<str, (u32, u32)>,
+}
+
+@derive(Copy)
+priv struct Buffer {
+    id: u32,
+    width: u32,
+    height: u32,
+    address: u64,
+    length: u64,
+    image: u64,
+    busy: bool = false,
+}
+
+pub linear struct Window {
+    priv wire: Wire,
+    priv compositor: u32 = 0,
+    priv shm: u32 = 0,
+    priv wm_base: u32 = 0,
+    priv surface: u32 = 0,
+    priv xdg_surface: u32 = 0,
+    priv toplevel: u32 = 0,
+    priv seat: u32 = 0,
+    priv pointer: u32 = 0,
+    priv keyboard: u32 = 0,
+    priv xkb: u64 = 0,
+    priv cursor_manager: u32 = 0,
+    priv cursor_device: u32 = 0,
+    priv remap: u32 = 0,
+    priv pointer_active: bool = false,
+    priv keyboard_active: bool = false,
+    priv cursor_x: f64 = -1.0,
+    priv cursor_y: f64 = -1.0,
+    priv configured: bool = false,
+    priv pending_width: u32 = 840,
+    priv pending_height: u32 = 580,
+    pub width: u32 = 840,
+    pub height: u32 = 580,
+    priv buffers: Vec<Buffer> = [],
+    priv drawing: u32 = 0,
+}
+
+priv fn discover(mut wire: Wire) -> Globals needs { Native, std.Unsafe } fails { WindowError } {
+    let registry = object_id(mut wire)?
+    let done = object_id(mut wire)?
+    request(wire, 1, 1, [registry])?
+    request(wire, 1, 0, [done])?
+    let names = Map.new<str, (u32, u32)>()
+    loop {
+        let before = wire.pending.len() - wire.head
+        let .Some(event) = next_event(mut wire, 1000)? else {
+            // A stream read can contain just part of the next event.
+            if wire.pending.len() - wire.head > before { continue }
+            fail WindowError { reason: "Wayland registry did not respond" }
+        }
+        if event.object == done { break }
+        if event.object == 1 {
+            handle_display(mut wire, event)?
+        } else if event.object == registry && event.opcode == 0 {
+            let name = read_string(event, 1)?
+            let version = arg(event, event.data.len() / 4 - 1)?
+            if !names.contains(name) { names.insert(name, (arg(event, 0)?, version)) }
+        }
+    }
+    Globals { registry, names }
+}
+
+priv fn bind_global(mut wire: Wire, globals: Globals, name: str, version: u32)
+    -> u32 needs { Native, std.Unsafe } fails { WindowError } {
+    let item = globals.names.lookup(name) ?? fail WindowError { reason: "Wayland global $name unavailable" }
+    if item.1 < version { fail WindowError { reason: "Wayland global $name requires v$version" } }
+    let id = object_id(mut wire)?
+    let data = words([item.0])
+    append_string(mut data, name)
+    data.push_u32_le(version)
+    data.push_u32_le(id)
+    wire_send(wire, globals.registry, 0, data, .None)?
+    id
+}
+
+priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    let globals = discover(mut w.wire)?
+    w.compositor = bind_global(mut w.wire, globals, "wl_compositor", 4)?
+    w.shm = bind_global(mut w.wire, globals, "wl_shm", 1)?
+    w.wm_base = bind_global(mut w.wire, globals, "xdg_wm_base", 1)?
+    w.seat = bind_global(mut w.wire, globals, "wl_seat", 5)?
+    if globals.names.contains("wp_cursor_shape_manager_v1") {
+        w.cursor_manager = bind_global(mut w.wire, globals, "wp_cursor_shape_manager_v1", 1)?
+    }
+    w.surface = object_id(mut w.wire)?
+    w.xdg_surface = object_id(mut w.wire)?
+    w.toplevel = object_id(mut w.wire)?
+    request(w.wire, w.compositor, 0, [w.surface])?
+    request(w.wire, w.wm_base, 2, [w.xdg_surface, w.surface])?
+    request(w.wire, w.xdg_surface, 1, [w.toplevel])?
+    if globals.names.contains("zxdg_decoration_manager_v1") {
+        let manager = bind_global(mut w.wire, globals, "zxdg_decoration_manager_v1", 1)?
+        let decoration = object_id(mut w.wire)?
+        request(w.wire, manager, 1, [decoration, w.toplevel])?
+        request(w.wire, decoration, 1, [2])?
+        request(w.wire, manager, 0, [])?
+    }
+    map_window(w)?
+}
+
+priv fn map_window(w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    request_string(w.wire, w.toplevel, 2, "BloodTrainer")?
+    request_string(w.wire, w.toplevel, 3, "bloodtrainer")?
+    request(w.wire, w.toplevel, 8, [480, 320])?
+    // Initial commit has no buffer. The compositor must configure first.
+    request(w.wire, w.surface, 6, [])?
+}
+
+pub fn endpoint() -> str needs { std.sys.Env } fails { WindowError } {
+    let display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? fail WindowError { reason: "WAYLAND_DISPLAY is not set" }
+    if std.path.is_abs(display) {
+        display.clone()
+    } else {
+        let dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? fail WindowError { reason: "XDG_RUNTIME_DIR is not set" }
+        std.path.join(dir, display)
+    }
+}
+
+pub fn open() -> Window needs { Native, std.Unsafe, std.sys.Env } fails { WindowError } {
+    let w = Window { wire: new_wire(endpoint()?)? }
+    initialize(mut w) catch { e => {
+        close(move w)
+        fail e
+    } }
+    w
+}
+
+pub fn close(move w: Window) needs { Native } {
+    let Window { wire, buffers, xkb, .. } = move w
+    // Disconnect before releasing mappings so pending compositor references
+    // cannot cause another client-side drawing operation.
+    close_wire(wire)
+    for buffer in buffers { destroy_mapping(buffer) }
+    if xkb != 0 { Native.xkb_state_unref(xkb) }
+}
+
+priv fn update_devices(mut w: Window, capabilities: u32) needs { Native, std.Unsafe } fails { WindowError } {
+    if (capabilities & 1) == 0 && w.pointer != 0 {
+        if w.cursor_device != 0 {
+            request(w.wire, w.cursor_device, 0, [])?
+            w.cursor_device = 0
+        }
+        request(w.wire, w.pointer, 1, [])?
+        w.pointer = 0
+        w.pointer_active = false
+    }
+    if (capabilities & 2) == 0 && w.keyboard != 0 {
+        request(w.wire, w.keyboard, 0, [])?
+        w.keyboard = 0
+        w.keyboard_active = false
+        if w.xkb != 0 {
+            Native.xkb_state_unref(w.xkb)
+            w.xkb = 0
+        }
+    }
+    if (capabilities & 1) != 0 && w.pointer == 0 {
+        w.pointer = object_id(mut w.wire)?
+        request(w.wire, w.seat, 0, [w.pointer])?
+        if w.cursor_manager != 0 {
+            w.cursor_device = object_id(mut w.wire)?
+            request(w.wire, w.cursor_manager, 1, [w.cursor_device, w.pointer])?
+        }
+    }
+    if (capabilities & 2) != 0 && w.keyboard == 0 {
+        w.keyboard = object_id(mut w.wire)?
+        request(w.wire, w.seat, 1, [w.keyboard])?
+    }
+}
+
+priv fn load_keymap(fd: i32, format: u32, length: u32) -> u64 needs { Native } fails { WindowError } {
+    defer close_fd(fd)
+    if format != 1 || length < 2 || length > 16 * 1024 * 1024 {
+        fail WindowError { reason: "Unsupported Wayland keyboard map" }
+    }
+    let address = Native.map(0, length.to_u64(), 1, 2, fd, 0)
+    if address == std.u64.MAX { fail WindowError { reason: "Cannot map Wayland keyboard map" } }
+    defer free_mapping(address, length.to_u64())
+    let context = Native.xkb_context(0)
+    if context == 0 { fail WindowError { reason: "Cannot create XKB context" } }
+    defer Native.xkb_context_unref(context)
+    let map = Native.xkb_keymap(context, address, length.to_u64() - 1, 1, 0)
+    if map == 0 { fail WindowError { reason: "Cannot load XKB keymap" } }
+    defer Native.xkb_keymap_unref(map)
+    let state = Native.xkb_state(map)
+    if state == 0 { fail WindowError { reason: "Cannot create XKB state" } }
+    state
+}
+
+priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
+    needs { Native } fails { WindowError } {
+    match event.opcode {
+        0 => {
+            let format = arg(event, 0)?
+            let length = arg(event, 1)?
+            let fd = take_descriptor(mut w.wire)?
+            let state = load_keymap(fd, format, length)?
+            if w.xkb != 0 { Native.xkb_state_unref(w.xkb) }
+            w.xkb = state
+        },
+        1 => {
+            w.keyboard_active = arg(event, 1)? == w.surface
+        },
+        2 => {
+            w.keyboard_active = false
+            return .Some(.FocusLost)
+        },
+        3 => {
+            if w.keyboard_active && w.xkb != 0 {
+                let code = arg(event, 2)?
+                if code > std.u32.MAX - 8 { fail WindowError { reason: "Invalid Wayland keycode" } }
+                let key = Native.xkb_symbol(w.xkb, code + 8)
+                let pressed = arg(event, 3)? == 1
+                let shift = Native.xkb_mod_active(w.xkb, c"Shift", 8) > 0
+                let ctrl = Native.xkb_mod_active(w.xkb, c"Control", 8) > 0
+                return .Some(.Key { key, pressed, shift, ctrl })
+            }
+        },
+        4 => {
+            if w.xkb != 0 {
+                let _ = Native.xkb_modifiers(w.xkb, arg(event, 1)?, arg(event, 2)?, arg(event, 3)?, 0, 0, arg(event, 4)?)
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
+priv fn fixed(word: u32) -> f64 { signed_word(word).to_f64() / 256.0 }
+
+priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    match event.opcode {
+        0 => {
+            w.pointer_active = arg(event, 1)? == w.surface
+            w.cursor_x = fixed(arg(event, 2)?)
+            w.cursor_y = fixed(arg(event, 3)?)
+            if w.pointer_active {
+                if w.cursor_device != 0 { request(w.wire, w.cursor_device, 1, [arg(event, 0)?, 1])? }
+                return .Some(.Pointer { x: w.cursor_x, y: w.cursor_y })
+            }
+        },
+        1 => {
+            w.pointer_active = false
+            return .Some(.Pointer { x: -1.0, y: -1.0 })
+        },
+        2 => {
+            if w.pointer_active {
+                w.cursor_x = fixed(arg(event, 1)?)
+                w.cursor_y = fixed(arg(event, 2)?)
+                return .Some(.Pointer { x: w.cursor_x, y: w.cursor_y })
+            }
+        },
+        3 => {
+            if w.pointer_active {
+                let pressed = arg(event, 3)? == 1
+                return .Some(.Button { x: w.cursor_x, y: w.cursor_y, button: arg(event, 2)?, pressed })
+            }
+        },
+        _ => (),
+    }
+    .None
+}
+
+// A background window cannot grant itself keyboard focus. Re-map the same
+// toplevel on a second launch, keeping the active session in this process.
+pub fn Window.reshow(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    if w.keyboard_active || !w.configured || w.remap != 0 { return }
+    w.configured = false
+    request(w.wire, w.surface, 1, [0, 0, 0])?
+    request(w.wire, w.surface, 6, [])?
+    // Drain configure events from the previous mapping before the new commit.
+    w.remap = object_id(mut w.wire)?
+    request(w.wire, 1, 0, [w.remap])?
+}
+
+priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let id = event.object
+    if id == 1 {
+        handle_display(mut w.wire, event)?
+    } else if id == w.remap {
+        w.remap = 0
+        map_window(w)?
+    } else if id == w.wm_base && event.opcode == 0 {
+        request(w.wire, w.wm_base, 3, [arg(event, 0)?])?
+    } else if id == w.toplevel {
+        if event.opcode == 1 { return .Some(.Close) }
+        if event.opcode == 0 {
+            let width = arg(event, 0)?
+            let height = arg(event, 1)?
+            if width > 8192 || height > 8192 {
+                fail WindowError { reason: "Window dimensions exceed the rendering limit" }
+            }
+            w.pending_width = if width == 0 { w.width } else { width }
+            w.pending_height = if height == 0 { w.height } else { height }
+        }
+    } else if id == w.xdg_surface && event.opcode == 0 && w.remap == 0 {
+        request(w.wire, w.xdg_surface, 4, [arg(event, 0)?])?
+        w.width = w.pending_width
+        w.height = w.pending_height
+        w.configured = true
+        return .Some(.Resize)
+    } else if id == w.seat && event.opcode == 0 {
+        let capabilities = arg(event, 0)?
+        let lost = ((capabilities & 2) == 0 && w.keyboard_active) ||
+            ((capabilities & 1) == 0 && w.pointer_active)
+        update_devices(mut w, capabilities)?
+        if lost { return .Some(.FocusLost) }
+    } else if id == w.keyboard {
+        return keyboard_event(mut w, event)?
+    } else if id == w.pointer {
+        return pointer_event(mut w, event)?
+    } else if event.opcode == 0 {
+        // wl_buffer.release is the only point where a committed buffer can be reused.
+        for i in 0..w.buffers.len() {
+            if w.buffers[i].id == id { w.buffers[i].busy = false; break }
+        }
+    }
+    .None
+}
+
+pub fn Window.poll(mut w: Window, timeout_ms: i32) -> Option<Event>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let timeout = std.num.max(0, timeout_ms)
+    loop {
+        let event = next_event(mut w.wire, timeout)? ?? return .None
+        if dispatch(mut w, event)? is .Some(input) { return .Some(input) }
+        // Once work has been received, return promptly if the queue drains.
+        timeout = 0
+    }
+}

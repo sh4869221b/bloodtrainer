@@ -1,0 +1,72 @@
+namespace bloodtrainer
+
+priv struct Detection {
+    selection: Option<core.Selection> = .None,
+    candidates: Vec<core.RunningGame> = [],
+    state: core.Connection,
+    detail: str,
+}
+
+priv fn detect(home: str, data: str, definition: core.Definition, choice: Option<core.RunningGame>)
+    -> Detection needs { std.sys.Fs, std.sys.Clock } {
+    let game = definition.game
+    let target = if game.steam_app_id is .Some(id) {
+        core.GameTarget.Steam { app_id: id, executable: game.executable.clone() }
+    } else {
+        core.GameTarget.Local(game.local_id.clone() ?? "")
+    }
+    let library = core.discover(home, data)
+    let running = core.running_games(home, library, target, 0) catch {
+        core.DetectionError.NotInstalled => return Detection { state: .Unavailable, detail: "ゲームのインストール先または手動登録を確認してください" },
+        core.DetectionError.InvalidExecutable => return Detection { state: .Unavailable, detail: "ゲーム本体のファイル名を確認してください" },
+        core.DetectionError.Io(e) => return Detection { state: .Unavailable, detail: e.kind.message() },
+    }
+    if choice is .Some(chosen) && !running.select(chosen.pid, chosen.start_ticks) {
+        return Detection { state: .Disconnected, detail: "選択したゲームが終了しました" }
+    }
+    if running.candidates.is_empty() {
+        return Detection { state: .NotRunning, detail: "ゲームの起動を待っています" }
+    }
+    if running.selection_required {
+        return Detection {
+            state: .Waiting, candidates: running.candidates, detail: "上下キーでゲームを選び、Enter で確定してください",
+        }
+    }
+    let check = core.check_build(library, running, game, [])
+    let .Some(build) = check.matched_build() else {
+        return Detection { state: .Unavailable, detail: check.reason }
+    }
+    let hit = running.candidates[0].clone()
+    let selection = core.Selection {
+        game: hit, build, definition: definition.trainer.id.clone(), version: definition.trainer.version,
+    }
+    Detection { selection: .Some(selection), state: .Waiting, detail: "対象ビルドが一致しました" }
+}
+
+priv struct Detector {
+    requests: std.sync.Channel<Option<core.RunningGame>>,
+    replies: std.sync.Channel<Detection>,
+}
+
+priv fn detector() -> Detector {
+    Detector {
+        requests: std.sync.Channel.new<Option<core.RunningGame>>(1),
+        replies: std.sync.Channel.unbounded<Detection>(),
+    }
+}
+
+priv fn release_detector(move d: Detector) {
+    let Detector { requests, replies } = move d
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+priv fn detect_worker(d: Detector, home: str, data: str, definition: Option<core.Definition>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(def) = definition else { return }
+    loop {
+        let choice = d.requests.recv() ?? break
+        let result = detect(home, data, def, choice)
+        if d.replies.try_send(move result).is_err() { break }
+    }
+}

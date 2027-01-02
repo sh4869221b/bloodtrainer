@@ -1,0 +1,219 @@
+namespace bloodtrainer
+
+// Linux x86-64 Unix-domain SOCK_SEQPACKET keeps messages whole, and the
+// abstract listener's address belongs to the process only while its socket is open.
+extern service OwnerUnix {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn accept(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn credentials(fd: i32, level: i32, name: i32, mut value: OwnerPeer, mut len: u32) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn send(fd: i32, @ptr data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn recv(fd: i32, @ptr mut data: [u8], len: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn close(fd: i32) -> i32 = "close"
+    fn uid() -> u32 = "geteuid"
+}
+
+bundle OwnerIO = { OwnerUnix, std.sys.Clock }
+
+@repr(C) @derive(Copy)
+priv struct OwnerPeer { pid: i32 = 0, uid: u32 = 0, gid: u32 = 0 }
+
+@derive(Copy)
+priv struct OwnerClient { fd: i32, arrived: std.time.Timer }
+
+pub struct Owner {
+    priv listener: i32,
+    priv endpoint: str,
+    priv uid: u32,
+    priv pending: Vec<OwnerClient> = [],
+}
+
+pub enum OwnerClaim { Owned(Owner), Activated, DifferentDesktop }
+
+@derive(Show)
+pub struct OwnerError { pub message: str }
+
+priv const OWNER_FLAGS: i32 = std.os.SOCK_CLOEXEC | std.os.SOCK_NONBLOCK
+priv const OWNER_DEADLINE_MS: u64 = 2000
+priv const MAX_PENDING: u64 = 16
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const MSG_TRUNC: i32 = 0x20
+priv const MAX_ENDPOINT: u64 = 4096
+
+priv fn owner_address(name: str) -> Vec<u8> {
+    let address: Vec<u8> = [1, 0, 0] // AF_UNIX, then the abstract-address marker.
+    for i in 0..name.len() { address.push(name.byte(i)) }
+    address
+}
+
+priv fn owner_socket() -> i32 needs { OwnerUnix } fails { std.os.Errno } {
+    OwnerUnix.socket(std.os.AF_UNIX, 5 | OWNER_FLAGS, 0)?
+}
+
+priv fn owner_peer_matches(fd: i32, uid: u32) -> bool needs { OwnerUnix } fails { std.os.Errno } {
+    let peer = OwnerPeer {}
+    let size = 12u32
+    let _ = OwnerUnix.credentials(fd, 1, 17, mut peer, mut size)? // SOL_SOCKET, SO_PEERCRED.
+    size == 12 && peer.uid == uid
+}
+
+priv fn owner_send(fd: i32, bytes: [u8]) -> bool needs { OwnerUnix } fails { std.os.Errno } {
+    OwnerUnix.send(fd, bytes, bytes.len(), MSG_NOSIGNAL)? == bytes.len().to_i64()
+}
+
+priv fn owner_listen(addr: [u8], endpoint: str, uid: u32) -> Option<Owner>
+    needs { OwnerUnix } fails { std.os.Errno } {
+    let fd = owner_socket()?
+    try {
+        let _ = OwnerUnix.bind(fd, addr, addr.len().to_u32())?
+    } catch {
+        std.os.Errno { code } => {
+            let _ = OwnerUnix.close(fd)
+            if code == std.os.EADDRINUSE { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    try {
+        let _ = OwnerUnix.listen(fd, MAX_PENDING.to_i32())?
+    } catch {
+        e => {
+            let _ = OwnerUnix.close(fd)
+            fail e
+        }
+    }
+    .Some(Owner { listener: fd, endpoint: endpoint.clone(), uid })
+}
+
+// Retry only when the listener's address is in use but startup has yet to
+// reach listen(). Once a request was delivered, a timeout is an explicit failure.
+priv fn activate_owner(addr: [u8], endpoint: str, uid: u32, timer: std.time.Timer)
+    -> Option<OwnerClaim> needs { OwnerIO } fails { OwnerError, std.os.Errno } {
+    let fd = owner_socket()?
+    defer { let _ = OwnerUnix.close(fd) }
+    try {
+        let _ = OwnerUnix.connect(fd, addr, addr.len().to_u32())?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ECONNREFUSED || code == std.os.EADDRINUSE ||
+                code == std.os.EAGAIN || code == std.os.EINTR { return .None }
+            fail std.os.Errno { code }
+        }
+    }
+    if !owner_peer_matches(fd, uid)? {
+        fail OwnerError { message: "GUI owner belongs to a different user" }
+    }
+    if !owner_send(fd, endpoint)? {
+        fail OwnerError { message: "could not deliver GUI activation request" }
+    }
+    while timer.elapsed_ms() < OWNER_DEADLINE_MS {
+        let response: [u8; 1] = [0]
+        let value = try OwnerUnix.recv(fd, mut response, 1, MSG_TRUNC)
+        match value {
+            .Ok(1) => {
+                match response[0] {
+                    1 => return .Some(.Activated),
+                    2 => return .Some(.DifferentDesktop),
+                    _ => fail OwnerError { message: "invalid GUI owner response" },
+                }
+            },
+            .Ok(_) => fail OwnerError { message: "GUI owner disconnected or sent an invalid response" },
+            .Err(e) => {
+                if e.code != std.os.EAGAIN && e.code != std.os.EINTR { fail e }
+            },
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    fail OwnerError { message: "GUI owner did not acknowledge activation" }
+}
+
+priv fn claim_owner_at(addr: [u8], endpoint: str, uid: u32) -> OwnerClaim
+    needs { OwnerIO } fails { OwnerError } {
+    let timer = std.time.Timer.start()
+    try {
+        while timer.elapsed_ms() < OWNER_DEADLINE_MS {
+            if owner_listen(addr, endpoint, uid)? is .Some(owner) { return .Owned(owner) }
+            if activate_owner(addr, endpoint, uid, timer)? is .Some(claim) { return claim }
+            std.time.sleep(std.time.millis(10))
+        }
+    } catch {
+        std.os.Errno { code } => fail OwnerError { message: "GUI owner socket: ${std.os.Errno { code }.message()}" },
+        _ => ?,
+    }
+    fail OwnerError { message: "GUI owner address is busy" }
+}
+
+pub fn claim_owner(endpoint: str) -> OwnerClaim needs { OwnerIO } fails { OwnerError } {
+    if !std.path.is_abs(endpoint) || endpoint.contains("\0") || endpoint.len() > MAX_ENDPOINT {
+        fail OwnerError { message: "expected an absolute Wayland socket path" }
+    }
+    let uid = OwnerUnix.uid()
+    claim_owner_at(owner_address("bloodtrainer-owner-$uid"), endpoint, uid)?
+}
+
+priv fn owner_read(client: OwnerClient, owner: Owner) -> Option<bool> needs { OwnerIO } {
+    if client.arrived.elapsed_ms() >= OWNER_DEADLINE_MS { return .Some(false) }
+    let packet: [u8; 4096] = [0; 4096]
+    let result = try OwnerUnix.recv(client.fd, mut packet, MAX_ENDPOINT, MSG_TRUNC)
+    match result {
+        .Ok(n) => {
+            if n <= 0 || n.to_u64() > MAX_ENDPOINT { return .Some(false) }
+            let bytes = packet[0..n.to_u64()]
+            let same = std.bytes.eq(bytes, owner.endpoint)
+            let response: [u8; 1] = [if same { 1 } else { 2 }]
+            let sent = (try owner_send(client.fd, response)) is .Ok(true)
+            .Some(same && sent)
+        },
+        .Err(e) => {
+            if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .None } else { .Some(false) }
+        },
+    }
+}
+
+/// Polling the GUI owner does no blocking I/O. An idle peer cannot stall input.
+pub fn owner_poll(mut owner: Owner) -> bool needs { OwnerIO } fails { OwnerError } {
+    let remaining: Vec<OwnerClient> = []
+    let activated = false
+    for client in owner.pending {
+        if owner_read(client, owner) is .Some(show) {
+            let _ = OwnerUnix.close(client.fd)
+            activated = activated || show
+        } else {
+            remaining.push(client)
+        }
+    }
+    let error: Option<i32> = .None
+    for _ in remaining.len()..MAX_PENDING {
+        let fd = OwnerUnix.accept(owner.listener, 0, 0, OWNER_FLAGS) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR && code != std.os.ECONNABORTED {
+                    error = .Some(code)
+                }
+                break
+            }
+        }
+        let permitted = (try owner_peer_matches(fd, owner.uid)) is .Ok(true)
+        if !permitted {
+            let _ = OwnerUnix.close(fd)
+            continue
+        }
+        let client = OwnerClient { fd, arrived: std.time.Timer.start() }
+        if owner_read(client, owner) is .Some(show) {
+            let _ = OwnerUnix.close(fd)
+            activated = activated || show
+        } else {
+            remaining.push(client)
+        }
+    }
+    owner.pending = remaining
+    if error is .Some(code) {
+        fail OwnerError { message: "GUI owner socket: ${std.os.Errno { code }.message()}" }
+    }
+    activated
+}
+
+pub fn owner_close(move owner: Owner) needs { OwnerIO } {
+    for client in owner.pending { let _ = OwnerUnix.close(client.fd) }
+    let _ = OwnerUnix.close(owner.listener)
+}

@@ -1,0 +1,198 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Connection { NotRunning, Waiting, ReadOnly, Unverified, Writable, Unavailable, Disconnected }
+
+@derive(Copy, Eq, Show)
+pub enum Stopping { Ready, Draining, Unconfirmed }
+
+@derive(Copy, Eq, Show)
+pub enum WorkKind { Manual, Freeze, Observe, Search }
+
+@derive(Copy, Eq, Show)
+pub enum Admission { Accepted, Busy, Stopped, Disabled }
+
+@derive(Copy, Eq, Show)
+pub enum Completion { Current, Cancelled, Expired, Obsolete }
+
+pub struct Selection {
+    pub game: RunningGame,
+    pub build: str,
+    pub definition: str,
+    pub version: Version,
+}
+
+pub fn Selection.matches(selection: Selection, game: RunningGame, build: str, trainer: Trainer) -> bool {
+    selection.game.pid == game.pid && selection.game.start_ticks == game.start_ticks &&
+        selection.game.executable == game.executable && selection.build == build &&
+        selection.definition == trainer.id && selection.version == trainer.version
+}
+
+@derive(Copy)
+pub struct LiveItem {
+    pub access: Connection = .ReadOnly,
+    pub watch: bool = false,
+    pub hold: Option<Scalar> = .None,
+    pub uncertain: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Work {
+    pub id: u64,
+    pub item: u64,
+    pub kind: WorkKind,
+    pub started: u64 = 0,
+}
+
+priv const DEADLINE_NS: u64 = 1000000000
+
+// Only the GUI thread mutates Session. The worker competes with cancellation
+// for the right to start a single transfer, never for ownership of the UI.
+pub struct TransferGate { priv allowed: std.sync.Atomic<u64> }
+
+pub fn transfer_gate() -> TransferGate {
+    TransferGate { allowed: std.sync.Atomic.new(0u64) }
+}
+
+pub fn TransferGate.claim(gate: TransferGate, work: Work, now: u64) -> bool {
+    if work.id == 0 || now - work.started >= DEADLINE_NS { return false }
+    let (_, ok) = gate.allowed.compare_exchange(work.id, 0u64, .AcqRel, .Acquire)
+    ok
+}
+
+pub struct Session {
+    pub connection: Connection = .NotRunning,
+    pub selected: Option<Selection> = .None,
+    pub items: Vec<LiveItem> = [],
+    pub stopping: Stopping = .Ready,
+    pub active: Option<Work> = .None,
+    priv pending: Vec<Work> = [],
+    priv next: u64 = 1,
+    priv cancelled_at: Option<u64> = .None,
+    priv disconnecting: bool = false,
+    priv expired: bool = false,
+}
+
+pub fn session() -> Session { Session {} }
+
+pub fn Session.attach(mut s: Session, move selection: Selection, move items: Vec<LiveItem>) -> bool {
+    if s.active.is_some() || s.selected.is_some() || items.is_empty() { return false }
+    s.selected = .Some(selection)
+    s.items = items
+    s.connection = .ReadOnly
+    for item in s.items {
+        if item.access == .Unverified { s.connection = .Unverified }
+        if item.access == .Writable { s.connection = .Writable; break }
+    }
+    true
+}
+
+priv fn changes(kind: WorkKind) -> bool { kind is .Manual | .Freeze }
+
+priv fn priority(kind: WorkKind) -> u8 {
+    match kind { .Manual => 0, .Freeze => 1, .Observe => 2, .Search => 3 }
+}
+
+priv fn collides(work: Work, item: u64, kind: WorkKind) -> bool {
+    work.item == item && (work.kind == kind || (changes(kind) && changes(work.kind)))
+}
+
+pub fn Session.submit(mut s: Session, item: u64, kind: WorkKind) -> Admission {
+    if s.selected.is_none() || s.stopping != .Ready { return .Stopped }
+    if item >= s.items.len() { return .Disabled }
+    let row = s.items[item]
+    if changes(kind) && (row.uncertain || !(row.access is .Writable | .Unverified) ||
+        (kind == .Freeze && row.access != .Writable)) { return .Disabled }
+    if s.active is .Some(work) && collides(work, item, kind) { return .Busy }
+    for work in s.pending {
+        if collides(work, item, kind) { return .Busy }
+    }
+    s.pending.push(Work { id: s.next, item, kind })
+    s.next += 1
+    .Accepted
+}
+
+pub fn Session.dispatch(mut s: Session, gate: TransferGate, now: u64) -> Option<Work> {
+    if s.stopping != .Ready || s.active.is_some() || s.pending.is_empty() { return .None }
+    let best = 0u64
+    for i in 1..s.pending.len() {
+        if priority(s.pending[i].kind) < priority(s.pending[best].kind) { best = i }
+    }
+    let work = s.pending.remove(best) ?? return .None
+    work.started = now
+    s.active = .Some(work)
+    if changes(work.kind) { gate.allowed.store(work.id, .Release) }
+    .Some(work)
+}
+
+priv fn cancel_active(mut s: Session, gate: TransferGate, now: u64) {
+    if s.cancelled_at.is_some() { return }
+    gate.allowed.store(0u64, .Release)
+    s.cancelled_at = .Some(now)
+    s.stopping = .Draining
+}
+
+/// Release is immediate, even with a manual change or search queued ahead of it.
+pub fn Session.release(mut s: Session, gate: TransferGate, item: Option<u64>, now: u64) {
+    for i in 0..s.items.len() {
+        if item.is_none() || item == .Some(i) { s.items[i].hold = .None }
+    }
+    s.pending.retain(|w| w.kind != .Freeze || (item.is_some() && item != .Some(w.item)))
+    if s.active is .Some(work) && work.kind == .Freeze && (item.is_none() || item == .Some(work.item)) {
+        cancel_active(mut s, gate, now)
+    }
+}
+
+priv fn disconnected(mut s: Session) {
+    s.items.clear()
+    s.selected = .None
+    s.connection = .Disconnected
+    s.disconnecting = false
+}
+
+pub fn Session.stop(mut s: Session, gate: TransferGate, now: u64) {
+    s.pending.clear()
+    for i in 0..s.items.len() {
+        s.items[i].watch = false
+        s.items[i].hold = .None
+        s.items[i].access = .ReadOnly
+    }
+    if s.active.is_none() { disconnected(mut s); return }
+    s.disconnecting = true
+    cancel_active(mut s, gate, now)
+}
+
+/// The operation deadline and the time since a stop was requested are separate.
+pub fn Session.check_time(mut s: Session, gate: TransferGate, now: u64) {
+    let .Some(work) = s.active else { return }
+    if !s.expired && now - work.started >= DEADLINE_NS {
+        s.expired = true
+        if changes(work.kind) {
+            s.items[work.item].uncertain = true
+            s.items[work.item].hold = .None
+        }
+        cancel_active(mut s, gate, now)
+    }
+    if s.cancelled_at is .Some(start) && now - start >= DEADLINE_NS && s.stopping != .Unconfirmed {
+        s.stopping = .Unconfirmed
+        s.pending.clear()
+        for i in 0..s.items.len() { s.items[i].hold = .None }
+    }
+}
+
+/// A late notification proves that a worker finished, never that a value is current.
+pub fn Session.complete(mut s: Session, gate: TransferGate, id: u64, now: u64) -> Completion {
+    let .Some(work) = s.active else { return .Obsolete }
+    if work.id != id { return .Obsolete }
+    s.check_time(gate, now)
+    gate.allowed.store(0u64, .Release)
+    let result = if s.expired { Completion.Expired }
+        else if s.cancelled_at.is_some() { Completion.Cancelled }
+        else { Completion.Current }
+    s.active = .None
+    s.cancelled_at = .None
+    s.stopping = .Ready
+    s.expired = false
+    if s.disconnecting { disconnected(mut s) }
+    result
+}

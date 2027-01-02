@@ -1,0 +1,90 @@
+namespace core
+
+priv fn sample_selection(start: str) -> Selection {
+    let game = RunningGame {
+        pid: 51, start_ticks: start.clone(), executable: "/games/Test.exe", launch_order: "game_first",
+        route: "manual_runtime", proton_version: .None, runtime_version: .None, runtime_app_id: .None,
+    }
+    Selection { game, build: "8", definition: "game", version: Version { major: 1, minor: 2, patch: 0 } }
+}
+
+priv fn active_session() -> Session {
+    let s = Session {}
+    let item = LiveItem { access: .Writable, watch: true }
+    assert s.attach(sample_selection("1"), [item, item])
+    s
+}
+
+test "manual work runs in order before holding, monitoring and search without duplicate changes" {
+    let s = active_session()
+    let gate = transfer_gate()
+    assert s.submit(0, .Search) == .Accepted
+    assert s.submit(0, .Observe) == .Accepted
+    assert s.submit(1, .Freeze) == .Accepted
+    assert s.submit(1, .Manual) == .Busy
+    assert s.submit(0, .Manual) == .Accepted
+    let .Some(first) = s.dispatch(gate, 10) else { assert false; return }
+    assert first.kind == .Manual && s.submit(0, .Manual) == .Busy
+    assert s.dispatch(gate, 11).is_none()
+    assert gate.claim(first, 12) && !gate.claim(first, 13)
+    assert s.complete(gate, first.id, 14) == .Current
+    for kind in [WorkKind.Freeze, WorkKind.Observe, WorkKind.Search] {
+        let .Some(work) = s.dispatch(gate, 20) else { assert false; return }
+        assert work.kind == kind
+        assert s.complete(gate, work.id, 21) == .Current
+    }
+}
+
+test "release cancels only matching holds and waits for a worker without admitting more writes" {
+    let s = active_session()
+    let gate = transfer_gate()
+    s.items[0].hold = .Some(integer_value(.I32, "42")?)
+    s.items[1].hold = .Some(integer_value(.I32, "8")?)
+    assert s.submit(0, .Freeze) == .Accepted && s.submit(1, .Freeze) == .Accepted
+    assert s.submit(0, .Observe) == .Accepted
+    let .Some(work) = s.dispatch(gate, 0) else { assert false; return }
+    s.release(gate, .Some(0), 5)
+    assert s.stopping == .Draining && !gate.claim(work, 6)
+    assert s.items[0].hold.is_none() && s.items[1].hold.is_some()
+    assert s.complete(gate, work.id, 7) == .Cancelled && s.stopping == .Ready
+    s.release(gate, .None, 8)
+    assert s.items[1].hold.is_none() && s.items[1].watch
+    assert s.dispatch(gate, 9) is .Some(watch) && watch.kind == .Observe
+}
+
+test "a late completion after stop never reactivates a previous process or satisfies another request" {
+    let s = active_session()
+    let gate = transfer_gate()
+    assert s.submit(1, .Manual) == .Accepted && s.submit(0, .Manual) == .Accepted
+    let .Some(work) = s.dispatch(gate, 0) else { assert false; return }
+    assert gate.claim(work, 1)
+    s.stop(gate, 3)
+    s.stop(gate, 15)
+    assert s.submit(0, .Manual) == .Stopped && !s.items[0].watch
+    s.check_time(gate, 1000000000)
+    assert s.stopping == .Draining && s.items[1].uncertain
+    s.check_time(gate, 1000000003)
+    assert s.stopping == .Unconfirmed
+    assert !s.attach(sample_selection("2"), [LiveItem {}])
+    assert s.complete(gate, work.id, 1000000020) == .Expired
+    assert s.connection == .Disconnected && s.items.is_empty()
+    assert s.attach(sample_selection("2"), [LiveItem {}])
+    assert s.connection == .ReadOnly && s.submit(0, .Manual) == .Disabled
+    assert s.submit(0, .Observe) == .Accepted
+    let .Some(next) = s.dispatch(gate, 1000000022) else { assert false; return }
+    assert next.kind == .Observe && next.id != work.id
+    assert s.complete(gate, work.id, 1000000023) == .Obsolete && s.active == .Some(next)
+}
+
+test "a deadline never authorizes an unstarted transfer or retries a timed out hold" {
+    let s = active_session()
+    let gate = transfer_gate()
+    assert s.submit(0, .Freeze) == .Accepted
+    let .Some(w) = s.dispatch(gate, 50) else { assert false; return }
+    assert !gate.claim(w, 1000000050)
+    assert s.complete(gate, w.id, 1000000051) == .Expired
+    assert s.items[0].uncertain && s.submit(0, .Manual) == .Disabled
+    assert s.dispatch(gate, 1000000052).is_none()
+    s.stop(gate, 1000000053)
+    assert s.connection == .Disconnected
+}
