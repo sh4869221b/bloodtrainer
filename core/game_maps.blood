@@ -73,14 +73,19 @@ priv fn load_module(header: Mapping, game: RunningGame, start: i64) -> Option<Ga
     .Some(GameModule { base: header.start, ranges })
 }
 
-priv fn game_map(text: str, game: RunningGame, build: Build, start: i64) -> Option<GameMap>
-    needs { std.sys.Fs } {
+priv fn mapped_regions(text: str) -> Option<Vec<Mapping>> {
     let regions: Vec<Mapping> = []
     for line in std.text.lines_views(text) {
         let current = mapping(line)?
         if !regions.is_empty() && regions[regions.len() - 1].end > current.start { return .None }
         regions.push(current)
     }
+    .Some(regions)
+}
+
+priv fn game_map(text: str, game: RunningGame, build: Build, start: i64) -> Option<GameMap>
+    needs { std.sys.Fs } {
+    let regions = mapped_regions(text)?
     let modules = Map.new<str, GameModule>()
     for target in build.targets.values_view() {
         if modules.contains(target.module) { continue }
@@ -91,7 +96,7 @@ priv fn game_map(text: str, game: RunningGame, build: Build, start: i64) -> Opti
     .Some(GameMap { regions, modules })
 }
 
-priv fn region_access(regions: [Mapping], address: u64, width: u64, indirect: bool) -> Option<bool> {
+priv fn containing_region(regions: [Mapping], address: u64) -> Option<u64> {
     let lo = 0u64
     let hi = regions.len()
     while lo < hi {
@@ -99,11 +104,16 @@ priv fn region_access(regions: [Mapping], address: u64, width: u64, indirect: bo
         let area = regions[mid]
         if address < area.start { hi = mid; continue }
         if address >= area.end { lo = mid + 1; continue }
-        if !area.readable || width > area.end - address { return .None }
-        if indirect && !(area.path.is_empty() || area.path == "[heap]") { return .None }
-        return .Some(area.writable)
+        return .Some(mid)
     }
     .None
+}
+
+priv fn region_access(regions: [Mapping], address: u64, width: u64, indirect: bool) -> Option<bool> {
+    let area = regions[containing_region(regions, address)?]
+    if !area.readable || width > area.end - address { return .None }
+    if indirect && !(area.path.is_empty() || area.path == "[heap]") { return .None }
+    .Some(area.writable)
 }
 
 priv fn module_access(module: GameModule, offset: u64, width: u64) -> Option<bool> {

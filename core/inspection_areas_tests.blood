@@ -1,0 +1,40 @@
+namespace core
+
+test "definition-free inspection follows only game data links and notices allocation replacement" {
+    provide { std.sys.MemFs } {
+        let map = memory_layout()
+        let module = map.modules.get("Game.exe")?
+        let images = image_areas(module, map.regions)
+        assert images.len() == 1 && images[0].range == ScanRange { start: 0x1010, length: 48 }
+        let bytes = std.bytes.Bytes.zeroed(0x2030)
+        bytes.put_u64_le(0x1010, 0x1008)
+        bytes.put_u64_le(0x1018, 0x2004)
+        bytes.put_u64_le(0x1020, 0x2024)
+        bytes.put_u64_le(0x1028, 0x2008)
+        std.sys.Fs.write("/mem", std.bytes.Bytes.into_vec(move bytes))?
+        let fd = std.sys.Fs.open("/mem", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let signal = std.sync.Atomic.new(1u64)
+        let extra = linked_areas(images, map.regions, fd, signal, 1)?
+        assert extra.len() == 1 && extra[0].range.start == 0x2000 && !extra[0].image
+        assert area_live(extra[0], map.regions, fd)
+        let _ = std.sys.Fs.write_at(fd, 0x1018, [8, 32, 0, 0, 0, 0, 0, 0])?
+        assert !area_live(extra[0], map.regions, fd)
+        assert (try linked_areas(images, map.regions, fd, signal, 2)) is .Err(_)
+        let target = InspectTarget {
+            game: sample_selection("4").game,
+            fields: BuildFields { executable: "Game.exe", local_id: .Some("game"), builds: [] },
+            name: "Game", build: .Some("1"),
+        }
+        let layout = InspectLayout { target, base: module.base, areas: [images[0].clone(), extra[0].clone()] }
+        assert layout.space(0, .I32, false)?.ranges.len() == 1
+        assert layout.space(1, .I32, false)?.ranges.len() == 2
+        assert layout.space(3, .I32, false)?.ranges[0] == extra[0].range
+        assert (try layout.space(4, .I32, false)) is .Err(_)
+        let slice = ScanRange { start: 4, length: 12 }
+        assert search_space(layout, 3, .Some(slice), .I32, false)?.ranges[0].start == 0x2004
+        assert (try search_space(layout, 1, .Some(slice), .I32, false)) is .Err(_)
+        let outside = ScanRange { start: 5, length: 12 }
+        assert (try search_space(layout, 3, .Some(outside), .I32, false)) is .Err(_)
+    }
+}

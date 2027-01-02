@@ -1,0 +1,36 @@
+namespace bloodtrainer
+
+priv fn observation_text(value: core.Observation) -> str {
+    match value {
+        .Missing => "欠測",
+        .Ok(v) => v.display(),
+        .Nonfinite(.NaN) => "NaN",
+        .Nonfinite(.PositiveInfinity) => "+∞",
+        .Nonfinite(.NegativeInfinity) => "−∞",
+    }
+}
+
+priv fn difference_text(value: core.Difference) -> str {
+    match value {
+        .Integer(text) => text.clone(),
+        .Float(number) => std.json.encode(number),
+        .Missing => "欠測",
+        .Nonfinite => "非有限",
+        .Overflow(.Increase) => "増加・桁あふれ",
+        .Overflow(.Decrease) => "減少・桁あふれ",
+    }
+}
+
+priv fn delta_text(before: core.Observation, after: core.Observation) -> str {
+    difference_text(core.difference(before, after) ?? return "型不一致")
+}
+
+priv fn location(value: u64) -> str {
+    let text = "0x"
+    let digits = "0123456789ABCDEF"
+    for i in 0u64..16 {
+        let nibble = (value >> (60 - 4*i)) & 15
+        if nibble != 0 || text.len() > 2 || i == 15 { text.push(digits[nibble..nibble+1]) }
+    }
+    text
+}

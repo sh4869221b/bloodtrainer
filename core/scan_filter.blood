@@ -1,0 +1,82 @@
+namespace core
+
+@derive(Copy, Show)
+pub enum ScanMode {
+    Unknown,
+    Exact(Scalar),
+    Between(Limits),
+    Same,
+    Changed,
+    Increased,
+    Decreased,
+    IntegerDelta { negative: bool, magnitude: u64 },
+    FloatDelta(f64),
+}
+
+@derive(Copy, Show)
+pub struct ScanFilter {
+    pub mode: ScanMode,
+    pub tolerance: f64 = 0.0,
+}
+
+pub fn scan_number(kind: ValueType, text: str) -> Scalar fails { InvalidNumber } {
+    if !kind.floating() { return integer_value(kind, text)? }
+    let bits = core.decimal.bits(text, kind == .F32) catch { e => fail InvalidNumber { message: e.message } }
+    Scalar { kind, bits }
+}
+
+// A difference can exceed the range of the underlying game value.
+pub fn scan_delta(kind: ValueType, text: str) -> ScanMode fails { InvalidNumber } {
+    if kind.floating() { return .FloatDelta(scan_number(.F64, text)?.as_float()) }
+    let negative = text.starts_with("-")
+    let digits = if negative || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let magnitude = integer_value(.U64, digits)?.bits
+    .IntegerDelta { negative: negative && magnitude != 0, magnitude }
+}
+
+priv fn valid_scan_filter(filter: ScanFilter, kind: ValueType, refine: bool) -> bool {
+    if !filter.tolerance.is_finite() || filter.tolerance < 0.0 || (!kind.floating() && filter.tolerance != 0.0) {
+        return false
+    }
+    match filter.mode {
+        .Unknown => !refine,
+        .Exact(value) => valid_scalar(kind, value),
+        .Between(limits) => valid_scalar(kind, limits.min) && valid_scalar(kind, limits.max) &&
+            !number_less(limits.max, limits.min),
+        .IntegerDelta { .. } => refine && !kind.floating(),
+        .FloatDelta(value) => refine && kind.floating() && value.is_finite(),
+        _ => refine,
+    }
+}
+
+priv fn within_tolerance(a: Scalar, b: Scalar, tolerance: f64) -> bool {
+    if a.kind.floating() { (a.as_float() - b.as_float()).abs() <= tolerance }
+    else { a.bits == b.bits }
+}
+
+priv fn scan_matches(filter: ScanFilter, current: Scalar, previous: Scalar) -> bool {
+    let tol = filter.tolerance
+    match filter.mode {
+        .Unknown => true,
+        .Exact(expected) => within_tolerance(current, expected, tol),
+        .Between(bounds) => {
+            if number_less(current, bounds.min) { return within_tolerance(current, bounds.min, tol) }
+            if number_less(bounds.max, current) { return within_tolerance(current, bounds.max, tol) }
+            true
+        },
+        .Same => within_tolerance(current, previous, tol),
+        .Changed => !within_tolerance(current, previous, tol),
+        .Increased => number_less(previous, current) && !within_tolerance(current, previous, tol),
+        .Decreased => number_less(current, previous) && !within_tolerance(current, previous, tol),
+        .IntegerDelta { negative, magnitude } => {
+            let a = previous.integer_rank()
+            let b = current.integer_rank()
+            if b < a { negative && a - b == magnitude }
+            else { (!negative || magnitude == 0) && b - a == magnitude }
+        },
+        .FloatDelta(expected) => {
+            let delta = current.as_float() - previous.as_float()
+            delta.is_finite() && (delta - expected).abs() <= tol
+        },
+    }
+}

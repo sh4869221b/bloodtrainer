@@ -1,0 +1,221 @@
+namespace bloodtrainer
+
+priv struct Inspector {
+    visible: bool = false,
+    standalone: Option<core.GameTarget> = .None,
+    choices: Vec<core.RunningGame> = [],
+    choice: u64 = 0,
+    subject: Option<core.InspectTarget> = .None,
+    layout: Option<core.InspectLayout> = .None,
+    next: Option<InspectJob> = .None,
+    waiting: bool = false,
+    polling: u64 = 0,
+    form: SearchForm = SearchForm {},
+    span: Option<core.ScanRange> = .None,
+    bounds: Option<AreaEditor> = .None,
+    scanning: bool = false,
+    progress: core.ScanProgress = core.ScanProgress {},
+    last_redraw: u64 = 0,
+    page: core.SearchPage = core.SearchPage {},
+    cursor: u64 = 0,
+    message: str = "",
+}
+
+priv fn inspect_argument(args: Vec<str>) -> Option<core.GameTarget> fails { OwnerError } {
+    if args.is_empty() || args[0] != "inspect" { return .None }
+    if args.len() == 3 && args[1] == "--local" && !args[2].is_empty() {
+        return .Some(.Local(args[2].clone()))
+    }
+    if args.len() == 4 && args[1] == "--steam" {
+        let id = std.num.parse_u64(args[2]) ?? 0
+        if id > 0 && id <= 4294967295 {
+            return .Some(.Steam { app_id: id, executable: args[3].clone() })
+        }
+    }
+    fail OwnerError { message: "bloodtrainer inspect --local LOCAL_ID | --steam APP_ID FILE.exe" }
+}
+
+priv fn close_inspector(mut view: Desktop, gate: core.TransferGate, reason: str) {
+    let _ = gate.search.fetch_add(1u64, .AcqRel)
+    let standalone = view.probe.standalone.clone()
+    let pending = view.probe.waiting
+    let active = pending || view.probe.layout.is_some()
+    view.probe = Inspector {
+        visible: standalone.is_some(), standalone, waiting: pending,
+        next: if active { .Some(.Close) } else { .None }, message: reason.clone(),
+    }
+}
+
+priv fn show_inspector(mut view: Desktop, def: core.Definition) {
+    let .Some(game) = view.session.selected else { return }
+    if view.session.consent.is_none() || view.session.review.phase != .Idle { return }
+    reset_pointer(mut view)
+    clear_input(mut view)
+    view.probe.visible = !view.probe.visible
+    if view.probe.visible && view.probe.subject.is_none() && !view.probe.waiting {
+        let target = if def.game.steam_app_id is .Some(id) {
+            core.GameTarget.Steam { app_id: id, executable: def.game.executable.clone() }
+        } else { core.GameTarget.Local(def.game.local_id.clone() ?? "") }
+        view.probe.next = .Some(.Find { target, chosen: .Some(game.game.clone()) })
+    }
+}
+
+priv fn run_inspector(mut view: Desktop, engine: Engine, now: u64) {
+    if view.probe.waiting || view.pending || view.session.active.is_some() { return }
+    let ui = std.mem.replace(mut view.probe.next, .None)
+    let request = if ui is .Some(command) { command.clone() }
+        else if view.paused || view.session.review.phase != .Idle { return }
+        else if view.probe.scanning { InspectJob.More }
+        else if now < view.probe.polling { return }
+        else if view.probe.layout.is_some() { InspectJob.Poll }
+        else if view.probe.standalone is .Some(target) && view.probe.subject.is_none() && view.probe.choices.is_empty() {
+            InspectJob.Find { target: target.clone(), chosen: .None }
+        } else { return }
+    let ticket = engine.gate.search.load(.Acquire)
+    if request is .Start(_) { view.probe.scanning = true }
+    if engine.requests.try_send(.Inspect { command: request, ticket }).is_ok() {
+        view.probe.waiting = true
+    } else {
+        halt(mut view, engine.gate, now, "調査処理を開始できませんでした")
+    }
+}
+
+priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: InspectUpdate, ticket: u64, now: u64) {
+    view.probe.waiting = false
+    if ticket != gate.search.load(.Acquire) {
+        // A completion already sent by the worker is the new baseline.
+        // Never show older rows while comparing against a committed frame.
+        if view.probe.next is .Some(.Cancel) && result is .Scan(.Complete(_)) {
+            view.probe.next = .None
+        } else { return }
+    }
+    view.probe.polling = now + 500000000
+    match result {
+        .Waiting(reason) => view.probe.message = reason,
+        .Choices(choices) => { view.probe.choices = choices; view.probe.choice = 0 },
+        .Found(target) => {
+            view.probe.subject = .Some(target)
+            view.probe.message = ""
+        },
+        .Connected(layout) => {
+            view.probe.layout = .Some(layout)
+            view.probe.message = "読み取り専用で接続しました"
+        },
+        .Scan(.Running(progress)) => {
+            view.probe.scanning = true
+            view.probe.progress = progress
+            if now - view.probe.last_redraw < 40000000 { return }
+            view.probe.last_redraw = now
+        },
+        .Scan(.Complete(page)) => {
+            view.probe.scanning = false
+            view.probe.progress = page.progress
+            view.probe.form.refining(page.progress.count != 0)
+            view.probe.page = page
+            view.probe.cursor = 0
+            view.probe.message = ""
+            reset_pointer(mut view)
+        },
+        .Scan(.Cancelled) => {
+            view.probe.scanning = false
+            view.probe.message = "検索を中止しました。直前の完了結果を表示しています"
+        },
+        .Page(page) => {
+            view.probe.cursor = page.first
+            view.probe.page = page
+        },
+        .Failed(message) => {
+            view.probe.scanning = false
+            view.probe.message = message
+        },
+        .Gone(reason) => halt(mut view, gate, now, reason),
+        .Alive | .Stopped => return,
+    }
+    view.redraw = true
+}
+
+priv fn cancel_search(mut ui: Inspector, gate: core.TransferGate) {
+    if !ui.scanning { return }
+    let _ = gate.search.fetch_add(1u64, .AcqRel)
+    ui.next = .Some(.Cancel)
+    ui.scanning = false
+    ui.message = "検索を中止中"
+}
+
+priv fn move_candidate(mut ui: Inspector, key: u32) {
+    let count = ui.page.progress.count
+    if count == 0 { return }
+    let step = if key == 0xff55 || key == 0xff56 { 32u64 } else { 1u64 }
+    let dest = if key == 0xff52 || key == 0xff55 { ui.cursor - std.num.min(ui.cursor, step) }
+        else { std.num.min(ui.cursor + step, count - 1) }
+    if dest < ui.page.first || dest >= ui.page.first + ui.page.hits.len() {
+        ui.next = .Some(.Page(dest))
+    } else { ui.cursor = dest }
+}
+
+priv fn search_key(mut ui: Inspector, key: u32, shift: bool, gate: core.TransferGate)
+    fails { core.InvalidNumber } {
+    if ui.scanning {
+        if key == 0xff1b { cancel_search(mut ui, gate) }
+        return
+    }
+    if ui.next.is_some() { return }
+    if ui.choices.len() > 0 && ui.standalone is .Some(target) {
+        if key == 0xff52 && ui.choice != 0 { ui.choice -= 1 }
+        if key == 0xff54 && ui.choice + 1 < ui.choices.len() { ui.choice += 1 }
+        if key == 0xff0d && !ui.waiting {
+            ui.next = .Some(.Find { target: target.clone(), chosen: .Some(ui.choices[ui.choice].clone()) })
+            ui.choices.clear()
+        }
+        return
+    }
+    let .Some(layout) = ui.layout else {
+        if key == 'v' && ui.subject is .Some(subject) && !ui.waiting {
+            ui.next = .Some(.Open(subject.clone()))
+            ui.message = "ゲームのデータ領域を確認しています"
+        }
+        return
+    }
+    if key == 'b' || ui.bounds.is_some() {
+        edit_area(mut ui, key)?
+        return
+    }
+    let previous = ui.form.r#region
+    if key == 0xff0d || key == 0xff8d {
+        let form = ui.form
+        let filter = form.filter()?
+        let _ = core.search_estimate(layout, form.r#region, ui.span, form.kind, form.unaligned, ui.page.memory)?
+        ui.next = .Some(.Start(core.SearchRequest {
+            kind: form.kind, area: form.r#region, span: ui.span, unaligned: form.unaligned, filter, refine: form.refine,
+        }))
+        ui.scanning = true
+        ui.progress = core.ScanProgress {}
+        ui.message = ""
+    } else if key == 'n' {
+        ui.form.refining(false)
+        ui.message = "次は新規検索です。完了まで前回の結果を保持します"
+    } else if key == 0xff52 || key == 0xff54 || key == 0xff55 || key == 0xff56 {
+        move_candidate(mut ui, key)
+    } else if ui.form.key(key, shift, layout.areas.len() + 2) {
+        if previous != ui.form.r#region { ui.span = .None }
+        ui.message = ""
+    }
+}
+
+priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, now: u64) {
+    view.redraw = true
+    if key == 0xffc9 { halt(mut view, engine.gate, now, "全停止しました"); return }
+    if key == 'u' { view.session.release(engine.gate, .None, now); return }
+    if key == 'r' && view.paused {
+        view.paused = false
+        view.probe.polling = 0
+        view.probe.message = ""
+        return
+    }
+    if view.probe.standalone.is_none() && (key == 'i' || (key == 0xff1b && !view.probe.scanning && view.probe.bounds.is_none())) {
+        reset_pointer(mut view)
+        view.probe.visible = false
+        return
+    }
+    search_key(mut view.probe, key, shift, engine.gate) catch { e => view.probe.message = e.message }
+}

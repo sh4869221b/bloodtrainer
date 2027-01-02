@@ -1,0 +1,164 @@
+namespace core
+
+test "search input parses exact values and allows deltas outside the source type" {
+    assert scan_number(.F32, "1.000000059604644775390626")?.bits == 0x3f800001
+    assert scan_number(.U64, "18446744073709551615")?.bits == std.u64.MAX
+    assert scan_delta(.I64, "-18446744073709551615")? is .IntegerDelta { negative, magnitude } &&
+        negative && magnitude == std.u64.MAX
+    assert scan_delta(.U8, "+200")? is .IntegerDelta { negative: sign, magnitude: amount } && !sign && amount == 200
+    assert scan_delta(.F32, "6e38")? is .FloatDelta(delta) && delta == 6e38
+    assert (try scan_number(.F32, "6e38")) is .Err(_)
+    assert (try scan_delta(.F64, "NaN")) is .Err(_)
+    for invalid in ["--1", "+", "1e2", "-18446744073709551616"] {
+        assert (try scan_delta(.U64, invalid)) is .Err(_)
+    }
+}
+
+test "unknown i32 scan keeps every position in a 256 MiB area and pages its last value" {
+    let bytes = 256u64 * 1024 * 1024
+    let space = ScanSpace { kind: .I32, ranges: [ScanRange { start: 4096, length: bytes }] }
+    let scan = Scan {}
+    let estimate = scan.estimate(space, false, 0)?
+    assert estimate < 300u64 * 1024 * 1024
+    scan.begin(space, ScanFilter { mode: .Unknown }, false, 0)?
+    while scan.next() is .Some(part) {
+        let input = std.bytes.Bytes.zeroed(part.length)
+        input.put_u32_le(part.length - 4, ((part.start - 4096 + part.length) / 4).to_u32())
+        scan.feed(move input)?
+    }
+    scan.commit()?
+    assert scan.count() == 67108864 && scan.progress().missing == 0
+    let last = scan.page(scan.count() - 1, 5)
+    assert last.len() == 1 && last[0].address == 4096 + bytes - 4
+    assert last[0].current == .Ok(integer_value(.I32, "67108864")?) && last[0].previous == .Missing
+    assert scan.estimate(space, true, 0)? == 2 * estimate
+}
+
+test "changed searches use only previous hits and distinguish unreadable and replaced ranges" {
+    let scan = Scan {}
+    let space = ScanSpace { kind: .I16, ranges: [
+        ScanRange { start: 9, length: 9 }, ScanRange { start: 100, length: 2 }, ScanRange { start: 200, length: 4 },
+    ] }
+    let range = Limits { min: integer_value(.I16, "-1")?, max: integer_value(.I16, "2")? }
+    scan.begin(space, ScanFilter { mode: .Between(range) }, false, 0)?
+    assert scan.next() is .Some(first) && first.start == 10 && first.length == 8
+    scan.feed(std.bytes.Bytes.from_vec([255, 255, 9, 0, 0, 0, 1, 0]))?
+    scan.feed(std.bytes.Bytes.from_vec([2, 0]))?
+    scan.feed(std.bytes.Bytes.from_vec([2, 0, 3, 0]))?
+    scan.commit()?
+    assert scan.count() == 5
+    scan.begin(space, ScanFilter { mode: .Changed }, true, 0)?
+    scan.feed(std.bytes.Bytes.from_vec([1, 0, 1, 0, 0, 0, 0]))?
+    scan.feed(std.bytes.Bytes.new())?
+    scan.feed(std.bytes.Bytes.from_vec([0, 0, 1, 0]))?
+    scan.commit()?
+    let hits = scan.page(0, 10)
+    assert hits.len() == 2 && scan.progress().missing == 2 && scan.progress().processed == 5
+    assert hits[0].address == 10 && hits[0].previous == .Ok(range.min)
+    assert hits[1].range_index == 2 && hits[1].address == 200 && hits[1].previous == .Ok(range.max)
+    scan.begin(space, ScanFilter { mode: .Exact(integer_value(.I16, "0")?) }, true, 0)?
+    scan.feed(std.bytes.Bytes.zeroed(8))?
+    assert scan.next() is .Some(third) && third.range_index == 2
+    scan.feed(std.bytes.Bytes.zeroed(4))?
+    scan.commit()?
+    assert scan.page(0, 1)[0].previous == hits[0].current
+    assert scan.page(1, 1)[0].address == 200 && scan.page(2, 1).is_empty()
+}
+
+test "unaligned hits cross read blocks exactly once and stop at the range boundary" {
+    let scan = Scan {}
+    let space = ScanSpace { kind: .U32, unaligned: true, ranges: [ScanRange { start: 7, length: 65544 }] }
+    let data = std.bytes.Bytes.zeroed(65544)
+    data.put_u32_le(65535, 0x03020100)
+    scan.begin(space, ScanFilter { mode: .Unknown }, false, 0)?
+    while scan.next() is .Some(part) {
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(data.view_range(part.start - 7, part.start - 7 + part.length))
+        scan.feed(move block)?
+    }
+    scan.commit()?
+    assert scan.count() == 65541
+    let hits = scan.page(65535, 3)
+    assert hits[0].current == .Ok(Scalar { kind: .U32, bits: 0x03020100 })
+    assert hits[1].current == .Ok(Scalar { kind: .U32, bits: 0x00030201 })
+    assert hits[1].address == hits[0].address + 1 && hits[2].address == hits[1].address + 1
+}
+
+test "discarded incomplete or oversized scans never replace the comparison source" {
+    let scan = Scan {}
+    let space = ScanSpace { kind: .U8, ranges: [ScanRange { start: 1, length: 2 }, ScanRange { start: 4, length: 2 }] }
+    let unknown = ScanFilter { mode: .Unknown }
+    scan.begin(space, unknown, false, 0)?
+    scan.feed(std.bytes.Bytes.from_vec([1, 2]))?
+    scan.feed(std.bytes.Bytes.from_vec([3, 4]))?
+    scan.commit()?
+    let charge = scan.memory()
+    let narrowed = ScanFilter { mode: .Decreased }
+    scan.begin(space, narrowed, true, 0)?
+    scan.feed(std.bytes.Bytes.from_vec([0, 3]))?
+    assert scan.progress().count == 1 && scan.count() == 4
+    assert (try scan.commit()) is .Err(_)
+    scan.cancel()
+    assert scan.memory() == charge && scan.count() == 4
+    scan.begin(space, narrowed, true, 0)?
+    scan.feed(std.bytes.Bytes.new())?
+    scan.feed(std.bytes.Bytes.new())?
+    assert (try scan.commit()) is .Err(_) && scan.count() == 4
+    let changed = space.clone()
+    changed.kind = .U16
+    assert (try scan.begin(changed, narrowed, true, 0)) is .Err(_)
+    let budget = scan.estimate(space, true, 0)?
+    assert (try scan.begin(space, narrowed, true, SCAN_MEMORY_LIMIT - budget + 1)) is .Err(_)
+    let huge = ScanSpace { kind: .I8, ranges: [ScanRange { start: 0, length: SCAN_MEMORY_LIMIT }] }
+    assert (try scan.begin(huge, unknown, false, 0)) is .Err(_)
+    assert scan.page(3, 1)[0].current == .Ok(integer_value(.U8, "4")?)
+}
+
+test "scan deltas use the mathematical distance between both integer extremes" {
+    for kind in [ValueType.I64, ValueType.U64] {
+        let scan = Scan {}
+        let space = ScanSpace { kind, ranges: [ScanRange { start: 40, length: 8 }] }
+        let low = integer_from_rank(kind, 0)?
+        let high = integer_from_rank(kind, std.u64.MAX)?
+        scan.begin(space, ScanFilter { mode: .Unknown }, false, 0)?
+        scan.feed(std.bytes.Bytes.from_vec(low.encode_le()))?
+        scan.commit()?
+        for negative in [false, true] {
+            let mode = ScanMode.IntegerDelta { negative, magnitude: std.u64.MAX }
+            scan.begin(space, ScanFilter { mode }, true, 0)?
+            let value = if negative { low } else { high }
+            scan.feed(std.bytes.Bytes.from_vec(value.encode_le()))?
+            scan.commit()?
+            assert scan.count() == 1 && scan.page(0, 1)[0].current == .Ok(value)
+        }
+    }
+}
+
+test "search tolerances exclude nonfinite data and distinguish overflow from a finite delta" {
+    let space = ScanSpace { kind: .F64, ranges: [ScanRange { start: 24, length: 40 }] }
+    let scan = Scan {}
+    let previous = std.bytes.Bytes.new()
+    let current = std.bytes.Bytes.new()
+    for word in [0xffefffffffffffffu64, 0u64, 1.0f64.to_bits(), 2.0f64.to_bits(), 0x7ff0000000000000] {
+        previous.push_u64_le(word)
+    }
+    for word in [0x7fefffffffffffffu64, 0.125f64.to_bits(), 1.5f64.to_bits(), 0x7ff8000000000000, 0u64] {
+        current.push_u64_le(word)
+    }
+    let cases: Vec<(ScanMode, u64)> = [(.Same, 1), (.Changed, 2), (.Increased, 2), (.Decreased, 0), (.FloatDelta(0.625), 1)]
+    for (mode, count) in cases {
+        scan.begin(space, ScanFilter { mode: .Unknown }, false, 0)?
+        scan.feed(previous.clone())?
+        scan.commit()?
+        assert scan.count() == 4 && scan.progress().nonfinite == 1
+        scan.begin(space, ScanFilter { mode, tolerance: 0.125 }, true, 0)?
+        scan.feed(current.clone())?
+        scan.commit()?
+        assert scan.count() == count && scan.progress().nonfinite == 1 && scan.progress().missing == 0
+        if mode is .Increased {
+            let hits = scan.page(0, 2)
+            assert difference(hits[0].previous, hits[0].current)? is .Overflow(.Increase)
+        }
+        if mode is .FloatDelta(_) { assert scan.page(0, 1)[0].address == 40 }
+    }
+}

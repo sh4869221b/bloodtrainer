@@ -23,6 +23,10 @@ priv fn review_key(mut view: Desktop, key: u32) {
 
 priv fn start_review(mut view: Desktop, gate: core.TransferGate, destination: core.Destination, now: u64) {
     clear_input(mut view)
+    if !(destination is .Item(_)) {
+        cancel_search(mut view.probe, gate)
+        view.probe.visible = false
+    }
     view.review_cursor = 0
     if !view.session.begin_review(gate, destination, now) {
         view.message = "復元できる値がないか、処理が完了していません"

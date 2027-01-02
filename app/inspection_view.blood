@@ -1,0 +1,129 @@
+namespace bloodtrainer
+
+priv fn region_label(layout: core.InspectLayout, choice: u64) -> str {
+    if choice == 0 { return "ゲーム本体のデータ" }
+    if choice == 1 { return "本体と参照先   ${layout.areas.len()} 領域" }
+    if choice - 2 >= layout.areas.len() { return "対象外" }
+    let area = layout.areas[choice - 2]
+    let origin = if area.image { "本体" } else { "参照先" }
+    let mode = if area.writable { "" } else { "  読取専用" }
+    "$origin   ${location(area.range.start)}   ${area.range.length} B$mode"
+}
+
+priv fn inspector_rows(ui: Inspector, height: f64) -> (u64, u64) {
+    let n = if height > 411.0 { ((height - 411.0) / 31.0).to_u64() } else { 0u64 }
+    let cursor = ui.cursor - std.num.min(ui.page.first, ui.cursor)
+    let first = if cursor < n { 0u64 } else { cursor + 1 - n }
+    (first, std.num.min(first + n, ui.page.hits.len()))
+}
+
+priv fn paint_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let page = ui.page
+    let first_scan = page.finished.is_empty()
+    let column = 0.32 * width
+    c.fill(28.0, 322.0, width - 56.0, 29.0, 0.135, 0.15, 0.185)
+    c.text(40.0, 342.0, if first_scan { "候補位置" } else { "候補位置   ${type_label(page.kind)}" },
+        13.0, 0.70, 0.76, 0.84)?
+    c.text(column, 342.0, "前回", 13.0, 0.70, 0.76, 0.84)?
+    c.text(0.54 * width, 342.0, "今回", 13.0, 0.70, 0.76, 0.84)?
+    c.text(0.76 * width, 342.0, "差分", 13.0, 0.70, 0.76, 0.84)?
+    let (first, end) = inspector_rows(ui, height)
+    for i in first..end {
+        let hit = page.hits[i]
+        let y = 351.0 + 31.0 * (i - first).to_f64()
+        let selected = page.first + i == ui.cursor
+        if selected {
+            c.fill(28.0, y, width - 56.0, 30.0, 0.17, 0.19, 0.23)
+            c.fill(28.0, y, 3.0, 30.0, 1.0, 0.36, 0.32)
+        }
+        let before = if hit.previous == .Missing { "—" } else { observation_text(hit.previous) }
+        let delta = if hit.previous == .Missing { "—" } else { delta_text(hit.previous, hit.current) }
+        let values = [location(hit.address), before, observation_text(hit.current), delta]
+        let xs: Vec<f64> = [40.0, column, 0.54 * width, 0.76 * width, width - 29.0]
+        for j in 0u64..4 {
+            c.clip(gui.Rect { x: xs[j], y, width: xs[j+1] - xs[j] - 4.0, height: 30.0 })
+            c.text(xs[j], y + 21.0, values[j], 13.0, if j == 2 { 0.55 } else { 0.84 }, 0.90, 0.91)?
+            c.unclip()
+        }
+    }
+    if page.hits.is_empty() && !ui.scanning {
+        let text = if first_scan { "検索条件を設定して Enter を押してください" } else { "条件に合う候補はありません" }
+        c.text(40.0, 383.0, text, 14.0, 0.70, 0.76, 0.83)?
+    }
+}
+
+priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let ui = view.probe
+    c.text(28.0, 96.0, "Inspector", 23.0, 0.98, 0.98, 1.0)?
+    let .Some(target) = ui.subject else {
+        let text = if !ui.choices.is_empty() { "同じゲームの候補が複数あります" }
+            else if ui.message.is_empty() { "起動中のゲームを確認しています" } else { ui.message.clone() }
+        c.text(30.0, 152.0, label(text, 115), 16.0, 0.95, 0.76, 0.63)?
+        if view.paused {
+            c.text(30.0, 200.0, "R   再検出", 15.0, 0.84, 0.89, 0.92)?
+        }
+        if !ui.choices.is_empty() {
+            c.text(30.0, 182.0, "↑ ↓  対象を選択    Enter  決定", 14.0, 0.81, 0.85, 0.90)?
+            let (first, end) = visible_rows(ui.choice, height + 120.0, ui.choices.len())
+            for i in first..end {
+                let y = 206.0 + (i - first).to_f64() * 45.0
+                if ui.choice == i { c.fill(28.0, y, width - 56.0, 43.0, 0.19, 0.21, 0.25) }
+                let hit = ui.choices[i]
+                c.text(42.0, y + 28.0, "PID ${hit.pid}    ${hit.route}    ${hit.start_ticks}", 15.0, 0.91, 0.94, 0.98)?
+            }
+        }
+        return
+    }
+    let build = target.build ?? "未確認"
+    let game = target.game
+    let mode = if ui.layout.is_some() { "読み取り専用" } else { "接続確認" }
+    c.text(164.0, 94.0, "${label(target.name, 34)}   /   ${label(target.fields.executable, 36)}", 15.0, 0.85, 0.89, 0.94)?
+    c.text(width - 149.0, 94.0, mode, 14.0, 0.58, 0.91, 0.79)?
+    c.text(29.0, 122.0, "Build  $build      PID  ${game.pid}      ${game.route}  /  ${game.launch_order}", 13.0, 0.70, 0.77, 0.85)?
+    let .Some(layout) = ui.layout else {
+        c.fill(28.0, 154.0, width - 56.0, 176.0, 0.13, 0.145, 0.175)
+        c.fill(28.0, 154.0, 3.0, 176.0, 1.0, 0.36, 0.32)
+        c.text(48.0, 190.0, "ゲームデータの調査", 20.0, 0.97, 0.97, 1.0)?
+        c.text(48.0, 227.0, "調査の許可があるオフラインのシングルプレイでのみ使用してください。", 15.0, 0.84, 0.87, 0.91)?
+        c.text(48.0, 256.0, "読み取り専用で開始します。未確認のビルドに対する試験変更はできません。", 15.0, 0.84, 0.87, 0.91)?
+        c.text(48.0, 305.0, "V   対象を確認して調査開始       F12   全停止", 16.0, 1.0, 0.78, 0.64)?
+        c.text(30.0, 366.0, label(target.reason, 96), 14.0, 0.96, 0.71, 0.60)?
+        c.text(30.0, 405.0, label(ui.message, 96), 14.0, 0.76, 0.81, 0.86)?
+        return
+    }
+    if ui.bounds is .Some(editor) {
+        paint_area(c, editor, ui.message, width)?
+        return
+    }
+    let selection = if ui.span is .Some(span) && ui.form.r#region >= 2 {
+        let start = layout.areas[ui.form.r#region - 2].range.start + span.start
+        "部分範囲   ${location(start)}   ${span.length} B"
+    } else { region_label(layout, ui.form.r#region) }
+    paint_search_form(c, ui.form, selection, width, 138.0)?
+    let p = if ui.scanning { ui.progress } else { ui.page.progress }
+    if ui.scanning {
+        let fraction = if p.total == 0 { 0.0 } else { p.processed.to_f64() / p.total.to_f64() }
+        c.fill(28.0, 258.0, width - 56.0, 4.0, 0.20, 0.22, 0.25)
+        c.fill(28.0, 258.0, (width - 56.0) * fraction, 4.0, 0.47, 0.86, 0.75)
+        c.text(28.0, 284.0, "検索中   ${p.processed} / ${p.total}     Esc   中止", 14.0, 1.0, 0.83, 0.66)?
+    } else {
+        let estimate = match try core.search_estimate(layout, ui.form.r#region, ui.span, ui.form.kind,
+            ui.form.unaligned, ui.page.memory) {
+            .Ok(size) => "推定  ${(size + 1048575) / 1048576} MiB  /  1 GiB",
+            .Err(error) => error.message,
+        }
+        c.text(28.0, 265.0, estimate, 13.0, 0.71, 0.78, 0.85)?
+        if ui.form.r#region >= 2 { c.text(width - 171.0, 265.0, "B   部分範囲を指定", 13.0, 0.87, 0.81, 0.67)? }
+        if !ui.page.finished.is_empty() {
+            c.text(28.0, 286.0, "${ui.page.started}  →  ${ui.page.finished}    ${ui.page.elapsed_ms} ms",
+                12.0, 0.71, 0.78, 0.85)?
+        }
+    }
+    c.text(28.0, 310.0, "候補  ${p.count}      欠測  ${p.missing}      非有限  ${p.nonfinite}", 15.0, 0.52, 0.88, 0.78)?
+    paint_candidates(c, ui, width, height)?
+    c.text(28.0, height - 40.0, label(ui.message, 128), 14.0, 0.99, 0.76, 0.56)?
+    let back = if ui.standalone.is_some() { "" } else { "     I  管理画面" }
+    c.text(28.0, height - 15.0, "↑ ↓  候補選択    PgUp / PgDn  ページ移動$back", 13.0, 0.75, 0.80, 0.86)?
+}

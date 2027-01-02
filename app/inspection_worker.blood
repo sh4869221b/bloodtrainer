@@ -1,0 +1,84 @@
+namespace bloodtrainer
+
+priv enum InspectJob {
+    Find { target: core.GameTarget, chosen: Option<core.RunningGame> },
+    Open(core.InspectTarget),
+    Start(core.SearchRequest),
+    More,
+    Page(u64),
+    Poll,
+    Cancel,
+    Close,
+}
+
+priv enum InspectUpdate {
+    Waiting(str),
+    Choices(Vec<core.RunningGame>),
+    Found(core.InspectTarget),
+    Connected(core.InspectLayout),
+    Scan(core.SearchStep),
+    Page(core.SearchPage),
+    Alive,
+    Stopped,
+    Failed(str),
+    Gone(str),
+}
+
+priv fn find_inspection(home: str, library: core.Library, target: core.GameTarget, chosen: Option<core.RunningGame>)
+    -> InspectUpdate needs { std.sys.Fs, std.sys.Clock } {
+    let games = core.running_games(home, library, target, 0) catch {
+        core.DetectionError.NotInstalled => return .Waiting("ゲームの登録先を確認してください"),
+        core.DetectionError.InvalidExecutable => return .Gone("本体の実行ファイル名を確認してください"),
+        core.DetectionError.Io(e) => return .Waiting(e.kind.message()),
+    }
+    if chosen is .Some(hit) && !games.select(hit.pid, hit.start_ticks) {
+        return .Gone("選択したゲームが終了しました")
+    }
+    if games.candidates.is_empty() { return .Waiting("ゲーム本体の起動を待っています") }
+    if games.selection_required { return .Choices(games.candidates) }
+    let selected = core.inspection_target(library, target, games.candidates[0]) catch { e => return .Gone(e.reason) }
+    .Found(selected)
+}
+
+priv fn inspect_step(mut job: core.Inspection, library: core.Library, command: InspectJob,
+    signal: std.sync.Atomic<u64>, ticket: u64) -> InspectUpdate needs { std.sys.Fs, std.sys.Clock } {
+    match command {
+        .Start(query) => {
+            job.begin(query.clone()) catch { e => return .Failed(e.message) }
+        },
+        .More => (),
+        .Page(offset) => return .Page(job.page(offset, 32)),
+        .Poll => {
+            job.check(library) catch { e => return .Gone(e.reason) }
+            return .Alive
+        },
+        .Cancel => { job.cancel(); return .Scan(.Cancelled) },
+        _ => return .Failed("調査を開始してください"),
+    }
+    let step = job.step(library, signal, ticket) catch {
+        core.GameError { reason, .. } => { job.cancel(); return .Gone(reason) },
+        core.InvalidNumber { message } => { job.cancel(); return .Failed(message) },
+    }
+    .Scan(step)
+}
+
+// Only the worker owns the comparison frames. The GUI receives a page of
+// matches, never a copy of the in-progress or previous frame.
+priv fn inspect_job(mut state: Option<core.Inspection>, library: core.Library, home: str,
+    command: InspectJob, signal: std.sync.Atomic<u64>, ticket: u64)
+    -> InspectUpdate needs { std.sys.Fs, std.sys.Clock } {
+    if command is .Close { state = .None; return .Stopped }
+    if command is .Find { target, chosen } {
+        state = .None
+        return find_inspection(home, library, target, chosen)
+    }
+    if command is .Open(target) {
+        let layout = core.open_inspection(target, signal, ticket) catch { e => return .Gone(e.reason) }
+        state = .Some(core.inspection(layout.clone()))
+        return .Connected(layout)
+    }
+    let .Some(job) = std.mem.replace(mut state, .None) else { return .Stopped }
+    let result = inspect_step(mut job, library, command, signal, ticket)
+    if !(result is .Gone(_)) { state = .Some(job) }
+    result
+}

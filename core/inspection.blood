@@ -1,0 +1,154 @@
+namespace core
+
+pub struct SearchRequest {
+    pub area: u64,
+    pub span: Option<ScanRange> = .None,
+    pub kind: ValueType,
+    pub unaligned: bool,
+    pub filter: ScanFilter,
+    pub refine: bool,
+}
+
+pub struct SearchPage {
+    pub hits: Vec<ScanHit> = [],
+    pub first: u64 = 0,
+    pub progress: ScanProgress = ScanProgress {},
+    pub started: str = "",
+    pub finished: str = "",
+    pub elapsed_ms: u64 = 0,
+    pub memory: u64 = 0,
+    pub kind: ValueType = .I32,
+    pub area: u64 = 0,
+    pub unaligned: bool = false,
+}
+
+pub struct Inspection {
+    pub layout: InspectLayout,
+    priv scan: Scan = Scan {},
+    priv result: SearchPage = SearchPage {},
+    priv request: Option<SearchRequest> = .None,
+    priv start_ns: u64 = 0,
+    priv started: str = "",
+}
+
+// Leave room for the live mapping, the UI page and the worker's observations.
+priv const INSPECTION_RESERVE: u64 = 64 * 1024 * 1024
+
+pub fn inspection(move layout: InspectLayout) -> Inspection { Inspection { layout } }
+
+pub fn Inspection.check(job: Inspection, library: Library) needs { std.sys.Fs } fails { GameError } {
+    let _ = checked_regions(job.layout, library)?
+}
+
+priv fn search_space(layout: InspectLayout, area: u64, span: Option<ScanRange>, kind: ValueType, unaligned: bool)
+    -> ScanSpace fails { InvalidNumber } {
+    let space = layout.space(area, kind, unaligned)?
+    if span is .Some(slice) {
+        if area < 2 || slice.start >= space.ranges[0].length || slice.length == 0 ||
+            slice.length > space.ranges[0].length - slice.start {
+            fail InvalidNumber { message: "指定範囲が選択した領域に収まりません" }
+        }
+        space.ranges[0].start += slice.start
+        space.ranges[0].length = slice.length
+    }
+    space
+}
+
+pub fn search_estimate(layout: InspectLayout, area: u64, span: Option<ScanRange>, kind: ValueType, unaligned: bool, used: u64)
+    -> u64 fails { InvalidNumber } {
+    let space = search_space(layout, area, span, kind, unaligned)?
+    if used > SCAN_MEMORY_LIMIT { fail scan_limit() }
+    let empty = Scan {}
+    empty.estimate(space, false, used + INSPECTION_RESERVE)?
+}
+
+pub fn Inspection.begin(mut job: Inspection, move request: SearchRequest)
+    needs { std.sys.Clock } fails { InvalidNumber } {
+    let space = search_space(job.layout, request.area, request.span, request.kind, request.unaligned)?
+    job.scan.begin(space, request.filter, request.refine, INSPECTION_RESERVE)?
+    job.start_ns = std.sys.Clock.now()
+    job.started = std.time.format_rfc3339(std.sys.Clock.wall())
+    job.request = .Some(request)
+}
+
+pub fn Inspection.cancel(mut job: Inspection) {
+    job.scan.cancel()
+    job.request = .None
+}
+
+pub fn Inspection.page(job: Inspection, offset: u64, limit: u64) -> SearchPage {
+    let result = job.result.clone()
+    result.first = std.num.min(offset, job.scan.count())
+    result.hits = job.scan.page(result.first, limit)
+    result
+}
+
+priv fn checked_regions(layout: InspectLayout, library: Library) -> Vec<Mapping>
+    needs { std.sys.Fs } fails { GameError } {
+    let target = layout.target
+    let game = target.game
+    if !same_game(game) { fail ended() }
+    if target.build is .Some(build) {
+        let current = observe_build(library, game, target.fields) ?? fail ended()
+        if current != build { fail ended() }
+    }
+    let regions = game_regions(game)?
+    let module = inspection_module(target, regions) ?? fail ended()
+    if module.base != layout.base { fail ended() }
+    regions
+}
+
+priv fn area_for(layout: InspectLayout, start: u64, width: u64) -> Option<InspectArea> {
+    for area in layout.areas {
+        if area.range.start > start { break }
+        let end = area.range.start + area.range.length
+        if start < end && width <= end - start { return .Some(area.clone()) }
+    }
+    .None
+}
+
+pub enum SearchStep { Running(ScanProgress), Complete(SearchPage), Cancelled }
+
+/// Yield to the same worker's manual edits, holds and observations between
+/// slices. The caller checks cancellation independently of the GUI frame rate.
+pub fn Inspection.step(mut job: Inspection, library: Library, cancel: std.sync.Atomic<u64>, ticket: u64)
+    -> SearchStep needs { std.sys.Fs, std.sys.Clock } fails { GameError, InvalidNumber } {
+    let .Some(request) = job.request else { return .Cancelled }
+    let start = std.sys.Clock.now()
+    let regions = checked_regions(job.layout, library)?
+    let fd = game_file(job.layout.target.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let read = 0u64
+    while job.scan.next() is .Some(part) {
+        if cancel.load(.Acquire) != ticket { job.cancel(); return .Cancelled }
+        let bytes = std.bytes.Bytes.with_capacity(part.length)
+        if area_for(job.layout, part.start, part.length) is .Some(area) && area_live(area, regions, fd) {
+            let _ = std.sys.Fs.read_at(fd, part.start, part.length, mut bytes) catch { e => {
+                if e.kind is .Denied | .NotPermitted {
+                    fail GameError { reason: "OS が読み取りを拒否しました  ${e.kind.message()}" }
+                }
+                // An inaccessible block contributes missing positions, never zeroes.
+                bytes.clear()
+                0u64
+            } }
+        }
+        job.scan.feed(move bytes)?
+        read += part.length
+        if read >= 8 * 1024 * 1024 || std.sys.Clock.now() - start >= 12000000 {
+            return .Running(job.scan.progress())
+        }
+    }
+    if cancel.load(.Acquire) != ticket { job.cancel(); return .Cancelled }
+    if !same_game(job.layout.target.game) { fail ended() }
+    let area = request.area
+    let kind = request.kind
+    let unaligned = request.unaligned
+    job.scan.commit()?
+    job.result = SearchPage {
+        progress: job.scan.progress(), memory: job.scan.memory(), kind, area, unaligned,
+        started: job.started.clone(), finished: std.time.format_rfc3339(std.sys.Clock.wall()),
+        elapsed_ms: (std.sys.Clock.now() - job.start_ns) / 1000000,
+    }
+    job.request = .None
+    .Complete(job.page(0, 32))
+}

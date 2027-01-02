@@ -55,7 +55,10 @@ priv const DEADLINE_NS: u64 = 1000000000
 
 // Only the GUI thread mutates Session. The worker competes with cancellation
 // for the right to start a single transfer, never for ownership of the UI.
-pub struct TransferGate { priv allowed: std.sync.Atomic<u64> }
+pub struct TransferGate {
+    priv allowed: std.sync.Atomic<u64>,
+    pub search: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64),
+}
 
 pub fn transfer_gate() -> TransferGate {
     TransferGate { allowed: std.sync.Atomic.new(0u64) }

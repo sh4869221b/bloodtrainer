@@ -1,0 +1,29 @@
+namespace bloodtrainer
+
+test "a cancelled search keeps the last completed page and a disconnected worker cannot publish a late one" {
+    let view = Desktop {}
+    let gate = core.transfer_gate()
+    view.probe.scanning = true
+    view.probe.page.progress.count = 7
+    let old = gate.search.load(.Acquire)
+    cancel_search(mut view.probe, gate)
+    inspected(mut view, gate, .Scan(.Running(core.ScanProgress { total: 100, count: 50 })), old, 20)
+    assert !view.probe.scanning && view.probe.page.progress.count == 7
+    assert view.probe.next is .Some(.Cancel)
+    let next = gate.search.load(.Acquire)
+    close_inspector(mut view, gate, "stopped")
+    let late = core.SearchPage { progress: core.ScanProgress { count: 100 } }
+    inspected(mut view, gate, .Scan(.Complete(late)), next, 30)
+    assert view.probe.page.progress.count == 0 && !view.probe.form.refine
+}
+
+test "cancellation arriving after the last completed search keeps the UI and comparison source together" {
+    let view = Desktop {}
+    let gate = core.transfer_gate()
+    view.probe.scanning = true
+    let old = gate.search.load(.Acquire)
+    let result = core.SearchPage { progress: core.ScanProgress { count: 12 } }
+    cancel_search(mut view.probe, gate)
+    inspected(mut view, gate, .Scan(.Complete(result)), old, 20)
+    assert view.probe.page.progress.count == 12 && view.probe.next.is_none() && view.probe.form.refine
+}
