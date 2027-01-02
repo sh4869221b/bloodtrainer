@@ -1,0 +1,146 @@
+namespace bloodtrainer
+
+priv const STOP_BUTTON: u64 = 1
+priv const RELEASE_BUTTON: u64 = 2
+priv const RESTORE_BUTTON: u64 = 3
+priv const FEATURE_ROW: u64 = 16
+priv const RESTORE_ROW: u64 = 17
+
+priv fn widget(id: u64, bounds: gui.Rect, role: gui.Role) -> gui.Widget {
+    gui.Widget { id, bounds, clip: bounds, role, focusable: role == .Select }
+}
+
+priv fn review_bounds(view: Desktop, height: f64) -> (u64, u64) {
+    let rows = view.session.review.rows.len()
+    let limit = if height > 330.0 { ((height - 330.0) / 42.0).to_u64() } else { 0u64 }
+    let cursor = if rows == 0 { 0u64 } else { std.num.min(view.review_cursor, rows - 1) }
+    let first = if cursor < limit { 0u64 } else { cursor + 1 - limit }
+    (first, std.num.min(rows, first + limit))
+}
+
+priv fn visible_rows(cursor: u64, height: f64, rows: u64) -> (u64, u64) {
+    let limit = if height >= 350.0 { ((height - 350.0) / 45.0).to_u64() } else { 0u64 }
+    let first = if cursor < limit { 0u64 } else { cursor + 1 - limit }
+    (first, std.num.min(rows, first + limit))
+}
+
+priv fn selected_restores(view: Desktop) -> Vec<(u64, core.Scalar, core.Scalar)> {
+    [(row.index, row.current, row.original) for row in view.session.review.rows if row.selected && row.available]
+}
+
+priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
+    let layout = gui.Layout {}
+    if view.previous_exit { return layout }
+    let review = view.session.review
+    if review.phase == .Choosing {
+        let (first, end) = review_bounds(view, height)
+        for i in first..end {
+            let y = 208.0 + 42.0 * (i - first).to_f64()
+            let id = RESTORE_ROW + 2 * review.rows[i].index
+            layout.widgets.push(widget(id, gui.Rect { x: 28.0, y, width: width - 56.0, height: 41.0 }, .Select))
+        }
+        if !selected_restores(view).is_empty() {
+            let button = gui.Rect { x: width - 221.0, y: height - 48.0, width: 193.0, height: 34.0 }
+            layout.widgets.push(widget(RESTORE_BUTTON, button, .Action))
+        }
+    } else if review.phase == .Idle && view.session.consent.is_some() {
+        let (first, end) = visible_rows(view.cursor, height, view.session.items.len())
+        for i in first..end {
+            let y = 238.0 + 45.0 * (i - first).to_f64()
+            layout.widgets.push(widget(FEATURE_ROW + 2*i, gui.Rect { x: 28.0, y, width: width - 56.0, height: 45.0 }, .Select))
+        }
+    }
+    let stop = gui.Rect { x: width - 208.0, y: 13.0, width: 104.0, height: 36.0 }
+    layout.widgets.push(widget(STOP_BUTTON, stop, .Urgent))
+    if view.session.consent.is_some() && width >= 560.0 {
+        let release = gui.Rect { x: width - 356.0, y: 13.0, width: 138.0, height: 36.0 }
+        layout.widgets.push(widget(RELEASE_BUTTON, release, .Urgent))
+    }
+    layout
+}
+
+priv fn reset_pointer(mut view: Desktop) {
+    view.pointer.cancel()
+    view.captured.clear()
+    if view.confirming { view.confirming = false; view.redraw = true }
+}
+
+priv fn update_layout(mut view: Desktop, width: f64, height: f64) {
+    let layout = desktop_layout(view, width, height)
+    if view.pointer.update(layout) {
+        view.captured.clear()
+        view.confirming = false
+    } else if !view.captured.is_empty() && view.captured != selected_restores(view) {
+        reset_pointer(mut view)
+    }
+}
+
+priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Event,
+    visibility: gui.LayoutVisibility, now: u64) {
+    if input is .PointerLeft { view.pointer.pointer_leave() }
+    if input is .LayoutDiscarded { revision } && revision == view.pointer.revision() { view.redraw = true }
+    let .Button { x, y, button, pressed } = input else { return }
+    if button != 0x110 || view.previous_exit || view.closing { return }
+    if pressed {
+        if view.confirming { reset_pointer(mut view) }
+        view.pointer.press(x, y, visibility)
+        view.captured = selected_restores(view)
+        return
+    }
+    let .Some(click) = view.pointer.release(x, y, visibility) else { return }
+    view.redraw = true
+    match click {
+        .Activate(id) if id == STOP_BUTTON => halt(mut view, gate, now, "全停止しました"),
+        .Activate(id) if id == RELEASE_BUTTON => {
+            view.session.release(gate, .None, now)
+            clear_input(mut view)
+        },
+        .Select(id) if id >= FEATURE_ROW && id % 2 == 0 => {
+            let index = (id - FEATURE_ROW) / 2
+            if index < view.session.items.len() && view.session.review.phase == .Idle && index != view.cursor {
+                clear_input(mut view)
+                view.cursor = index
+            }
+        },
+        .Select(id) if id >= RESTORE_ROW && view.session.review.phase == .Choosing => {
+            let index = (id - RESTORE_ROW) / 2
+            for i in 0..view.session.review.rows.len() {
+                if view.session.review.rows[i].index == index {
+                    view.review_cursor = i
+                    view.session.toggle_restore(i)
+                    break
+                }
+            }
+        },
+        .Activate(id) | .Confirm(id) if id == RESTORE_BUTTON => {
+            if view.captured == selected_restores(view) && !view.captured.is_empty() {
+                if click is .Confirm(_) { view.confirming = true }
+                else { view.session.restore_selected() }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn confirm_click(mut view: Desktop) {
+    if view.pointer.confirm() == .Some(RESTORE_BUTTON) && view.captured == selected_restores(view) {
+        view.session.restore_selected()
+        reset_pointer(mut view)
+    }
+    view.redraw = true
+}
+
+priv fn header_buttons(c: gui.Canvas, view: Desktop, width: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    if view.pointer.widget(STOP_BUTTON) is .Some(stop) {
+        let b = stop.bounds
+        c.fill(b.x, b.y, b.width, b.height, 0.29, 0.15, 0.17)
+        c.text(b.x + 13.0, b.y + 23.0, "F12   全停止", 13.0, 1.0, 0.79, 0.76)?
+    }
+    if view.pointer.widget(RELEASE_BUTTON) is .Some(release) {
+        let b = release.bounds
+        c.fill(b.x, b.y, b.width, b.height, 0.18, 0.19, 0.23)
+        c.text(b.x + 12.0, b.y + 23.0, "U   全解除    ${view.session.hold_count()} 件", 13.0, 0.90, 0.91, 0.93)?
+    }
+    c.text(width - 85.0, 37.0, "Esc   終了", 13.0, 0.84, 0.85, 0.89)?
+}
