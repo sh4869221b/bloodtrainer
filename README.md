@@ -149,7 +149,13 @@ STEAM_COMPAT_CLIENT_INSTALL_PATH="$steam" STEAM_COMPAT_DATA_PATH="$(mktemp -d)" 
 
 別の端末で `./bloodtrainer --file tests/game/trainer.toml` を実行すると、両ビルドに対応した試験用定義で接続を試せます。試験用定義はこのリポジトリのビルド環境で確認した暫定の配置を使います。コンパイラなどを変更した場合は位置を再確認してください。
 
-上記の Steam Linux Runtime 4 経由では、試験機で両起動順の読み取りを確認しました。Proton 単体で同じゲームを起動した場合は両起動順とも OS が読み取りを拒否しました。実際の可否は環境により異なります。
+試験機では、ゲーム先行と BloodTrainer 先行の両方で次の結果を確認しました。いずれも Harbor Relay の結果で、ほかのゲームや実行環境の可否は個別に確認してください。
+
+| 起動経路 | 本体・ビルドの識別 | 所持金の読み取り・変更・復元 |
+| --- | --- | --- |
+| Steam クライアントの非 Steam ゲーム登録、Runtime 4、Proton-CachyOS 11 | 一致 | 250 → 5,000 → 購入で4,900 → 明示復元で250 |
+| 上記の Runtime 4、Proton Experimental 11 | 一致 | 250 → 5,000 → 購入で4,900 → 明示復元で250 |
+| Proton Experimental 11 単体 | 一致 | OS が読み取りを拒否。変更・復元は未実施 |
 
 | 操作 | ゲーム内の変化 |
 | --- | --- |
