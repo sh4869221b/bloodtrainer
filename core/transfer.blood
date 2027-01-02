@@ -1,0 +1,91 @@
+namespace core
+
+pub struct Operation {
+    priv selection: Selection,
+    priv work: Work,
+    priv reference: Reference,
+    priv access: Connection,
+    priv order: Order,
+}
+
+pub struct TransferReport {
+    pub work: Work,
+    pub result: ChangeResult,
+    priv prior: Option<Scalar> = .None,
+    priv frame: Option<Snapshot> = .None,
+    pub failure: Option<GameError> = .None,
+}
+
+priv fn report(op: Operation, effect: Effect) -> TransferReport {
+    TransferReport {
+        work: op.work.clone(),
+        result: ChangeResult { effect, requested: op.order.target },
+    }
+}
+
+priv fn failed_move(op: Operation, move error: GameError, started: bool) -> TransferReport {
+    let result = report(op, if started { .Unknown } else { .Refused })
+    result.failure = .Some(error)
+    result
+}
+
+priv fn observed_move(op: Operation, effect: Effect, move frame: Snapshot) -> TransferReport {
+    let reply = report(op, effect)
+    reply.result.observed = frame.rows[op.work.item].value
+    reply.frame = .Some(frame)
+    reply
+}
+
+priv fn transfer_effect(count: u64, width: u64) -> Option<Effect> {
+    if count == width { return .None }
+    if count == 0 { return .Some(.Refused) }
+    .Some(.Partial)
+}
+
+/// Only an admitted GUI operation for the selected game can reach this worker.
+/// A partial transfer is final: never issue a second write for the remaining bytes.
+pub fn execute_change(library: Library, def: Definition, op: Operation, gate: TransferGate)
+    -> TransferReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let index = selected_build(library, def, op.selection) catch { e => return failed_move(op, move e, false) }
+    let game = op.selection.game
+    let build = def.builds[index]
+    let item = op.work.item
+    let feature = def.features[item]
+    let target = build.targets.get_view(feature.target) ?? return report(op, .Refused)
+    if !target.writable || target.kind != op.order.target.kind || target.lifetime == .Observation {
+        return report(op, .Refused)
+    }
+    let fd = std.sys.Fs.open("/proc/${game.pid}/mem", .ReadWriteNoFollow) catch { e => {
+        if !same_game(game) { return failed_move(op, ended(), false) }
+        let denied = e.kind is .Denied | .NotPermitted
+        let reply = report(op, if denied { .Denied } else { .Refused })
+        reply.result.reason = e.kind.message()
+        return reply
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !same_game(game) { return failed_move(op, ended(), false) }
+    let frame = snapshot(fd, game, build, def.features) catch { e => return failed_move(op, move e, false) }
+    let old = frame.rows[item]
+    if before_change(op.order, feature.control, op.access, op.reference, old) is .Some(effect) {
+        return observed_move(op, effect, move frame)
+    }
+    let .Ok(prior) = old.value else { return report(op, .Refused) }
+    let bytes = op.order.target.encode_le()
+    if !gate.claim(op.work, std.sys.Clock.now()) { return report(op, .Cancelled) }
+    // ReadWriteNoFollow did not open with O_APPEND. The higher-level
+    // Fs.write_at completes short writes, which is unsafe for a changing game.
+    let count = fd.pwrite_non_append(bytes, op.reference.site.address) catch { e => {
+        if !same_game(game) { return failed_move(op, ended(), true) }
+        let refused = e.code == std.os.EPERM || e.code == std.os.EACCES
+        let reply = report(op, if refused { .Denied } else { .Unknown })
+        reply.result.reason = e.message()
+        return reply
+    } }
+    let incomplete = transfer_effect(count, bytes.len())
+    if incomplete is .Some(effect) { return report(op, effect) }
+    let after = snapshot(fd, game, build, def.features) catch { e => return failed_move(op, move e, true) }
+    let effect = after_change(op.order, old, after.rows[item])
+    let reply = observed_move(op, effect, move after)
+    reply.prior = .Some(prior)
+    reply
+}

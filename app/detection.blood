@@ -45,10 +45,12 @@ priv fn detect(home: str, library: core.Library, definition: core.Definition, ch
 priv enum Task {
     Detect(Option<core.RunningGame>),
     Observe { work: core.Work, selection: core.Selection },
+    Change(core.Operation),
 }
 
 priv enum Update {
     Detected(Detection),
+    Changed(core.TransferReport),
     Observed { id: u64, result: Result<core.Snapshot, core.GameError> },
 }
 
@@ -73,7 +75,7 @@ priv fn release_engine(move engine: Engine) {
 }
 
 priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<core.Definition>)
-    needs { std.sys.Fs, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let .Some(def) = definition else { return }
     let library = core.Library {}
     loop {
@@ -83,6 +85,7 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
                 library = core.discover(home, data)
                 Update.Detected(detect(home, library, def, choice))
             },
+            .Change(op) => Update.Changed(core.execute_change(library, def, op, engine.gate)),
             .Observe { work, selection } => {
                 let result = try core.observe_game(library, def, selection)
                 Update.Observed { id: work.id, result }

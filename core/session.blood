@@ -30,6 +30,9 @@ pub fn Selection.matches(selection: Selection, game: RunningGame, build: str, tr
 
 pub struct LiveItem {
     pub reading: Option<Reading> = .None,
+    pub last: Option<ChangeResult> = .None,
+    priv uncertain_at: u64 = 0,
+    pub reconnect: bool = false,
     priv denied: bool = false,
     pub access: Connection = .ReadOnly,
     pub watch: bool = false,
@@ -37,12 +40,13 @@ pub struct LiveItem {
     pub uncertain: bool = false,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Work {
     pub id: u64,
     pub item: u64,
     pub kind: WorkKind,
     pub started: u64 = 0,
+    priv order: Option<Order> = .None,
 }
 
 priv const DEADLINE_NS: u64 = 1000000000
@@ -121,7 +125,7 @@ pub fn Session.dispatch(mut s: Session, gate: TransferGate, now: u64) -> Option<
     }
     let work = s.pending.remove(best) ?? return .None
     work.started = now
-    s.active = .Some(work)
+    s.active = .Some(work.clone())
     if work.kind == .Observe { s.next_read = now + 200000000 }
     if changes(work.kind) { gate.allowed.store(work.id, .Release) }
     .Some(work)

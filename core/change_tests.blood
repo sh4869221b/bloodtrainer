@@ -1,0 +1,50 @@
+namespace core
+
+priv fn counter_control() -> Control {
+    .Number(NumberControl {
+        limits: Limits { min: Scalar { kind: .I32, bits: 0 }, max: Scalar { kind: .I32, bits: 1000 } },
+        step: Scalar { kind: .I32, bits: 1 }, last: 1000,
+    })
+}
+
+test "relative and absolute edits differ if the game changes after display" {
+    let control = counter_control()
+    let displayed = integer_value(.I32, "500")?
+    let at_commit = integer_value(.I32, "400")?
+    let next = desired(control, .Step(true), displayed, .Unverified)?
+    assert next == integer_value(.I32, "501")?
+    let row = sample_frame(1, 1).rows[0].clone()
+    let .Some(reference) = row.reference else { assert false; return }
+    row.value = .Ok(at_commit)
+    let increment = Order { action: .Step(true), from: displayed, target: next }
+    assert before_change(increment, control, .Unverified, reference, row) == .Some(.ChangedSinceDisplay)
+    let absolute = Order { action: .Set(next), from: displayed, target: next }
+    assert before_change(absolute, control, .Unverified, reference, row).is_none()
+    assert before_change(absolute, control, .ReadOnly, reference, row) == .Some(.Refused)
+    let replaced = sample_frame(2, 2)
+    assert before_change(absolute, control, .Writable, reference, replaced.rows[0]) == .Some(.Replaced)
+    assert after_change(absolute, row, replaced.rows[0]) == .Unknown
+    let after = row.clone()
+    assert after_change(absolute, row, after) == .Mismatch
+    after.value = .Ok(next)
+    assert after_change(absolute, row, after) == .Applied
+}
+
+test "fixed-value switches have an explicit first application and skip equal values" {
+    let row = sample_frame(1, 1).rows[0].clone()
+    let .Some(reference) = row.reference else { assert false; return }
+    let on = integer_value(.I32, "500")?
+    let off = integer_value(.I32, "50")?
+    let fixed = Control.Freeze(on)
+    let order = Order { action: .Apply, from: off, target: on }
+    assert before_change(order, fixed, .Unverified, reference, row) == .Some(.Unchanged)
+    assert (try desired(fixed, .Apply, on, .Writable)) is .Err(_)
+    let toggle = Control.Toggle { on, off }
+    assert desired(toggle, .Toggle, on, .Unverified)? == off
+    let reverse = Order { action: .Toggle, from: off, target: on }
+    assert before_change(reverse, toggle, .Writable, reference, row) == .Some(.ChangedSinceDisplay)
+    let options = Control.Select([Choice { name: "slow", value: off }, Choice { name: "fast", value: on }])
+    assert desired(options, .Choose(1), off, .Writable)? == on
+    assert (try desired(options, .Choose(2), off, .Writable)) is .Err(_)
+    assert (try desired(.Display, .Apply, on, .Writable)) is .Err(_)
+}

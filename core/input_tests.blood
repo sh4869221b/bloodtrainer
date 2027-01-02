@@ -1,0 +1,85 @@
+namespace core
+
+test "integer input and adjacent candidates use the full unsigned and signed ranges" {
+    let unsigned = NumberControl {
+        limits: Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "18446744073709551615")? },
+        step: integer_value(.U64, "1")?, last: std.u64.MAX,
+    }
+    let first = unsigned.at(0)?
+    let last = unsigned.at(std.u64.MAX)?
+    let previous = unsigned.at(std.u64.MAX - 1)?
+    assert unsigned.parse_input("18446744073709551615")? == last
+    assert unsigned.accepts(last)
+    assert unsigned.adjacent(previous, true) == .Some(last)
+    assert unsigned.adjacent(last, false) == .Some(previous)
+    assert unsigned.adjacent(last, true).is_none()
+    assert unsigned.adjacent(first, false).is_none()
+    for text in ["-1", "0.0", "1e0", "18446744073709551616"] {
+        assert (try unsigned.parse_input(text)) is .Err(_)
+    }
+    let signed = NumberControl {
+        limits: Limits { min: integer_value(.I64, "-9223372036854775808")?, max: integer_value(.I64, "9223372036854775807")? },
+        step: integer_value(.I64, "1")?, last: std.u64.MAX,
+    }
+    assert signed.parse_input("-9223372036854775808")? == signed.at(0)?
+    assert signed.adjacent(signed.at(0)?, true) == .Some(signed.at(1)?)
+    assert signed.adjacent(signed.at(std.u64.MAX)?, false) == .Some(signed.at(std.u64.MAX - 1)?)
+    assert signed.adjacent(integer_value(.I64, "-1")?, true) == .Some(integer_value(.I64, "0")?)
+}
+
+test "integer input requires steps from the minimum while limits include off-step values" {
+    let n = NumberControl {
+        limits: Limits { min: integer_value(.I32, "1")?, max: integer_value(.I32, "9")? },
+        step: integer_value(.I32, "2")?, last: 4,
+    }
+    let below = integer_value(.I32, "-1")?
+    let middle = integer_value(.I32, "4")?
+    let above = integer_value(.I32, "11")?
+    assert n.limits.contains(middle) && !n.accepts(middle)
+    assert (try n.parse_input("4")) is .Err(_)
+    assert n.parse_input("3")? == n.at(1)?
+    assert n.adjacent(middle, true) == .Some(n.at(2)?)
+    assert n.adjacent(middle, false) == .Some(n.at(1)?)
+    assert n.adjacent(below, true) == .Some(n.at(0)?)
+    assert n.adjacent(below, false).is_none()
+    assert n.adjacent(above, false) == .Some(n.at(4)?)
+    assert n.adjacent(above, true).is_none()
+    assert !n.limits.contains(integer_value(.U32, "4")?)
+    assert n.adjacent(integer_value(.U32, "4")?, true).is_none()
+}
+
+test "float input preserves decimal membership and searches strictly larger or smaller game values" {
+    let grid = core.decimal.grid("-0.3", "0.3", "0.1", true)?
+    let n = NumberControl {
+        limits: Limits { min: Scalar { kind: .F32, bits: grid.at(0)? }, max: Scalar { kind: .F32, bits: grid.at(6)? } },
+        step: Scalar { kind: .F32, bits: core.decimal.bits("0.1", true)? }, last: grid.last, grid: .Some(grid),
+    }
+    let negative_zero = Scalar { kind: .F32, bits: 0x80000000 }
+    let between = Scalar { kind: .F32, bits: core.decimal.bits("0.15", true)? }
+    assert n.parse_input("2e-1")? == n.at(5)?
+    assert n.parse_input("-0.0")?.number_equal(negative_zero)
+    assert (try n.parse_input("0.200000000000000000001")) is .Err(_)
+    assert (try n.parse_input("0.300000000000000000001")) is .Err(_)
+    assert n.accepts(negative_zero) && n.limits.contains(between) && !n.accepts(between)
+    assert n.adjacent(negative_zero, true) == .Some(n.at(4)?)
+    assert n.adjacent(negative_zero, false) == .Some(n.at(2)?)
+    assert n.adjacent(between, true) == .Some(n.at(5)?)
+    assert n.adjacent(between, false) == .Some(n.at(4)?)
+    for raw in [0x7fc00000u64, 0x7f800000u64, 0xff800000u64] {
+        let value = Scalar { kind: .F32, bits: raw }
+        assert !n.limits.contains(value) && !n.accepts(value)
+        assert n.adjacent(value, false).is_none()
+    }
+}
+
+test "toggle changes known values only and treats both signs of floating zero alike" {
+    let off = Scalar { kind: .F32, bits: 0 }
+    let on = Scalar { kind: .F32, bits: core.decimal.bits("1", true)? }
+    let control = Control.Toggle { on, off }
+    assert control.toggle(Scalar { kind: .F32, bits: 0x80000000 }) == .Some(on)
+    assert control.toggle(on) == .Some(off)
+    assert control.toggle(Scalar { kind: .F32, bits: core.decimal.bits("2", true)? }).is_none()
+    assert control.toggle(Scalar { kind: .F32, bits: 0x7fc00000 }).is_none()
+    assert control.toggle(Scalar { kind: .U32, bits: 0 }).is_none()
+    assert Control.Button(on).toggle(off).is_none()
+}

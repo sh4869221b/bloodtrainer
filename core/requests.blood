@@ -1,0 +1,84 @@
+namespace core
+
+pub fn Session.change(mut s: Session, features: [Feature], index: u64, action: Action)
+    -> Admission fails { InvalidNumber } {
+    if index >= s.items.len() || index >= features.len() || s.consent != .Some(.Change) { return .Disabled }
+    let row = s.items[index]
+    if row.hold.is_some() || row.uncertain || row.access == .ReadOnly { return .Disabled }
+    let from = row.current() ?? return .Disabled
+    let target = desired(features[index].control, action, from, row.access)?
+    let result = s.submit(index, .Manual)
+    if result == .Accepted {
+        let last = s.pending.len() - 1
+        s.pending[last].order = .Some(Order { action, from, target })
+    }
+    result
+}
+
+/// Capture the exact reference from the confirmed session. Invalidation
+/// removes all pending edits before a different reference can be dispatched.
+pub fn Session.operation(s: Session) -> Option<Operation> {
+    if s.stopping != .Ready || s.consent != .Some(.Change) { return .None }
+    let work = s.active?
+    let row = s.items[work.item]
+    let reading = row.reading?
+    if row.uncertain || reading.conflict || !(row.access is .Writable | .Unverified) { return .None }
+    .Some(Operation {
+        work: work.clone(), selection: s.selected.clone()?, access: row.access, order: work.order?,
+        reference: reading.reference.clone()?,
+    })
+}
+
+priv fn block_unknown(mut s: Session, i: u64) {
+    s.items[i].uncertain = true
+    if s.items[i].access == .Writable { s.items[i].access = .Unverified }
+    s.items[i].hold = .None
+    s.items[i].uncertain_at = s.measured
+    s.pending.retain(|work| work.item != i || !changes(work.kind))
+    s.next_read = 0
+}
+
+pub fn Session.acknowledge(mut s: Session, i: u64) -> bool {
+    if i >= s.items.len() || s.stopping != .Ready || s.consent != .Some(.Change) { return false }
+    let row = s.items[i]
+    if !row.uncertain || row.reconnect || row.current().is_none() || s.measured <= row.uncertain_at {
+        return false
+    }
+    s.items[i].uncertain = false
+    true
+}
+
+pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Feature],
+    move reply: TransferReport, now: u64) -> Completion {
+    let done = s.complete(gate, reply.work.id, now)
+    if done == .Obsolete || s.selected.is_none() { return done }
+    let index = reply.work.item
+    if done != .Current {
+        if done == .Expired {
+            block_unknown(mut s, index)
+            refresh_access(mut s)
+            s.items[index].last = .Some(ChangeResult {
+                effect: .Unknown, requested: reply.result.requested, reason: "応答期限を超えました",
+            })
+        }
+        return done
+    }
+    if reply.frame is .Some(frame) {
+        let _ = accept_samples(mut s, features, move frame)
+    }
+    match reply.result.effect {
+        .Applied | .Mismatch => {
+            if s.items[index].access == .Unverified { s.items[index].access = .Writable }
+        },
+        .Denied => {
+            s.items[index].access = .ReadOnly
+            s.items[index].denied = true
+            s.items[index].hold = .None
+        },
+        .Partial | .Unknown => block_unknown(mut s, index),
+        _ => (),
+    }
+    s.items[index].last = .Some(reply.result)
+    refresh_access(mut s)
+    done
+}

@@ -30,13 +30,24 @@ priv fn control_name(control: core.Control) -> str {
     }
 }
 
-priv fn measured_text(row: core.LiveItem, unit: Option<str>, reading: bool) -> str {
+priv fn measured_text(row: core.LiveItem, item: core.Feature, reading: bool) -> str {
     let .Some(sample) = row.reading else {
         return if reading { "取得中" } else { "未取得" }
     }
     match sample.value {
         .Ok(v) => {
-            if unit is .Some(s) { return "${v.display()} ${label(s, 10)}" }
+            if item.control is .Toggle { on, off } {
+                if v.number_equal(on) { return "オン" }
+                if v.number_equal(off) { return "オフ" }
+                return "定義外  ${v.display()}"
+            }
+            if item.control is .Select(options) {
+                for option in options {
+                    if v.number_equal(option.value) { return label(option.name, 28) }
+                }
+                return "定義外  ${v.display()}"
+            }
+            if item.unit is .Some(s) { return "${v.display()} ${label(s, 10)}" }
             v.display()
         },
         .Missing => "欠測",
@@ -104,7 +115,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     let monitoring = view.session.consent.is_some()
     c.text(width * 0.42, 226.0, if monitoring { "操作権限" } else { "種類" }, 13.0, 0.68, 0.72, 0.79)?
     c.text(width * 0.73, 226.0, "現在値", 13.0, 0.68, 0.72, 0.79)?
-    let capacity = if height >= 350.0 { ((height - 320.0) / 45.0).to_u64() } else { 0u64 }
+    let capacity = if height >= 350.0 { ((height - 350.0) / 45.0).to_u64() } else { 0u64 }
     let first = if view.cursor < capacity { 0u64 } else { view.cursor + 1 - capacity }
     for i in first..std.num.min(def.features.len(), first + capacity) {
         let y = 238.0 + 45.0 * (i - first).to_f64()
@@ -118,18 +129,26 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         let col = if monitoring {
             let row = view.session.items[i]
             if row.watch { c.text(width * 0.35, y + 29.0, "監視", 12.0, 0.54, 0.88, 0.80)? }
-            if row.reading is .Some(r) && !r.reason.is_empty() { label(r.reason, 39) }
+            if row.uncertain { "結果の確認待ち" }
+            else if row.reading is .Some(r) && !r.reason.is_empty() { label(r.reason, 39) }
             else if row.reading.is_none() { "確認中" }
             else { connection_name(row.access) }
         } else { control_name(item.control) }
         let value = if monitoring {
-            measured_text(view.session.items[i], item.unit, view.session.active.is_some())
+            measured_text(view.session.items[i], item, view.session.active.is_some())
         } else { "未取得" }
         c.text(width * 0.42, y + 29.0, col, 14.0, 0.72, 0.76, 0.82)?
         c.text(width * 0.73, y + 29.0, value, 15.0, 0.89, 0.93, 0.95)?
         c.fill(28.0, y + 44.0, width - 56.0, 1.0, 0.17, 0.19, 0.22)
     }
     if height >= 350.0 {
+        if monitoring {
+            let row = view.session.items[view.cursor]
+            let detail = if !view.message.is_empty() { view.message.clone() }
+                else if row.last is .Some(result) { outcome(result) } else { "" }
+            c.text(30.0, height - 83.0, label(instruction(view, def), 116), 15.0, 0.97, 0.80, 0.62)?
+            c.text(30.0, height - 53.0, label(detail, 123), 14.0, 0.70, 0.86, 0.90)?
+        }
         let footer = if monitoring { "↑ ↓   項目選択       M   監視       F12   許可撤回・全停止" }
             else { "R   再検出        ${def.features.len()} 項目" }
         c.text(30.0, height - 23.0, footer, 14.0, 0.68, 0.72, 0.79)?

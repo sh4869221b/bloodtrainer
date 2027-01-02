@@ -1,0 +1,76 @@
+namespace core
+
+priv fn valid_scalar(kind: ValueType, value: Scalar) -> bool {
+    value.kind == kind && value.bits <= width_mask(kind) && value.observation() is .Ok(_)
+}
+
+priv fn number_less(a: Scalar, b: Scalar) -> bool {
+    if a.kind.floating() { a.as_float() < b.as_float() }
+    else { a.integer_rank() < b.integer_rank() }
+}
+
+pub fn Limits.contains(range: Limits, value: Scalar) -> bool {
+    valid_scalar(range.min.kind, value) && !number_less(value, range.min) && !number_less(range.max, value)
+}
+
+// Find the first candidate >= current (or > current for a strict search).
+// The caller handles values beyond the last candidate, keeping even a grid
+// with u64.MAX as its final index representable throughout the search.
+priv fn first_candidate(n: NumberControl, current: Scalar, strict: bool) -> u64 fails { InvalidNumber } {
+    let low = 0u64
+    let high = n.last
+    while low < high {
+        let middle = low + (high - low) / 2
+        let candidate = n.at(middle)?
+        let before = if strict { !number_less(current, candidate) }
+            else { number_less(candidate, current) }
+        if before { low = middle + 1 }
+        else { high = middle }
+    }
+    low
+}
+
+/// Test an already converted value against the monotonic candidates.
+pub fn NumberControl.accepts(n: NumberControl, value: Scalar) -> bool {
+    if !n.limits.contains(value) { return false }
+    let index = first_candidate(n, value, false) ?? return false
+    let candidate = n.at(index) ?? return false
+    candidate.number_equal(value)
+}
+
+/// The user can enter only exact decimal steps, even when a different decimal
+/// would round to the same bits in the game.
+pub fn NumberControl.parse_input(n: NumberControl, text: str) -> Scalar fails { InvalidNumber } {
+    let kind = n.limits.min.kind
+    let message = "choose a value between min and max on a step starting at min"
+    if n.grid is .Some(grid) {
+        let valid = grid.contains(text) catch { e => fail InvalidNumber { message: e.message } }
+        if !valid { fail InvalidNumber { message } }
+        let bits = core.decimal.bits(text, kind == .F32) catch { e => fail InvalidNumber { message: e.message } }
+        return Scalar { kind, bits }
+    }
+    let value = integer_value(kind, text)?
+    if !n.accepts(value) { fail InvalidNumber { message } }
+    value
+}
+
+pub fn NumberControl.adjacent(n: NumberControl, current: Scalar, increase: bool) -> Option<Scalar> {
+    if !valid_scalar(n.limits.min.kind, current) { return .None }
+    if increase {
+        if !number_less(current, n.limits.max) { return .None }
+        let index = first_candidate(n, current, true) ?? return .None
+        return .Some(n.at(index) ?? return .None)
+    }
+    if number_less(n.limits.max, current) { return .Some(n.at(n.last) ?? return .None) }
+    let index = first_candidate(n, current, false) ?? return .None
+    if index == 0 { return .None }
+    .Some(n.at(index - 1) ?? return .None)
+}
+
+pub fn Control.toggle(control: Control, current: Scalar) -> Option<Scalar> {
+    let .Toggle { on, off } = control else { return .None }
+    if !valid_scalar(on.kind, current) { return .None }
+    if current.number_equal(off) { return .Some(on) }
+    if current.number_equal(on) { return .Some(off) }
+    .None
+}

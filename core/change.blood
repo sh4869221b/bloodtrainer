@@ -1,0 +1,91 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Action { Set(Scalar), Step(bool), Toggle, Choose(u64), Apply }
+
+@derive(Copy, Eq, Show)
+priv struct Order {
+    action: Action,
+    from: Scalar,
+    target: Scalar,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Applied, Unchanged, ChangedSinceDisplay, Mismatch, Denied, Refused,
+    Partial, Unknown, Replaced, Cancelled,
+}
+
+pub struct ChangeResult {
+    pub effect: Effect,
+    pub requested: Scalar,
+    pub observed: Observation = .Missing,
+    pub reason: str = "",
+}
+
+priv fn desired(control: Control, action: Action, from: Scalar, access: Connection)
+    -> Scalar fails { InvalidNumber } {
+    let invalid = InvalidNumber { message: "この項目では選択した操作を実行できません" }
+    match control {
+        .Display => fail invalid,
+        .Number(n) | .Slider(n) => match action {
+            .Step(increase) => n.adjacent(from, increase) ?? fail InvalidNumber { message: "その方向に入力候補はありません" },
+            .Set(value) => {
+                if !n.accepts(value) { fail InvalidNumber { message: "入力範囲と刻みを確認してください" } }
+                value
+            },
+            _ => fail invalid,
+        },
+        .Toggle { .. } => {
+            if action != .Toggle { fail invalid }
+            control.toggle(from) ?? fail InvalidNumber { message: "現在値が定義外のため切り替えできません" }
+        },
+        .Select(options) => {
+            let .Choose(i) = action else { fail invalid }
+            if i >= options.len() { fail invalid }
+            options[i].value
+        },
+        .Button(v) => {
+            if action != .Apply { fail invalid }
+            v
+        },
+        .Freeze(v) => {
+            if action != .Apply || access != .Unverified { fail invalid }
+            v
+        },
+    }
+}
+
+pub fn LiveItem.current(row: LiveItem) -> Option<Scalar> {
+    let reading = row.reading?
+    let .Ok(value) = reading.value else { return .None }
+    .Some(value)
+}
+
+pub fn Reading.same_target(a: Reading, b: Reading) -> bool {
+    a.reference.is_some() && a.reference == b.reference && !a.conflict && !b.conflict
+}
+
+priv fn before_change(order: Order, control: Control, access: Connection, expected: Reference, row: Reading)
+    -> Option<Effect> {
+    if row.conflict || row.reference != .Some(expected.clone()) || !expected.site.writable {
+        return .Some(.Replaced)
+    }
+    let .Ok(actual) = row.value else { return .Some(.Replaced) }
+    if actual.kind != order.target.kind || !(access is .Writable | .Unverified) {
+        return .Some(.Refused)
+    }
+    if order.action is .Step(_) | .Toggle && !order.from.number_equal(actual) {
+        return .Some(.ChangedSinceDisplay)
+    }
+    let target = desired(control, order.action, actual, access) ?? return .Some(.Refused)
+    if !target.number_equal(order.target) { return .Some(.Refused) }
+    if actual.number_equal(target) { return .Some(.Unchanged) }
+    .None
+}
+
+priv fn after_change(order: Order, before: Reading, after: Reading) -> Effect {
+    if !before.same_target(after) { return .Unknown }
+    let .Ok(observed) = after.value else { return .Unknown }
+    if order.target.number_equal(observed) { .Applied } else { .Mismatch }
+}

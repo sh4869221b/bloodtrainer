@@ -1,0 +1,143 @@
+namespace bloodtrainer
+
+priv struct Editor {
+    text: str = "",
+    choice: Option<u64> = .None,
+    basis: Option<core.Reading> = .None,
+}
+
+priv fn clear_input(mut view: Desktop) {
+    view.editor = Editor {}
+    view.message = ""
+    view.redraw = true
+}
+
+priv fn editor_still_valid(view: Desktop) -> bool {
+    let .Some(basis) = view.editor.basis else { return true }
+    if view.cursor >= view.session.items.len() { return false }
+    let current = view.session.items[view.cursor]
+    if current.reading is .Some(reading) {
+        return basis.same_target(reading) && current.current().is_some() && !current.uncertain
+    }
+    false
+}
+
+priv fn choose(options: [core.Choice], current: Option<u64>, forward: bool) -> u64 {
+    if current is .Some(i) {
+        if forward { return if i + 1 == options.len() { 0 } else { i + 1 } }
+        if i > 0 { return i - 1 }
+    }
+    if forward { 0 } else { options.len() - 1 }
+}
+
+priv fn edit_action(mut editor: Editor, control: core.Control, key: u32)
+    -> Option<core.Action> fails { core.InvalidNumber } {
+    let confirm = key == 0xff0d || key == 0xff8d
+    match control {
+        .Display => (),
+        .Number(number) | .Slider(number) => {
+            if key == 0xff51 || key == 0xff53 {
+                if editor.text.is_empty() { return .Some(.Step(key == 0xff53)) }
+            } else if confirm {
+                if editor.text.is_empty() { fail core.InvalidNumber { message: "値を入力してください" } }
+                return .Some(.Set(number.parse_input(editor.text)?))
+            } else if key == 0xff08 {
+                if !editor.text.is_empty() { editor.text = editor.text[0..editor.text.len()-1].clone() }
+            } else if (key >= '0' && key <= '9') || key == '-' || key == '.' || key == '+' || key == 'e' || key == 'E' {
+                editor.text.push(std.text.from_scalar(key))
+            } else if key >= 0xffb0 && key <= 0xffb9 {
+                editor.text.push(std.text.from_scalar('0' + (key - 0xffb0)))
+            }
+        },
+        .Toggle { .. } => if confirm { return .Some(.Toggle) },
+        .Button(_) | .Freeze(_) => if confirm { return .Some(.Apply) },
+        .Select(options) => {
+            if key == 0xff51 || key == 0xff53 {
+                editor.choice = .Some(choose(options, editor.choice, key == 0xff53))
+            } else if confirm {
+                let i = editor.choice ?? fail core.InvalidNumber { message: "左右キーで候補を選択してください" }
+                return .Some(.Choose(i))
+            }
+        },
+    }
+    .None
+}
+
+priv fn input_change(mut view: Desktop, def: core.Definition, key: u32) {
+    let index = view.cursor
+    if index >= view.session.items.len() { return }
+    let row = view.session.items[index]
+    if key == 'a' && row.uncertain {
+        if view.session.acknowledge(index) { clear_input(mut view); view.message = "結果を確認しました" }
+        return
+    }
+    if view.session.stopping != .Ready || row.uncertain || !(row.access is .Writable | .Unverified) { return }
+    if !editor_still_valid(view) { clear_input(mut view); return }
+    let item = def.features[index]
+    view.message = ""
+    let action = edit_action(mut view.editor, item.control, key) catch { e => {
+        view.message = e.message
+        return
+    } }
+    if action is .Some(command) {
+        let result = view.session.change(def.features, index, command) catch { e => {
+            view.message = e.message
+            return
+        } }
+        clear_input(mut view)
+        view.message = match result {
+            .Accepted => "反映を確認中",
+            .Busy => "処理中です",
+            .Stopped => "停止中です",
+            .Disabled => "現在はこの操作を実行できません",
+        }
+    } else if !view.editor.text.is_empty() || view.editor.choice.is_some() {
+        view.editor.basis = row.reading.clone()
+    } else {
+        view.editor.basis = .None
+    }
+}
+
+priv fn outcome(result: core.ChangeResult) -> str {
+    let message = match result.effect {
+        .Applied => "反映確認済み",
+        .Unchanged => "同じ値のため変更なし",
+        .ChangedSinceDisplay => "実測値が変わりました。再操作してください",
+        .Mismatch => "転送完了・反映未確認",
+        .Denied => "OS が変更を拒否しました",
+        .Refused => "変更前に中止しました",
+        .Partial => "結果不明・一部変更あり",
+        .Unknown => "結果不明",
+        .Replaced => "参照先が変わったため中止しました",
+        .Cancelled => "操作を取り消しました",
+    }
+    let detail = if result.observed is .Ok(observed) { "実測 ${observed.display()}" } else { result.reason.clone() }
+    "$message    要求 ${result.requested.display()}    $detail"
+}
+
+priv fn instruction(view: Desktop, def: core.Definition) -> str {
+    let item = def.features[view.cursor]
+    let row = view.session.items[view.cursor]
+    if row.uncertain {
+        if row.reconnect { return "参照の同一性を確認できません。全停止して再接続してください" }
+        return "実測値を確認して A   結果を確認"
+    }
+    if row.access == .ReadOnly { return "読み取り専用" }
+    match item.control {
+        .Number(n) | .Slider(n) => {
+            let value = if view.editor.text.is_empty() { "数値を入力" } else { view.editor.text.clone() }
+            "$value    Enter   確定     ← →   増減     ${n.limits.min.display()} ～ ${n.limits.max.display()}   刻み ${n.step.display()}"
+        },
+        .Toggle { .. } => {
+            if row.current() is .Some(v) && item.control.toggle(v).is_some() { "Enter   切り替え" }
+            else { "定義外の値" }
+        },
+        .Select(options) => {
+            let name = if view.editor.choice is .Some(i) { options[i].name.clone() } else { "未選択" }
+            "← →   選択     $name       Enter   確定"
+        },
+        .Freeze(v) => if row.access == .Unverified { "Enter   目標値 ${v.display()} を一度だけ適用" } else { "変更可能" },
+        .Button(v) => "Enter   ${v.display()} を一度だけ適用",
+        .Display => "読み取り専用",
+    }
+}

@@ -1,0 +1,79 @@
+namespace core
+
+priv fn counter() -> Feature {
+    let item = example_item("coins", .I32)
+    item.control = counter_control()
+    item
+}
+
+priv fn editable(items: [Feature]) -> Session {
+    let s = session()
+    assert s.attach(sample_selection("4"), items)
+    assert s.confirm(.Change)
+    assert accept_samples(mut s, items, sample_frame(10, 1))
+    s
+}
+
+priv fn issue_edit(mut s: Session, items: [Feature], gate: TransferGate, amount: u64, at: u64)
+    -> Operation fails { InvalidNumber } {
+    let requested = Scalar { kind: .I32, bits: amount }
+    assert s.change(items, 0, .Set(requested))? == .Accepted
+    let _ = s.dispatch(gate, at) ?? fail InvalidNumber { message: "missing change" }
+    s.operation() ?? fail InvalidNumber { message: "missing operation" }
+}
+
+test "only a full transfer grants write access and a mismatch does not resend" {
+    let gate = transfer_gate()
+    let items = [counter()]
+    let s = editable(items)
+    let equal = issue_edit(mut s, items, gate, 500, 20)?
+    let skipped = observed_move(equal, .Unchanged, sample_frame(21, 1))
+    assert s.finished_change(gate, items, move skipped, 22) == .Current
+    assert s.connection == .Unverified
+    let change = issue_edit(mut s, items, gate, 200, 23)?
+    assert gate.claim(change.work, 24)
+    let mismatch = observed_move(change, .Mismatch, sample_frame(25, 1))
+    assert s.finished_change(gate, items, move mismatch, 26) == .Current
+    assert s.connection == .Writable && s.items[0].current() is .Some(value) && value.bits == 500
+    assert s.items[0].last is .Some(r) && r.effect == .Mismatch && r.requested.bits == 200
+    assert s.dispatch(gate, 27).is_none()
+    let next = issue_edit(mut s, items, gate, 300, 28)?
+    assert s.finished_change(gate, items, report(next, .Denied), 29) == .Current
+    assert accept_samples(mut s, items, sample_frame(30, 1))
+    assert s.connection == .ReadOnly && s.change(items, 0, .Step(true))? == .Disabled
+}
+
+test "partial changes and lost responses block edits until fresh observation and acknowledgement" {
+    let gate = transfer_gate()
+    let items = [counter()]
+    let s = editable(items)
+    assert transfer_effect(0, 4) == .Some(.Refused)
+    assert transfer_effect(2, 4) == .Some(.Partial)
+    assert transfer_effect(4, 4).is_none()
+    let change = issue_edit(mut s, items, gate, 200, 20)?
+    assert s.finished_change(gate, items, report(change, .Partial), 21) == .Current
+    assert !s.acknowledge(0) && s.change(items, 0, .Step(true))? == .Disabled
+    assert s.dispatch(gate, 22).is_none()
+    assert accept_samples(mut s, items, sample_frame(23, 1))
+    assert s.acknowledge(0)
+    let late = issue_edit(mut s, items, gate, 100, 25)?
+    let reply = observed_move(late, .Applied, sample_frame(30, 1))
+    assert s.finished_change(gate, items, move reply, 1000000025) == .Expired
+    assert s.connection == .Unverified && s.items[0].uncertain && !s.acknowledge(0)
+    assert accept_samples(mut s, items, sample_frame(1000000030, 2))
+    assert s.items[0].reconnect && !s.acknowledge(0)
+}
+
+test "revoking an admitted operation before transfer prevents old work on a new session" {
+    let gate = transfer_gate()
+    let items = [counter()]
+    let s = editable(items)
+    let op = issue_edit(mut s, items, gate, 200, 30)?
+    s.stop(gate, 31)
+    assert !gate.claim(op.work, 32)
+    let reply = report(op, .Cancelled)
+    assert s.finished_change(gate, items, move reply, 33) == .Cancelled
+    assert s.attach(sample_selection("5"), items)
+    assert s.finished_change(gate, items, report(op, .Applied), 34) == .Obsolete
+    assert s.consent.is_none() && s.items[0].last.is_none() && s.connection == .Waiting
+}
