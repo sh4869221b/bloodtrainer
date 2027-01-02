@@ -1,0 +1,189 @@
+namespace bloodtrainer
+
+priv const NUMBER_FIELD: u64 = 0x100000000
+priv const MANAGER_ROWS: u64 = 0x200000000
+priv const PANEL_ROWS: u64 = 0x300000000
+priv const HISTORY_ROWS: u64 = 0x400000000
+priv const INSPECT_ROWS: u64 = 0x500000000
+
+priv fn editor_visible(view: Desktop) -> bool {
+    !view.menu && !view.history_list.visible && !view.previous_exit && !view.closing &&
+        view.session.stopping == .Ready && view.session.review.phase == .Idle
+}
+
+priv fn number_available(view: Desktop, definition: Option<core.Definition>) -> bool {
+    if !editor_visible(view) || view.probe.visible || view.session.consent != .Some(.Change) ||
+        view.cursor >= view.session.items.len() { return false }
+    let .Some(def) = definition else { return false }
+    let row = view.session.items[view.cursor]
+    (def.features[view.cursor].control is .Number(_) | .Slider(_)) &&
+        (row.access is .Unverified | .Writable) && !row.uncertain && row.current().is_some()
+}
+
+priv fn number_focus(editor: Editor, index: u64) -> gui.TextFocus {
+    gui.TextFocus {
+        field: NUMBER_FIELD + index, edit: editor.number.clone(),
+        rect: gui.Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, ime: false,
+    }
+}
+
+priv fn input_context(view: Desktop, panel: bool) -> (u64, gui.RepeatKind) {
+    if panel {
+        if view.panel.mode == .Control { return (PANEL_ROWS, .Row) }
+        return (0, .None)
+    }
+    if view.menu || view.previous_exit || view.closing || view.session.stopping == .Unconfirmed { return (0, .None) }
+    if view.history_list.visible { return (HISTORY_ROWS, .Row) }
+    if view.probe.visible {
+        if view.text.slot.is_some() { return (view.text.id, .Caret) }
+        return (INSPECT_ROWS, .Row)
+    }
+    if view.editor.editing { return (NUMBER_FIELD + view.cursor, .Caret) }
+    if view.editor.choice.is_some() { return (NUMBER_FIELD + view.cursor, .Candidate) }
+    (MANAGER_ROWS, .Row)
+}
+
+priv fn sync_input(mut view: Desktop, mut window: gui.Window, definition: Option<core.Definition>)
+    needs { gui.Native, std.Unsafe } fails { gui.WindowError } {
+    let panel = window.keyboard_panel()
+    let manager = window.keyboard_focused() && !panel && editor_visible(view)
+    let focus: Option<gui.TextFocus> = .None
+    if manager && view.probe.visible {
+        if form_field(view.probe, mut view.text, window.main.width.to_f64(), window.main.height.to_f64()) is .Some(field) {
+            focus = .Some(gui.TextFocus { field: field.id, edit: field.edit, rect: field.rect, ime: field.ime })
+        }
+    } else {
+        if view.text.slot.is_some() { form_cancel(mut view.probe, mut view.text) }
+        if manager && number_available(view, definition) { focus = .Some(number_focus(view.editor, view.cursor)) }
+    }
+    window.text_focus(false, focus)?
+    let (field, _) = input_context(view, panel)
+    window.repeat_context(if window.keyboard_focused() { field } else { 0 })
+    if view.ime_available != window.ime_available() {
+        view.ime_available = window.ime_available()
+        view.redraw = true
+    }
+}
+
+priv fn copy_selection(mut window: gui.Window, edit: gui.TextEdit) -> bool
+    needs { gui.Native, std.Unsafe } fails { gui.WindowError } {
+    let text = edit.selected()
+    !text.is_empty() && window.copy_text(text)?
+}
+
+priv fn inspector_text_key(mut view: Desktop, mut window: gui.Window, key: u32, modifiers: gui.TextModifiers)
+    -> bool needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
+    let action = form_key(mut view.probe, mut view.text, key, modifiers)
+    if action == .Unhandled { return false }
+    let id = view.text.id
+    if action is .Copy | .Cut {
+        if view.text.slot is .Some(slot) && current_form_editor(view.probe, view.text, slot) is .Some(edit) {
+            if copy_selection(mut window, edit)? {
+                if action == .Cut { form_cut(mut view.probe, mut view.text, id) }
+            } else if !edit.selected().is_empty() { view.probe.message = "コピーを利用できません" }
+        }
+    } else if action == .Paste && !window.paste_text(id)? {
+        view.text.paste_basis = .None
+        view.probe.message = "貼り付けできるテキストがありません"
+    }
+    view.redraw = true
+    true
+}
+
+priv fn number_key(mut editor: Editor, key: u32, modifiers: gui.TextModifiers) -> gui.TextAction {
+    if !editor.editing && !modifiers.ctrl && (key < 0x20 || key >= 0xff00 && !(key >= 0xffab && key <= 0xffb9)) {
+        return .Unhandled
+    }
+    if editor.editing && (key == 0xff52 || key == 0xff54 || key == 0x20) { return .Handled }
+    let action = edit_form_key(mut editor.number, key, modifiers, .Number)
+    if action == .Handled || action == .Paste { editor.editing = true }
+    if action == .Paste { editor.paste_basis = .Some(editor.number.clone()) }
+    if action == .Unhandled && modifiers.ctrl { return .Handled }
+    action
+}
+
+priv fn number_paste(mut editor: Editor, text: str) -> bool {
+    let basis = std.mem.replace(mut editor.paste_basis, .None) ?? return false
+    let edit = editor.number
+    if edit.caret != basis.caret || edit.anchor != basis.anchor || edit.text != basis.text { return false }
+    let next = edit.clone()
+    next.replace_selection(text)
+    if !form_accepts(.Number, next.text) { return false }
+    editor.number = next
+    true
+}
+
+priv fn edit_number_key(mut view: Desktop, mut window: gui.Window, key: u32, modifiers: gui.TextModifiers)
+    -> bool needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
+    let action = number_key(mut view.editor, key, modifiers)
+    if action == .Unhandled { return false }
+    if view.editor.editing {
+        view.editor.basis = view.session.items[view.cursor].reading.clone()
+        view.message = ""
+    }
+    if action is .Copy | .Cut {
+        if copy_selection(mut window, view.editor.number)? {
+            if action == .Cut { view.editor.number.replace_selection("") }
+        } else if !view.editor.number.selected().is_empty() { view.message = "コピーを利用できません" }
+    } else if action == .Paste && !window.paste_text(NUMBER_FIELD + view.cursor)? {
+        view.editor.paste_basis = .None
+        view.message = "貼り付けできるテキストがありません"
+    }
+    view.redraw = true
+    true
+}
+
+priv fn manager_text(mut view: Desktop, mut window: gui.Window, definition: Option<core.Definition>, input: gui.Event)
+    -> bool needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
+    if !editor_visible(view) { return false }
+    if input is .Ime(update) {
+        if view.probe.visible {
+            let _ = form_ime(mut view.probe, mut view.text, update)
+            view.redraw = true
+        }
+        return true
+    }
+    if input is .Paste(update) {
+        if view.probe.visible {
+            if update.reason.is_empty() { let _ = form_insert(mut view.probe, mut view.text, update.field, update.text) }
+            else { view.probe.message = update.reason.clone() }
+        } else if number_available(view, definition) && update.field == NUMBER_FIELD + view.cursor {
+            if !update.reason.is_empty() { view.message = update.reason.clone() }
+            else if !number_paste(mut view.editor, update.text) { view.message = "貼り付ける数値を確認してください" }
+        }
+        view.redraw = true
+        return true
+    }
+    let .Key { key, pressed: true, shift, ctrl } = input else { return false }
+    if key == 0xffc9 { return false }
+    if window.composing() {
+        if key == 0xff1b {
+            window.cancel_text_input()?
+            form_cancel(mut view.probe, mut view.text)
+            view.redraw = true
+        }
+        return true
+    }
+    let modifiers = gui.TextModifiers { shift, ctrl }
+    if view.probe.visible { return inspector_text_key(mut view, mut window, key, modifiers)? }
+    if number_available(view, definition) { return edit_number_key(mut view, mut window, key, modifiers)? }
+    false
+}
+
+test "number editing consumes arrows without stepping and rejects a stale clipboard result" {
+    let editor = Editor {}
+    let plain = gui.TextModifiers {}
+    assert number_key(mut editor, 0xff51, plain) == .Unhandled
+    assert number_key(mut editor, '3', plain) == .Handled
+    assert number_key(mut editor, 0xff51, plain) == .Handled
+    assert number_key(mut editor, '1', plain) == .Handled
+    assert editor.number.text == "13" && editor.number.caret == 1
+    assert number_key(mut editor, 0xff54, plain) == .Handled
+    let ctrl = gui.TextModifiers { ctrl: true }
+    assert number_key(mut editor, 'v', ctrl) == .Paste
+    let _ = number_key(mut editor, 0xff53, plain)
+    assert !number_paste(mut editor, "9") && editor.number.text == "13"
+    let _ = number_key(mut editor, 'a', ctrl)
+    let _ = number_key(mut editor, 'v', ctrl)
+    assert number_paste(mut editor, "26") && editor.number.text == "26"
+}

@@ -1,0 +1,276 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum FormSlot {
+    SearchValue, SearchUpper, SearchTolerance,
+    RouteMeaning, RouteAction, RouteMin, RouteMax, RoutePath,
+    HandoffFeature, HandoffStep, HandoffInvalid,
+    TrialValue, TrialMin, TrialMax, AreaStart, AreaLength, SavedName,
+}
+
+priv struct FormInput {
+    slot: Option<FormSlot> = .None,
+    id: u64 = 0,
+    saved: Option<gui.TextEdit> = .None,
+    paste_basis: Option<gui.TextEdit> = .None,
+}
+
+priv struct FormField {
+    id: u64,
+    edit: gui.TextEdit,
+    rect: gui.Rect,
+    ime: bool,
+}
+
+priv fn focused_form(ui: Inspector) -> Option<FormSlot> {
+    if !ui.visible || ui.layout.is_none() || ui.submitted.is_some() || ui.scanning ||
+        ui.browsing || ui.next.is_some() { return .None }
+    if ui.trial is .Some(form) {
+        if form.confirmation.is_some() || form.submitted { return .None }
+        return match form.focus {
+            .Value => .Some(.TrialValue), .Min => .Some(.TrialMin), .Max => .Some(.TrialMax), .Restore => .None,
+        }
+    }
+    if ui.saving.is_some() { return .Some(.SavedName) }
+    if ui.routes.mode == .Form && !ui.routes.busy {
+        return .Some(match ui.routes.form.focus {
+            .Meaning => .RouteMeaning, .Action => .RouteAction, .Min => .RouteMin,
+            .Max => .RouteMax, .Path => .RoutePath,
+        })
+    }
+    if ui.routes.mode == .Handoff && !ui.routes.busy {
+        let form = ui.routes.handoff
+        return match form.focus {
+            .Feature => .Some(.HandoffFeature),
+            .Step if form.instance => .Some(.HandoffStep),
+            .Invalid if form.instance => .Some(.HandoffInvalid),
+            _ => .None,
+        }
+    }
+    if ui.routes.mode != .Closed || ui.watching { return .None }
+    if ui.bounds is .Some(area) { return .Some(if area.editing_length { .AreaLength } else { .AreaStart }) }
+    if !search_fields(ui.form).contains(ui.form.focus) { return .None }
+    match ui.form.focus {
+        .Value => .Some(.SearchValue), .Upper => .Some(.SearchUpper), .Tolerance => .Some(.SearchTolerance),
+        _ => .None,
+    }
+}
+
+priv fn form_slot_chars(slot: FormSlot) -> FormAlphabet {
+    match slot {
+        .RouteMeaning | .RouteAction => .Text,
+        .SavedName => .Name,
+        .RoutePath | .HandoffFeature => .Ascii,
+        .HandoffInvalid => .IdentityList,
+        .AreaStart | .AreaLength => .Unsigned,
+        _ => .Number,
+    }
+}
+
+priv fn save_editor(ui: Inspector, input: FormInput) -> Option<gui.TextEdit> {
+    let point = ui.saving?
+    if input.slot == .Some(.SavedName) && input.saved is .Some(edit) && edit.text == point.item {
+        return .Some(edit.clone())
+    }
+    .Some(gui.text_edit(point.item))
+}
+
+priv fn current_form_editor(ui: Inspector, input: FormInput, slot: FormSlot) -> Option<gui.TextEdit> {
+    match slot {
+        .SearchValue | .SearchUpper | .SearchTolerance => .Some(search_editor(ui.form)),
+        .RouteMeaning | .RouteAction | .RouteMin | .RouteMax | .RoutePath => .Some(route_editor(ui.routes.form)),
+        .HandoffFeature | .HandoffStep | .HandoffInvalid => .Some(handoff_editor(ui.routes.handoff)),
+        .TrialValue | .TrialMin | .TrialMax => .Some(trial_editor(ui.trial?)),
+        .AreaStart | .AreaLength => .Some(area_editor_value(ui.bounds?)),
+        .SavedName => save_editor(ui, input),
+    }
+}
+
+priv fn set_current_form(mut ui: Inspector, mut input: FormInput, slot: FormSlot, edit: gui.TextEdit) {
+    match slot {
+        .SearchValue | .SearchUpper | .SearchTolerance => set_search_editor(mut ui.form, edit),
+        .RouteMeaning | .RouteAction | .RouteMin | .RouteMax | .RoutePath => set_route_editor(mut ui.routes.form, edit),
+        .HandoffFeature | .HandoffStep | .HandoffInvalid => set_handoff_editor(mut ui.routes.handoff, edit),
+        .TrialValue | .TrialMin | .TrialMax => {
+            if std.mem.replace(mut ui.trial, .None) is .Some(form) {
+                set_trial_editor(mut form, edit)
+                ui.trial = .Some(form)
+            }
+        },
+        .AreaStart | .AreaLength => {
+            if std.mem.replace(mut ui.bounds, .None) is .Some(form) {
+                set_area_editor(mut form, edit)
+                ui.bounds = .Some(form)
+            }
+        },
+        .SavedName => {
+            if std.mem.replace(mut ui.saving, .None) is .Some(point) {
+                point.item = edit.text.clone()
+                input.saved = .Some(edit.clone())
+                ui.saving = .Some(point)
+            }
+        },
+    }
+}
+
+priv fn sync_form_slot(ui: Inspector, mut input: FormInput) -> Option<FormSlot> {
+    let slot = focused_form(ui)
+    if slot != input.slot {
+        input.id = if input.id == std.u64.MAX { 1 } else { input.id + 1 }
+        input.slot = slot
+        input.saved = .None
+        input.paste_basis = .None
+    }
+    slot
+}
+
+priv fn field_rectangle(slot: FormSlot, width: f64, height: f64) -> gui.Rect {
+    let half = (width - 64.0) / 2.0
+    let right = half + 36.0
+    let compact = height < 420.0
+    let field_height = if compact { 28.0 } else { 36.0 }
+    let gap = if compact { 3.0 } else { 8.0 }
+    match slot {
+        .SearchValue | .SearchUpper | .SearchTolerance => {
+            let second = width - 56.0 - 21.0
+            let value_x = 28.0 + 0.24 * second + 7.0
+            let upper_x = value_x + 0.27 * second + 7.0
+            let x = if slot == .SearchValue { value_x }
+                else if slot == .SearchUpper { upper_x } else { upper_x + 0.27 * second + 7.0 }
+            let w = if slot == .SearchTolerance { 0.22 * second } else { 0.27 * second }
+            gui.Rect { x, y: 180.0, width: w, height: 36.0 }
+        },
+        .AreaStart | .AreaLength => gui.Rect {
+            x: if slot == .AreaStart { 28.0 } else { right }, y: 199.0, width: half, height: 36.0,
+        },
+        .TrialValue | .TrialMin | .TrialMax => {
+            let index = if slot == .TrialValue { 0.0 } else if slot == .TrialMin { 1.0 } else { 2.0 }
+            let cell = (width - 72.0) / 3.0
+            gui.Rect { x: 28.0 + index * (cell + 8.0), y: if compact { 207.0 } else { 220.0 },
+                width: cell, height: 36.0 }
+        },
+        .RouteMeaning | .RouteAction | .RouteMin | .RouteMax | .RoutePath => {
+            let first = if compact { 180.0 } else { 205.0 }
+            let row = if slot == .RoutePath { 2.0 } else if slot is .RouteMin | .RouteMax { 1.0 } else { 0.0 }
+            let x = if slot is .RouteAction | .RouteMax { right } else { 28.0 }
+            gui.Rect { x, y: first + row * (field_height + gap),
+                width: if slot == .RoutePath { width - 56.0 } else { half }, height: field_height }
+        },
+        .HandoffFeature | .HandoffStep | .HandoffInvalid => {
+            let first = if compact { 180.0 } else { 227.0 }
+            gui.Rect { x: if slot == .HandoffStep { right } else { 28.0 },
+                y: if slot == .HandoffInvalid { first + field_height + gap } else { first },
+                width: if slot == .HandoffInvalid { width - 56.0 } else { half }, height: field_height }
+        },
+        .SavedName => gui.Rect { x: 28.0, y: 250.0, width: width - 56.0, height: 36.0 },
+    }
+}
+
+priv fn caret_rectangle(field: gui.Rect, edit: gui.TextEdit) -> gui.Rect {
+    let displayed = visible_form_edit(edit, field.width)
+    let position = displayed.caret
+    let width: f64 = 0.0
+    let i = 0u64
+    while i < position {
+        width += if displayed.text.byte(i) < 128 { 9.0f64 } else { 14.0f64 }
+        i = std.text.next_grapheme(displayed.text, i)
+    }
+    if !displayed.preedit.is_empty() && displayed.preedit_begin > 0 {
+        let end = std.num.min(displayed.preedit_begin.to_u64(), displayed.preedit.len())
+        let j = 0u64
+        while j < end {
+            width += if displayed.preedit.byte(j) < 128 { 9.0f64 } else { 14.0f64 }
+            j = std.text.next_grapheme(displayed.preedit, j)
+        }
+    }
+    gui.Rect { x: field.x + std.num.min(std.num.max(0.0, field.width - 25.0), 9.0 + width),
+        y: field.y + 14.0, width: 1.0, height: field.height - 14.0 }
+}
+
+priv fn form_field(ui: Inspector, mut input: FormInput, width: f64, height: f64) -> Option<FormField> {
+    let slot = sync_form_slot(ui, mut input)?
+    let edit = current_form_editor(ui, input, slot)?
+    let chars = form_slot_chars(slot)
+    .Some(FormField {
+        id: input.id, edit: edit.clone(), rect: caret_rectangle(field_rectangle(slot, width, height), edit),
+        ime: chars is .Text | .Name,
+    })
+}
+
+priv fn form_key(mut ui: Inspector, mut input: FormInput, key: u32, modifiers: gui.TextModifiers) -> gui.TextAction {
+    let slot = sync_form_slot(ui, mut input) ?? return .Unhandled
+    if key >= 0xffbe && key <= 0xffe0 { return .Unhandled }
+    // Preserve the handoff restore shortcut except when Control modifies it.
+    if slot is .HandoffFeature | .HandoffStep | .HandoffInvalid {
+        if !modifiers.ctrl && ui.routes.handoff.instance &&
+            (key == 'F' || key == 'f' && slot != .HandoffFeature) { return .Unhandled }
+    }
+    let edit = current_form_editor(ui, input, slot) ?? return .Unhandled
+    let result = edit_form_key(mut edit, key, modifiers, form_slot_chars(slot))
+    if result == .Handled {
+        set_current_form(mut ui, mut input, slot, edit)
+        ui.message = ""
+    }
+    if result == .Paste { input.paste_basis = .Some(edit.clone()) }
+    // Control-modified keys in an editor must not become outer shortcuts.
+    if result == .Unhandled && modifiers.ctrl { return .Handled }
+    result
+}
+
+priv fn matching_form(ui: Inspector, input: FormInput, id: u64) -> Option<FormSlot> {
+    let slot = focused_form(ui)?
+    if input.id != id || input.slot != .Some(slot) { return .None }
+    .Some(slot)
+}
+
+priv fn form_insert(mut ui: Inspector, mut input: FormInput, id: u64, text: str) -> bool {
+    let slot = matching_form(ui, input, id) ?? return false
+    let basis = std.mem.replace(mut input.paste_basis, .None) ?? return false
+    let edit = current_form_editor(ui, input, slot) ?? return false
+    if edit.text != basis.text || edit.caret != basis.caret || edit.anchor != basis.anchor || !edit.preedit.is_empty() {
+        return false
+    }
+    edit.replace_selection(text)
+    if !form_accepts(form_slot_chars(slot), edit.text) { ui.message = "この欄では貼り付けた内容を使用できません"; return false }
+    set_current_form(mut ui, mut input, slot, edit)
+    ui.message = ""
+    true
+}
+
+priv fn form_cut(mut ui: Inspector, mut input: FormInput, id: u64) {
+    let slot = matching_form(ui, input, id) ?? return
+    let edit = current_form_editor(ui, input, slot) ?? return
+    if edit.anchor == edit.caret || !edit.preedit.is_empty() { return }
+    edit.replace_selection("")
+    set_current_form(mut ui, mut input, slot, edit)
+}
+
+priv fn form_ime(mut ui: Inspector, mut input: FormInput, update: gui.ImeUpdate) -> bool {
+    let slot = matching_form(ui, input, update.field) ?? return false
+    if !(form_slot_chars(slot) is .Text | .Name) { return false }
+    let edit = current_form_editor(ui, input, slot) ?? return false
+    if !edit.apply_ime(update) || !form_accepts(form_slot_chars(slot), edit.text) {
+        ui.message = "変換の入力内容を確認してください"
+        return false
+    }
+    set_current_form(mut ui, mut input, slot, edit)
+    ui.message = ""
+    true
+}
+
+priv fn form_cancel(mut ui: Inspector, mut input: FormInput) {
+    input.slot = .None
+    input.saved = .None
+    input.paste_basis = .None
+    ui.form.selected = FormSelection {}
+    ui.routes.form.selected = FormSelection {}
+    ui.routes.handoff.selected = FormSelection {}
+    if std.mem.replace(mut ui.trial, .None) is .Some(form) {
+        form.selected = FormSelection {}
+        ui.trial = .Some(form)
+    }
+    if std.mem.replace(mut ui.bounds, .None) is .Some(form) {
+        form.selected = FormSelection {}
+        ui.bounds = .Some(form)
+    }
+}

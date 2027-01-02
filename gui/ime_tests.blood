@@ -1,0 +1,47 @@
+namespace gui
+
+priv fn ime_test_string(object: u32, opcode: u32, text: str, positions: [u32]) -> WireEvent {
+    let body = std.bytes.Bytes.new()
+    append_string(mut body, text)
+    for position in positions { body.push_u32_le(position) }
+    WireEvent { object, opcode, data: std.bytes.Bytes.into_vec(move body) }
+}
+
+priv fn ime_test_words(object: u32, opcode: u32, values: [u32]) -> WireEvent {
+    let body = words(values)
+    WireEvent { object, opcode, data: std.bytes.Bytes.into_vec(move body) }
+}
+
+test "text-input-v3 applies one batch at done and discards previous-field serials" {
+    let ime = Ime { id: 5, focused: 9, field: 22, first_commit: 3, commits: 4 }
+    assert ime_event(mut ime, ime_test_string(5, 2, "あ", [3, 3]))?.is_none()
+    assert ime_event(mut ime, ime_test_words(5, 4, [0, 1]))?.is_none()
+    assert ime_composing(ime)
+    let .Some(update) = ime_event(mut ime, ime_test_words(5, 5, [3]))? else { assert false; return }
+    assert update.preedit == "あ" && update.after == 1 && update.field == 22 && update.surface == 9
+    assert ime.wait_serial
+    assert ime_event(mut ime, ime_test_string(5, 3, "海", []))?.is_none()
+    let .Some(next) = ime_event(mut ime, ime_test_words(5, 5, [4]))? else { assert false; return }
+    assert next.commit == "海" && next.preedit.is_empty() && next.before == 0 && next.after == 0
+    assert !ime.wait_serial
+    ime_reset(mut ime)
+    ime.field = 23
+    ime.first_commit = 6
+    ime.commits = 6
+    assert ime_event(mut ime, ime_test_string(5, 3, "古い文字", []))?.is_none()
+    assert ime_event(mut ime, ime_test_words(5, 5, [4]))?.is_none()
+    assert !ime_composing(ime)
+    assert ime_event(mut ime, ime_test_words(5, 1, [9]))?.is_none()
+    assert ime.focused == 0 && ime.field == 0
+    assert ime_event(mut ime, ime_test_string(5, 3, "別の面", []))?.is_none()
+    assert ime_event(mut ime, ime_test_words(5, 5, [6]))?.is_none()
+}
+
+test "IME surrounding text keeps selection in its UTF-8 window" {
+    let text = ""
+    for _ in 0..2500 { text.push("日") }
+    let .Some(part) = surrounding(text, 4500, 4503) else { assert false; return }
+    assert part.text.len() <= 4000 && part.text[part.caret.to_u64()..part.anchor.to_u64()] == "日"
+    assert surrounding(text, 2, 5).is_none()
+    assert surrounding(text, 0, 7500).is_none()
+}

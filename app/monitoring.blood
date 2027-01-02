@@ -67,12 +67,13 @@ priv fn save_key(mut ui: Inspector, data: str, key: u32) needs { std.sys.Fs } {
     ui.saving = .Some(point)
 }
 
-priv fn paint_save(c: gui.Canvas, point: core.ObservationPoint, message: str, width: f64)
+priv fn paint_save(c: gui.Canvas, point: core.ObservationPoint, message: str, width: f64,
+    editor: Option<gui.TextEdit> = .None)
     needs { gui.Native } fails { gui.WindowError } {
     c.text(28.0, 174.0, "選択した観測を保存", 20.0, 0.94, 0.95, 0.98)?
     c.text(28.0, 218.0, "${point.time}      ${type_label(point.kind)}     ${observation_text(point.value)}", 15.0, 0.58, 0.92, 0.79)?
     search_form_field(c, gui.Rect { x: 28.0, y: 250.0, width: width - 56.0, height: 36.0 },
-        "項目名", "${point.item}▏", true, true)?
+        "項目名", visible_form_edit(editor ?? gui.text_edit(point.item), width - 56.0).display(), true, true)?
     c.text(28.0, 323.0, "Enter  この観測を保存     Esc  取消      実行時の位置は保存されません", 14.0, 0.83, 0.86, 0.90)?
     c.text(28.0, 361.0, message, 14.0, 1.0, 0.75, 0.62)?
 }

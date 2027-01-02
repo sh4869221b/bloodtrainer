@@ -123,6 +123,10 @@ priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGa
     if action is .Some(id) && id >= FEATURE_ROW && id - FEATURE_ROW < count {
         view.panel.cursor = id - FEATURE_ROW
     }
+    if (key == 0xff09 || key == 0xfe20) && count != 0 {
+        let back = key == 0xfe20 || input is .Key { shift: true, .. }
+        view.panel.cursor = (view.panel.cursor + if back { count - 1 } else { 1 }) % count
+    }
     if (key == 0xff52 || (input is .Scroll(delta) && delta < 0)) && view.panel.cursor != 0 {
         view.panel.cursor -= 1
     }

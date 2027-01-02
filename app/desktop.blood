@@ -1,9 +1,11 @@
 namespace bloodtrainer
 
-bundle DesktopIO = { core.SupervisorClock, gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+bundle DesktopIO = { std.sys.Process, core.SupervisorClock, gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
 priv struct Desktop {
     control: DesktopControl = DesktopControl {},
+    text: FormInput = FormInput {},
+    ime_available: bool = false,
     data_home: str = "",
     history: HistoryLog = HistoryLog {},
     history_list: HistoryList = HistoryList {},
@@ -230,6 +232,7 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
     input: gui.Event, now: u64, data: str) needs { DesktopIO, std.os.Libc } fails { gui.WindowError } {
     if input is .Resize { view.redraw = true }
     if input is .FocusLost || input is .Close {
+        form_cancel(mut view.probe, mut view.text)
         history_cancel(mut view.history_list)
         clear_input(mut view)
         reset_pointer(mut view)
@@ -240,6 +243,7 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
             view.redraw = true
         }
     }
+    if manager_text(mut view, mut window, definition, input)? { return }
     button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
     if input is .Close { view.hide_requested = true }
     let exiting = view.exit_requested
@@ -307,7 +311,12 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
             }
         } else if !view.closing && definition is .Some(def) {
             reset_pointer(mut view)
-            desktop_key(mut view, engine.gate, def, key, now)
+            if (key == 0xff09 || key == 0xfe20) && !view.has_next && view.session.consent.is_some() &&
+                view.session.review.phase == .Idle {
+                clear_input(mut view)
+                let count = view.session.items.len()
+                if count != 0 { view.cursor = (view.cursor + if shift || key == 0xfe20 { count - 1 } else { 1 }) % count }
+            } else { desktop_key(mut view, engine.gate, def, key, now) }
         }
     }
     if view.hide_requested {
@@ -395,6 +404,10 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             } else {
                 manager_event(mut view, mut window, engine, definition, input, now, data)?
             }
+            if input is .Key { pressed: true, .. } {
+                let (field, kind) = input_context(view, window.panel_event)
+                window.arm_repeat(field, kind, now)
+            }
             if definition is .Some(def) { record_input(mut view, frame, def, window.panel_event) }
         }
         let selected = view.session.selected.is_some()
@@ -420,6 +433,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         update_panel(mut view, mut window, engine.gate, definition, now)?
         if view.panel.mode == .Hidden { engine.gate.cancel_display(.Panel); view.control.panel_due = 0 }
         else if window.panel_submitted() { panel_frame_sent(mut view.control, engine.gate) }
+        sync_input(mut view, mut window, definition)?
         if !window.main.visible() { view.redraw = false; continue }
         if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64()) }
         if view.redraw && window.begin()? is .Some(canvas) {

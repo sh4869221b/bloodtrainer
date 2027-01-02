@@ -22,6 +22,7 @@ priv struct TrialForm {
     allow_restore: bool = false,
     focus: TrialField = .Value,
     caret: u64 = 0,
+    selected: FormSelection = FormSelection {},
     confirmation: Option<core.TrialChoice> = .None,
     confirmation_drawn: bool = false,
     submitted: bool = false,
@@ -96,6 +97,7 @@ priv fn trial_focus(mut form: TrialForm, forward: bool) {
         else { [.Value, .Min, .Max] }
     form.focus = fields[search_index(fields, form.focus, forward)]
     form.caret = trial_text(form).len()
+    form.selected = FormSelection {}
 }
 
 priv fn set_trial_restore(mut form: TrialForm, enabled: bool) fails { core.InvalidNumber } {
@@ -134,47 +136,31 @@ priv fn trial_input(mut form: TrialForm, key: u32, shift: bool) -> Option<core.T
         if key == 0xff51 || key == 0xff53 { set_trial_restore(mut form, key == 0xff53)? }
         return .None
     }
-    let text = trial_text(form)
-    let at = std.num.min(form.caret, text.len())
-    if key == 0xff51 {
-        form.caret = if at == 0 { 0 } else { at - 1 }
-        return .None
-    }
-    if key == 0xff53 {
-        form.caret = std.num.min(at + 1, text.len())
-        return .None
-    }
-    if key == 0xff50 { form.caret = 0; return .None }
-    if key == 0xff57 { form.caret = text.len(); return .None }
-    if key == 0xff08 {
-        if at == 0 { return .None }
-        text = "${text[0..at - 1]}${text[at..text.len()]}"
-        form.caret = at - 1
-    } else if key == 0xffff {
-        if at == text.len() { return .None }
-        text = "${text[0..at]}${text[at + 1..text.len()]}"
-        form.caret = at
-    } else {
-        let digit = numeric_key(key) ?? return .None
-        text = "${text[0..at]}$digit${text[at..text.len()]}"
-        form.caret = at + 1
-    }
-    match form.focus {
-        .Value => form.value = text,
-        .Min => form.min = text,
-        .Max => form.max = text,
-        .Restore => (),
+    let editor = trial_editor(form)
+    if edit_form_key(mut editor, key, gui.TextModifiers { shift }, .Number) == .Handled {
+        set_trial_editor(mut form, editor)
     }
     .None
 }
 
+priv fn trial_editor(form: TrialForm) -> gui.TextEdit {
+    form_editor(trial_text(form), form.caret, form.selected)
+}
+
+priv fn set_trial_editor(mut form: TrialForm, edit: gui.TextEdit) {
+    form.caret = edit.caret
+    form.selected = form_selection(edit)
+    match form.focus {
+        .Value => form.value = edit.text.clone(),
+        .Min => form.min = edit.text.clone(),
+        .Max => form.max = edit.text.clone(),
+        .Restore => (),
+    }
+}
+
 priv fn trial_field_display(form: TrialForm, field: TrialField, text: str, width: f64) -> str {
     if form.focus != field { return text.clone() }
-    let at = std.num.min(form.caret, text.len())
-    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
-    let start = if at < chars { 0u64 } else { at + 1 - chars }
-    let end = std.num.min(text.len(), start + chars - 1)
-    "${text[start..at]}▏${text[at..end]}"
+    form_display(text, form.caret, form.selected, width)
 }
 
 priv fn trial_identity_text(form: TrialForm) -> str {

@@ -1,6 +1,6 @@
 namespace gui
 
-@derive(Copy, Show)
+@derive(Show)
 pub enum Event {
     Outputs,
     OutputRemoved(u32),
@@ -16,6 +16,8 @@ pub enum Event {
     Button { x: f64, y: f64, button: u32, pressed: bool },
     Key { key: u32, pressed: bool, shift: bool, ctrl: bool },
     LayoutDiscarded { revision: u64 },
+    Ime(ImeUpdate),
+    Paste(PasteUpdate),
 }
 
 priv struct Global {
@@ -99,6 +101,14 @@ pub linear struct Window {
     priv presentation_global: u32 = 0,
     priv pointer_active: bool = false,
     priv keyboard_active: bool = false,
+    priv key_state: KeyboardState = KeyboardState {},
+    priv last_key: Option<PhysicalKey> = .None,
+    priv repeat_field: u64 = 0,
+    priv input_serial: u32 = 0,
+    priv ime: Ime = Ime {},
+    priv clipboard: Clipboard = Clipboard {},
+    priv text_surface: u32 = 0,
+    priv text_field: u64 = 0,
     priv cursor_x: f64 = -1.0,
     priv cursor_y: f64 = -1.0,
 }
@@ -182,6 +192,8 @@ priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     w.shm = bind_global(mut w.wire, mut w.globals, "wl_shm", 1, true)?
     w.wm_base = bind_global(mut w.wire, mut w.globals, "xdg_wm_base", 1, true)?
     w.seat = bind_global(mut w.wire, mut w.globals, "wl_seat", 5, true)?
+    w.ime = ime_bind(mut w.wire, mut w.globals, w.seat)?
+    w.clipboard = clipboard_bind(mut w.wire, mut w.globals, w.seat)?
     bind_outputs(mut w)?
     bind_layer(mut w)?
     if find_global(w.globals, "wp_viewporter", 1).is_some() &&
@@ -242,10 +254,11 @@ pub fn open() -> Window needs { Native, std.Unsafe, std.sys.Env } fails { Window
 }
 
 pub fn close(move w: Window) needs { Native } {
-    let Window { wire, main, panel, xkb, .. } = move w
+    let Window { wire, main, panel, xkb, clipboard, .. } = move w
     // Disconnect before releasing mappings so pending compositor references
     // cannot cause another client-side drawing operation.
     close_wire(wire)
+    clipboard_close(clipboard)
     for buffer in main.buffers { destroy_mapping(buffer) }
     for buffer in panel.buffers { destroy_mapping(buffer) }
     if xkb != 0 { Native.xkb_state_unref(xkb) }
@@ -265,11 +278,11 @@ priv fn update_devices(mut w: Window, capabilities: u32) needs { Native, std.Uns
         w.pointer_surface = 0
     }
     if (capabilities & 2) == 0 && w.keyboard != 0 {
+        reset_keyboard(mut w)?
         request(w.wire, w.keyboard, 0, [])?
         retire_id(mut w.wire, w.keyboard, true)
         w.keyboard = 0
-        w.keyboard_active = false
-        w.keyboard_surface = 0
+        w.key_state.repeat_info(0, 0)
         if w.xkb != 0 {
             Native.xkb_state_unref(w.xkb)
             w.xkb = 0
@@ -311,7 +324,7 @@ priv fn load_keymap(fd: i32, format: u32, length: u32) -> u64 needs { Native } f
 }
 
 priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
-    needs { Native } fails { WindowError } {
+    needs { Native, std.Unsafe } fails { WindowError } {
     match event.opcode {
         0 => {
             let format = arg(event, 0)?
@@ -320,34 +333,49 @@ priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
             let state = load_keymap(fd, format, length)?
             if w.xkb != 0 { Native.xkb_state_unref(w.xkb) }
             w.xkb = state
-            if state == 0 { return .Some(.FocusLost) }
+            w.key_state.cancel_repeat()
+            w.key_state.blocked = w.key_state.held.clone()
+            if state == 0 {
+                w.input_serial = 0
+                w.last_key = .None
+                w.cancel_text_input()?
+                return .Some(.FocusLost)
+            }
         },
         1 => {
+            reset_keyboard(mut w)?
             w.keyboard_surface = arg(event, 1)?
             w.keyboard_active = accepts_input(w, w.keyboard_surface)
+            w.key_state.enter(pressed_keys(event)?)
         },
         2 => {
             if arg(event, 1)? != w.keyboard_surface { return .None }
-            w.keyboard_surface = 0
-            w.keyboard_active = false
+            reset_keyboard(mut w)?
             return .Some(.FocusLost)
         },
         3 => {
-            if w.keyboard_active && w.xkb != 0 {
+            if w.keyboard_active {
                 let code = arg(event, 2)?
                 if code > std.u32.MAX - 8 { fail WindowError { reason: "Invalid Wayland keycode" } }
-                let key = Native.xkb_symbol(w.xkb, code + 8)
                 let pressed = arg(event, 3)? == 1
+                if !w.key_state.note(code, pressed) || w.xkb == 0 { return .None }
+                let key = Native.xkb_symbol(w.xkb, code + 8)
                 let shift = Native.xkb_mod_active(w.xkb, c"Shift", 8) > 0
                 let ctrl = Native.xkb_mod_active(w.xkb, c"Control", 8) > 0
+                if pressed {
+                    w.input_serial = arg(event, 0)?
+                    w.last_key = .Some(PhysicalKey { code, key, shift, ctrl })
+                }
                 return .Some(.Key { key, pressed, shift, ctrl })
             }
         },
         4 => {
             if w.xkb != 0 {
-                let _ = Native.xkb_modifiers(w.xkb, arg(event, 1)?, arg(event, 2)?, arg(event, 3)?, 0, 0, arg(event, 4)?)
+                let changed = Native.xkb_modifiers(w.xkb, arg(event, 1)?, arg(event, 2)?, arg(event, 3)?, 0, 0, arg(event, 4)?)
+                if changed != 0 { w.key_state.cancel_repeat() }
             }
         },
+        5 => w.key_state.repeat_info(signed_word(arg(event, 0)?), signed_word(arg(event, 1)?)),
         _ => (),
     }
     .None
@@ -385,6 +413,7 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
         3 => {
             if w.pointer_active {
                 let pressed = arg(event, 3)? == 1
+                if pressed && w.pointer_surface == w.keyboard_surface { w.input_serial = arg(event, 0)? }
                 return .Some(.Button { x: w.cursor_x, y: w.cursor_y, button: arg(event, 2)?, pressed })
             }
         },
@@ -430,7 +459,7 @@ priv fn unmap(mut wire: Wire, mut surface: Surface) needs { Native, std.Unsafe }
 
 pub fn Window.hide(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
     if !w.main.visible() { return }
-    forget_focus(mut w, w.main.id)
+    forget_focus(mut w, w.main.id)?
     destroy_object(mut w.wire, w.decoration)?
     destroy_object(mut w.wire, w.toplevel)?
     destroy_object(mut w.wire, w.xdg_surface)?
@@ -463,6 +492,23 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         return .None
     } else if id == w.globals.registry {
         update_registry(mut w.globals, event)?
+        if event.opcode == 0 {
+            if w.ime.id == 0 { w.ime = ime_bind(mut w.wire, mut w.globals, w.seat)? }
+            if w.clipboard.manager == 0 { w.clipboard = clipboard_bind(mut w.wire, mut w.globals, w.seat)? }
+        }
+        if event.opcode == 1 && arg(event, 0)? == w.clipboard.global {
+            w.clipboard.global = 0
+            clipboard_cancel_paste(mut w.clipboard)
+        }
+        if event.opcode == 1 && arg(event, 0)? == w.ime.global {
+            let field = w.ime.field
+            let surface = w.ime.focused
+            ime_drop(mut w.ime, mut w.wire)?
+            if current_text(w, surface, field) {
+                w.panel_event = surface == w.panel.id
+                return .Some(.Ime(ImeUpdate { surface, field }))
+            }
+        }
         if event.opcode == 0 && w.layer == 0 {
             bind_layer(mut w)?
             if w.layer != 0 { return .Some(.Outputs) }
@@ -533,6 +579,8 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         if lost && (capabilities & 3) == 0 { return .Some(.InputLost) }
         if keyboard_lost { return .Some(.FocusLost) }
         if pointer_lost { return .Some(.PointerLeft) }
+    } else if id == w.ime.id {
+        return ime_input_event(mut w, event)?
     } else if id == w.keyboard {
         w.panel_event = w.panel.id != 0 && w.keyboard_surface == w.panel.id
         return keyboard_event(mut w, event)?
@@ -555,11 +603,23 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
 }
 
 pub fn Window.poll(mut w: Window, timeout_ms: i32) -> Option<Event>
-    needs { Native, std.Unsafe } fails { WindowError } {
+    needs { Native, std.Unsafe, std.os.Libc, std.sys.Process, std.sys.Clock } fails { WindowError } {
+    w.last_key = .None
     let timeout = std.num.max(0, timeout_ms)
+    if w.key_state.repeating.is_some() || w.clipboard.paste.is_some() || !w.clipboard.sends.is_empty() {
+        timeout = std.num.min(timeout, 15)
+    }
     loop {
-        let event = next_event(mut w.wire, timeout)? ?? return .None
-        if dispatch(mut w, event)? is .Some(input) { return .Some(input) }
+        let event = next_event(mut w.wire, timeout)? ?? {
+            w.panel_event = false
+            // A fragmented frame may contain a focus change. Finish it before
+            // delivering input from a previous focus.
+            if w.wire.head != w.wire.pending.len() { return .None }
+            return pending_input(mut w)
+        }
+        if !clipboard_event(mut w.clipboard, mut w.wire, event)? {
+            if dispatch(mut w, event)? is .Some(input) { return .Some(input) }
+        }
         // Once work has been received, return promptly if the queue drains.
         timeout = 0
     }

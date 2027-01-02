@@ -1,0 +1,226 @@
+namespace gui
+
+priv struct ImeBatch {
+    preedit: str = "",
+    commit: str = "",
+    before: u32 = 0,
+    after: u32 = 0,
+    begin: i32 = 0,
+    end: i32 = 0,
+}
+
+priv struct Surrounding {
+    text: str,
+    caret: u32,
+    anchor: u32,
+}
+
+priv struct Ime {
+    global: u32 = 0,
+    id: u32 = 0,
+    focused: u32 = 0,
+    field: u64 = 0,
+    commits: u32 = 0,
+    first_commit: u32 = 0,
+    preedit: bool = false,
+    from_ime: bool = false,
+    wait_serial: bool = false,
+    pending: ImeBatch = ImeBatch {},
+    known: Option<Surrounding> = .None,
+    rect: Option<Rect> = .None,
+}
+
+priv fn ime_bind(mut wire: Wire, mut globals: Globals, seat: u32) -> Ime
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let global = find_global(globals, "zwp_text_input_manager_v3", 1) ?? return Ime {}
+    let manager = bind_global(mut wire, mut globals, "zwp_text_input_manager_v3", 1, false)?
+    let id = object_id(mut wire)?
+    request(wire, manager, 1, [id, seat])?
+    request(wire, manager, 0, [])?
+    retire_id(mut wire, manager, false)
+    Ime { global, id }
+}
+
+priv fn ime_reset(mut ime: Ime) {
+    ime.field = 0
+    ime.pending = ImeBatch {}
+    ime.preedit = false
+    ime.from_ime = false
+    ime.wait_serial = false
+    ime.known = .None
+    ime.rect = .None
+}
+
+priv fn ime_commit(mut ime: Ime, wire: Wire)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    request(wire, ime.id, 7, [])?
+    ime.commits = if ime.commits == std.u32.MAX { 0u32 } else { ime.commits + 1 }
+}
+
+priv fn ime_blur(mut ime: Ime, wire: Wire)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if ime.id != 0 && ime.focused != 0 && ime.field != 0 {
+        request(wire, ime.id, 2, [])?
+        ime_commit(mut ime, wire)?
+    }
+    ime_reset(mut ime)
+}
+
+priv fn ime_drop(mut ime: Ime, mut wire: Wire)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if ime.id != 0 {
+        request(wire, ime.id, 0, [])?
+        retire_id(mut wire, ime.id, false)
+    }
+    ime = Ime {}
+}
+
+/// Use the full selection and a nearby UTF-8 slice, limited by the protocol.
+priv fn surrounding(text: str, caret: u64, anchor: u64) -> Option<Surrounding> {
+    if text.contains("\0") || caret > text.len() || anchor > text.len() ||
+        !text.is_char_boundary(caret) || !text.is_char_boundary(anchor) { return .None }
+    let first = std.num.min(caret, anchor)
+    let last = std.num.max(caret, anchor)
+    if last - first > 4000 { return .None }
+    let start = if text.len() <= 4000 { 0u64 }
+        else { first - std.num.min(first, (4000 - (last - first)) / 2) }
+    while !text.is_char_boundary(start) { start += 1 }
+    let end = std.text.floor_char_boundary(text, std.num.min(start + 4000, text.len()))
+    if end < last { return .None }
+    .Some(Surrounding { text: text[start..end].clone(), caret: (caret-start).to_u32(), anchor: (anchor-start).to_u32() })
+}
+
+priv fn same_surrounding(a: Option<Surrounding>, b: Option<Surrounding>) -> bool {
+    if a.is_none() { return b.is_none() }
+    let .Some(left) = a else { return false }
+    let .Some(right) = b else { return false }
+    left.text == right.text && left.caret == right.caret && left.anchor == right.anchor
+}
+
+priv fn rect_word(value: i32) -> u32 {
+    if value < 0 { (value.to_i64() + 4294967296).to_u32() } else { value.to_u32() }
+}
+
+priv fn ime_focus(mut ime: Ime, wire: Wire, surface: u32, field: u64,
+    text: str, caret: u64, anchor: u64, rect: Rect)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if ime.id == 0 { return }
+    if field == 0 || surface == 0 || ime.focused != surface {
+        ime_blur(mut ime, wire)?
+        return
+    }
+    let changed = field != ime.field
+    if !changed && ime.wait_serial { return }
+    if changed {
+        ime_blur(mut ime, wire)?
+        request(wire, ime.id, 1, [])?
+        ime.field = field
+        // Normal text input. A form validates its own typed value at confirmation.
+        request(wire, ime.id, 5, [0, 0])?
+    }
+    let around = surrounding(text, caret, anchor)
+    let text_changed = changed || !same_surrounding(around, ime.known)
+    if text_changed {
+        if !changed && !ime.from_ime {
+            // A keyboard edit or cursor movement invalidated the IME's
+            // earlier surrounding text independently of its last batch.
+            request(wire, ime.id, 4, [1])?
+        }
+        let body = std.bytes.Bytes.new()
+        if around is .Some(value) {
+            append_string(mut body, value.text)
+            body.push_u32_le(value.caret)
+            body.push_u32_le(value.anchor)
+        } else {
+            append_string(mut body, "")
+            body.push_u32_le(0)
+            body.push_u32_le(0)
+        }
+        wire_send(wire, ime.id, 3, body, .None)?
+    }
+    let rect_changed = if ime.rect is .Some(prior) { !same_rect(prior, rect) } else { true }
+    if rect_changed {
+        request(wire, ime.id, 6, [
+            rect_word(rect.x.to_i32()), rect_word(rect.y.to_i32()),
+            rect_word(std.num.max(rect.width, 1.0).to_i32()),
+            rect_word(std.num.max(rect.height, 1.0).to_i32()),
+        ])?
+    }
+    if changed || text_changed || rect_changed {
+        ime_commit(mut ime, wire)?
+        if changed { ime.first_commit = ime.commits }
+        ime.known = around
+        ime.rect = .Some(rect)
+    }
+    ime.from_ime = false
+}
+
+priv fn ime_composing(ime: Ime) -> bool {
+    ime.preedit || !ime.pending.preedit.is_empty() || !ime.pending.commit.is_empty()
+}
+
+priv fn ime_string(event: WireEvent) -> (str, u64) fails { WindowError } {
+    let size = arg(event, 0)?.to_u64()
+    if size == 0 { return ("", 1) } // nullable text
+    let next = 1 + (size + 3) / 4
+    if next * 4 > event.data.len() { fail WindowError { reason: "Truncated IME text" } }
+    (read_string(event, 0)?, next)
+}
+
+priv fn serial_at_least(serial: u32, first: u32) -> bool {
+    let difference = if serial >= first { (serial-first).to_u64() }
+        else { 4294967296u64 - (first-serial).to_u64() }
+    difference < 2147483648
+}
+
+priv fn ime_event(mut ime: Ime, event: WireEvent) -> Option<ImeUpdate> fails { WindowError } {
+    if ime.id == 0 || event.object != ime.id { return .None }
+    if event.opcode == 0 {
+        ime_reset(mut ime)
+        ime.focused = arg(event, 0)?
+    } else if event.opcode == 1 {
+        if ime.focused == arg(event, 0)? {
+            ime_reset(mut ime)
+            ime.focused = 0
+        }
+    } else if ime.field != 0 && ime.focused != 0 {
+        match event.opcode {
+            2 => {
+                let (text, next) = ime_string(event)?
+                ime.pending.preedit = text
+                ime.pending.begin = signed_word(arg(event, next)?)
+                ime.pending.end = signed_word(arg(event, next+1)?)
+            },
+            3 => {
+                let (text, _) = ime_string(event)?
+                ime.pending.commit = text
+            },
+            4 => {
+                ime.pending.before = arg(event, 0)?
+                ime.pending.after = arg(event, 1)?
+            },
+            5 => {
+                let pending = ime.pending.clone()
+                ime.pending = ImeBatch {}
+                let serial = arg(event, 0)?
+                // A stale batch from the previous enable must not reach the new field.
+                // Within one enable, earlier serials still carry legitimate editing data.
+                if !serial_at_least(serial, ime.first_commit) || !serial_at_least(ime.commits, serial) {
+                    return .None
+                }
+                // Older done events in the same enabled field still carry
+                // edits. Advertise new surrounding state after a matching
+                // serial as required by text-input-v3.
+                ime.wait_serial = serial != ime.commits
+                ime.from_ime = true
+                ime.preedit = !pending.preedit.is_empty()
+                return .Some(ImeUpdate {
+                    surface: ime.focused, field: ime.field, commit: pending.commit, preedit: pending.preedit,
+                    before: pending.before, after: pending.after, caret_begin: pending.begin, caret_end: pending.end,
+                })
+            },
+            _ => (),
+        }
+    }
+    .None
+}

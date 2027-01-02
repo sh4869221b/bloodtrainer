@@ -1,0 +1,40 @@
+namespace gui
+
+test "text editing selects a grapheme without moving the insertion point into its UTF-8 bytes" {
+    let edit = text_edit("Aか\u{3099}B")
+    assert edit.key(0xff51, TextModifiers {}) == .Handled
+    assert edit.key(0xff51, TextModifiers { shift: true }) == .Handled
+    assert edit.selected() == "か\u{3099}"
+    assert edit.key('c', TextModifiers { ctrl: true }) == .Copy
+    assert edit.key('v', TextModifiers { ctrl: true }) == .Paste
+    edit.replace_selection("海")
+    assert edit.text == "A海B" && edit.caret == 4 && edit.anchor == 4
+    assert edit.key(0xff08, TextModifiers {}) == .Handled
+    assert edit.text == "AB"
+    assert edit.key('A', TextModifiers { shift: true, ctrl: true }) == .Handled
+    assert edit.selected() == "AB"
+    assert edit.key(0x01003042, TextModifiers {}) == .Handled
+    assert edit.text == "あ" && edit.caret == 3
+    assert edit.key(0xff0d, TextModifiers {}) == .Unhandled
+}
+
+test "IME preedit is visible without touching the committed text and Enter cannot submit it" {
+    let edit = text_edit("港")
+    let composing = ImeUpdate { surface: 10, field: 20, preedit: "みなと", caret_begin: 3, caret_end: 3 }
+    assert edit.apply_ime(composing)
+    assert edit.text == "港" && edit.display().contains("み▏なと")
+    assert edit.key(0xff0d, TextModifiers {}) == .Handled
+    assert edit.key(0xff51, TextModifiers {}) == .Handled && edit.caret == 3
+    assert edit.apply_ime(ImeUpdate { surface: 10, field: 20, commit: "湾", before: 3 })
+    assert edit.text == "湾" && edit.preedit.is_empty()
+    let invalid = ImeUpdate { surface: 10, field: 20, commit: "別", before: 1 }
+    assert !edit.apply_ime(invalid) && edit.text == "湾"
+    assert edit.apply_ime(composing)
+    edit.cancel_preedit()
+    assert edit.text == "湾" && edit.preedit.is_empty()
+    assert edit.key('a', TextModifiers { ctrl: true }) == .Handled
+    assert edit.apply_ime(composing)
+    assert edit.text.is_empty() && edit.preedit == "みなと"
+    assert edit.apply_ime(ImeUpdate { surface: 10, field: 20, commit: "港" })
+    assert edit.text == "港" && edit.preedit.is_empty()
+}

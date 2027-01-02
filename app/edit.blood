@@ -1,7 +1,9 @@
 namespace bloodtrainer
 
 priv struct Editor {
-    text: str = "",
+    number: gui.TextEdit = gui.TextEdit {},
+    editing: bool = false,
+    paste_basis: Option<gui.TextEdit> = .None,
     choice: Option<u64> = .None,
     basis: Option<core.Reading> = .None,
 }
@@ -37,19 +39,14 @@ priv fn edit_action(mut editor: Editor, control: core.Control, key: u32)
         .Display => (),
         .Number(number) | .Slider(number) => {
             if key == 0xff51 || key == 0xff53 {
-                if editor.text.is_empty() { return .Some(.Step(key == 0xff53)) }
+                if !editor.editing { return .Some(.Step(key == 0xff53)) }
             } else if confirm {
-                if editor.text.is_empty() { fail core.InvalidNumber { message: "値を入力してください" } }
-                return .Some(.Set(number.parse_input(editor.text)?))
-            } else if key == 0xff08 {
-                if !editor.text.is_empty() { editor.text = editor.text[0..editor.text.len()-1].clone() }
-            } else if (key >= '0' && key <= '9') || key == '-' || key == '.' || key == '+' || key == 'e' || key == 'E' {
-                editor.text.push(std.text.from_scalar(key))
-            } else if key >= 0xffb0 && key <= 0xffb9 {
-                editor.text.push(std.text.from_scalar('0' + (key - 0xffb0)))
+                if !editor.editing { editor.editing = true; return .None }
+                if editor.number.text.is_empty() { fail core.InvalidNumber { message: "値を入力してください" } }
+                return .Some(.Set(number.parse_input(editor.number.text)?))
             }
         },
-        .Toggle { .. } => if confirm { return .Some(.Toggle) },
+        .Toggle { .. } => if confirm || key == 0x20 { return .Some(.Toggle) },
         .Button(_) | .Freeze(_) => if confirm { return .Some(.Apply) },
         .Select(options) => {
             if key == 0xff51 || key == 0xff53 {
@@ -91,7 +88,7 @@ priv fn input_change(mut view: Desktop, def: core.Definition, key: u32) {
             .Stopped => "停止中です",
             .Disabled => "現在はこの操作を実行できません",
         }
-    } else if !view.editor.text.is_empty() || view.editor.choice.is_some() {
+    } else if view.editor.editing || view.editor.choice.is_some() {
         view.editor.basis = row.reading.clone()
     } else {
         view.editor.basis = .None
@@ -127,7 +124,7 @@ priv fn instruction(view: Desktop, def: core.Definition) -> str {
     if row.access == .ReadOnly { return "読み取り専用" }
     match item.control {
         .Number(n) | .Slider(n) => {
-            let value = if view.editor.text.is_empty() { "数値を入力" } else { view.editor.text.clone() }
+            let value = if view.editor.editing { visible_form_edit(view.editor.number, 200.0).display() } else { "数値を入力" }
             let hint = if row.access == .Writable { hold_hint(n, row.hold.is_some()) } else { "" }
             if row.hold.is_some() { return "$value    $hint" }
             "$value    Enter  確定   ← →  増減   ${n.limits.min.display()} ～ ${n.limits.max.display()}   $hint"

@@ -1,0 +1,93 @@
+namespace bloodtrainer
+
+priv fn input_fixture() -> Inspector {
+    let target = core.InspectTarget {
+        name: "Harbor Relay", game: core.RunningGame {
+            pid: 12, start_ticks: "20", executable: "/games/HarborRelay.exe",
+            launch_order: "game_first", route: "manual_runtime", proton_version: .None,
+            runtime_version: .None, runtime_app_id: .None,
+        },
+        build: .Some("1.0.0.0"),
+        fields: core.BuildFields { local_id: .Some("harbor-relay"), executable: "HarborRelay.exe", builds: [] },
+    }
+    Inspector {
+        visible: true, subject: .Some(target.clone()),
+        layout: .Some(core.InspectLayout { target, base: 0x140000000, areas: [] }),
+    }
+}
+
+test "IME composition belongs to the route field and cannot become Enter or carry over to the next field" {
+    let ui = input_fixture()
+    let input = FormInput {}
+    ui.routes.mode = .Form
+    let .Some(first) = form_field(ui, mut input, 840.0, 580.0) else { assert false; return }
+    assert first.ime
+    let composing = gui.ImeUpdate { surface: 2, field: first.id, preedit: "にもつ", caret_begin: 6, caret_end: 6 }
+    assert form_ime(mut ui, mut input, composing)
+    assert ui.routes.form.meaning.is_empty()
+    assert route_field_display(ui.routes.form, .Meaning, "", 380.0).contains("にも▏つ")
+    assert form_key(mut ui, mut input, 0xff0d, gui.TextModifiers {}) == .Handled
+    assert form_key(mut ui, mut input, 0xffc9, gui.TextModifiers {}) == .Unhandled
+    assert form_ime(mut ui, mut input, gui.ImeUpdate { surface: 2, field: first.id, commit: "荷物" })
+    assert ui.routes.form.meaning == "荷物"
+    assert form_key(mut ui, mut input, 0xff09, gui.TextModifiers {}) == .Unhandled
+    route_form_key(mut ui.routes.form, 0xff09, false)
+    let .Some(second) = form_field(ui, mut input, 840.0, 580.0) else { assert false; return }
+    assert second.id != first.id && second.ime && ui.routes.form.focus == .Action
+    assert !form_ime(mut ui, mut input, composing)
+    assert ui.routes.form.action.is_empty()
+    assert form_ime(mut ui, mut input, gui.ImeUpdate { surface: 2, field: second.id, commit: "購入" })
+    form_cancel(mut ui, mut input)
+    assert !form_ime(mut ui, mut input, gui.ImeUpdate { surface: 2, field: second.id, commit: "追加" })
+    assert ui.routes.form.meaning == "荷物" && ui.routes.form.action == "購入"
+}
+
+test "numeric search editing selects, pastes and cuts only its current field and rejects stale clipboard completion" {
+    let ui = input_fixture()
+    let input = FormInput {}
+    ui.form = SearchForm { mode: .Between, focus: .Value, value: "100", caret: 3, upper: "200" }
+    let .Some(first) = form_field(ui, mut input, 840.0, 580.0) else { assert false; return }
+    assert !first.ime
+    assert !form_ime(mut ui, mut input, gui.ImeUpdate { surface: 2, field: first.id, commit: "変更" })
+    let ctrl = gui.TextModifiers { ctrl: true }
+    assert form_key(mut ui, mut input, 'a', ctrl) == .Handled
+    assert form_key(mut ui, mut input, 'c', ctrl) == .Copy
+    assert search_editor(ui.form).selected() == "100"
+    assert form_key(mut ui, mut input, 'v', ctrl) == .Paste
+    assert form_insert(mut ui, mut input, first.id, "123")
+    assert ui.form.value == "123"
+    assert form_key(mut ui, mut input, 'v', ctrl) == .Paste
+    assert form_key(mut ui, mut input, 0xff51, gui.TextModifiers {}) == .Handled
+    assert !form_insert(mut ui, mut input, first.id, "44") && ui.form.value == "123"
+    assert form_key(mut ui, mut input, 'v', ctrl) == .Paste
+    assert !form_insert(mut ui, mut input, first.id, "日本語") && ui.form.value == "123"
+    assert form_key(mut ui, mut input, 'a', ctrl) == .Handled
+    assert form_key(mut ui, mut input, 'x', ctrl) == .Cut
+    form_cut(mut ui, mut input, first.id)
+    assert ui.form.value.is_empty()
+    assert form_key(mut ui, mut input, 'v', ctrl) == .Paste
+    assert ui.form.key(0xff09, false, 2)
+    let .Some(second) = form_field(ui, mut input, 840.0, 580.0) else { assert false; return }
+    assert second.id != first.id && ui.form.upper == "200"
+    assert !form_insert(mut ui, mut input, first.id, "999")
+    assert ui.form.upper == "200"
+}
+
+test "the saved observation name supports Japanese input and remains the selected sample" {
+    let ui = input_fixture()
+    let input = FormInput {}
+    ui.watching = true
+    ui.saving = .Some(core.ObservationPoint { item: "", kind: .I32, value: .Missing, time: "12:00" })
+    let .Some(field) = form_field(ui, mut input, 840.0, 580.0) else { assert false; return }
+    assert field.ime
+    assert form_ime(mut ui, mut input, gui.ImeUpdate { surface: 2, field: field.id, commit: "所持金" })
+    let .Some(saved) = ui.saving else { assert false; return }
+    assert saved.item == "所持金" && saved.time == "12:00"
+    assert form_key(mut ui, mut input, 'a', gui.TextModifiers { ctrl: true }) == .Handled
+    let .Some(edit) = save_editor(ui, input) else { assert false; return }
+    assert edit.selected() == "所持金"
+    assert form_key(mut ui, mut input, 'v', gui.TextModifiers { ctrl: true }) == .Paste
+    assert form_insert(mut ui, mut input, field.id, "残高")
+    let .Some(next) = ui.saving else { assert false; return }
+    assert next.item == "残高" && next.time == "12:00"
+}
