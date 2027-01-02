@@ -6,6 +6,7 @@ priv enum InspectJob {
     Start(core.SearchRequest),
     More,
     Page(u64),
+    Monitor(core.WatchAction),
     Poll,
     Cancel,
     Close,
@@ -18,6 +19,7 @@ priv enum InspectUpdate {
     Connected(core.InspectLayout),
     Scan(core.SearchStep),
     Page(core.SearchPage),
+    Watches(core.WatchList),
     Alive,
     Stopped,
     Failed(str),
@@ -48,6 +50,13 @@ priv fn inspect_step(mut job: core.Inspection, library: core.Library, command: I
         },
         .More => (),
         .Page(offset) => return .Page(job.page(offset, 32)),
+        .Monitor(action) => {
+            let watched = job.watch(library, action) catch {
+                core.GameError { reason, .. } => return .Gone(reason),
+                core.InvalidNumber { message } => return .Failed(message),
+            }
+            return .Watches(watched)
+        },
         .Poll => {
             job.check(library) catch { e => return .Gone(e.reason) }
             return .Alive

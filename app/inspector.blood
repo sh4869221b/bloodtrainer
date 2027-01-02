@@ -19,6 +19,16 @@ priv struct Inspector {
     page: core.SearchPage = core.SearchPage {},
     cursor: u64 = 0,
     message: str = "",
+    watches: core.WatchList = core.WatchList {},
+    watch_cursor: u64 = 0,
+    watching: bool = false,
+    next_watch: u64 = 0,
+    project: str = "",
+    source: Option<core.ObservationSource> = .None,
+    saving: Option<core.ObservationPoint> = .None,
+    archive: Archive = Archive {},
+    browsing: bool = false,
+    archive_only: bool = false,
 }
 
 priv fn inspect_argument(args: Vec<str>) -> Option<core.GameTarget> fails { OwnerError } {
@@ -40,8 +50,9 @@ priv fn close_inspector(mut view: Desktop, gate: core.TransferGate, reason: str)
     let standalone = view.probe.standalone.clone()
     let pending = view.probe.waiting
     let active = pending || view.probe.layout.is_some()
+    let project = view.probe.project.clone()
     view.probe = Inspector {
-        visible: standalone.is_some(), standalone, waiting: pending,
+        visible: standalone.is_some(), standalone, waiting: pending, project,
         next: if active { .Some(.Close) } else { .None }, message: reason.clone(),
     }
 }
@@ -65,6 +76,10 @@ priv fn run_inspector(mut view: Desktop, engine: Engine, now: u64) {
     let ui = std.mem.replace(mut view.probe.next, .None)
     let request = if ui is .Some(command) { command.clone() }
         else if view.paused || view.session.review.phase != .Idle { return }
+        else if !view.probe.watches.paused && !view.probe.watches.rows.is_empty() && now >= view.probe.next_watch {
+            view.probe.next_watch = now + 200000000
+            InspectJob.Monitor(.Refresh)
+        }
         else if view.probe.scanning { InspectJob.More }
         else if now < view.probe.polling { return }
         else if view.probe.layout.is_some() { InspectJob.Poll }
@@ -98,6 +113,9 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
             view.probe.message = ""
         },
         .Connected(layout) => {
+            if !view.probe.project.is_empty() {
+                view.probe.source = .Some(core.observation_source(observation_context(layout.target, view.probe.project)))
+            }
             view.probe.layout = .Some(layout)
             view.probe.message = "読み取り専用で接続しました"
         },
@@ -123,6 +141,16 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
         .Page(page) => {
             view.probe.cursor = page.first
             view.probe.page = page
+        },
+        .Watches(list) => {
+            if list.rows.len() > view.probe.watches.rows.len() {
+                view.probe.watch_cursor = list.rows.len() - 1
+                view.probe.watching = true
+                view.probe.message = "監視に追加しました"
+            } else if view.probe.watch_cursor >= list.rows.len() {
+                view.probe.watch_cursor = if list.rows.is_empty() { 0 } else { list.rows.len() - 1 }
+            }
+            view.probe.watches = list
         },
         .Failed(message) => {
             view.probe.scanning = false
@@ -191,6 +219,12 @@ priv fn search_key(mut ui: Inspector, key: u32, shift: bool, gate: core.Transfer
         ui.scanning = true
         ui.progress = core.ScanProgress {}
         ui.message = ""
+    } else if key == 'm' {
+        if ui.page.hits.is_empty() { ui.message = "監視する候補がありません"; return }
+        ui.next = .Some(.Monitor(.Add(ui.cursor)))
+    } else if key == 'w' {
+        ui.watching = true
+        ui.message = ""
     } else if key == 'n' {
         ui.form.refining(false)
         ui.message = "次は新規検索です。完了まで前回の結果を保持します"
@@ -202,10 +236,28 @@ priv fn search_key(mut ui: Inspector, key: u32, shift: bool, gate: core.Transfer
     }
 }
 
-priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, now: u64) {
+priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, now: u64, data: str)
+    needs { std.sys.Fs } {
     view.redraw = true
     if key == 0xffc9 { halt(mut view, engine.gate, now, "全停止しました"); return }
+    if view.probe.saving.is_some() { save_key(mut view.probe, data, key); return }
     if key == 'u' { view.session.release(engine.gate, .None, now); return }
+    if view.probe.browsing {
+        let project = view.probe.project.clone()
+        if archive_key(mut view.probe.archive, data, project, key) {
+            view.probe.browsing = false
+            if view.probe.archive_only { view.closing = true }
+        }
+        return
+    }
+    if key == 0xffc3 && !view.probe.scanning {
+        show_archive(mut view.probe, data)
+        return
+    }
+    if view.probe.watching && (key != 'i' || view.probe.standalone.is_some()) {
+        watch_key(mut view.probe, key)
+        return
+    }
     if key == 'r' && view.paused {
         view.paused = false
         view.probe.polling = 0

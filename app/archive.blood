@@ -1,0 +1,211 @@
+namespace bloodtrainer
+
+priv struct Archive {
+    rows: Vec<core.SavedObservation> = [],
+    cursor: u64 = 0,
+    basis: Option<i64> = .None,
+    deleting: Option<i64> = .None,
+    project: str = "",
+    notice: str = "",
+    load_error: bool = false,
+}
+
+priv fn archive_row(state: Archive, id: i64) -> Option<core.SavedObservation> {
+    for row in state.rows {
+        if row.id == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn archive_selected(state: Archive) -> Option<core.SavedObservation> {
+    if state.cursor >= state.rows.len() { .None }
+    else { .Some(state.rows[state.cursor].clone()) }
+}
+
+priv fn reload_archive(mut state: Archive, data: str, project: str)
+    needs { std.sys.Fs } {
+    if state.project != project { state = Archive { project: project.clone() } }
+    let selected: Option<i64> = if archive_selected(state) is .Some(row) { .Some(row.id) } else { .None }
+    state.deleting = .None
+    state.load_error = false
+    state.rows = core.saved_observations(data, project) catch { e => {
+        state.rows.clear()
+        state.cursor = 0
+        state.basis = .None
+        state.load_error = true
+        state.notice = "保存した観測の取得に失敗しました  ${e.message}"
+        return
+    } }
+    if state.rows.is_empty() { state.cursor = 0 }
+    else {
+        state.cursor = std.num.min(state.cursor, state.rows.len() - 1)
+        if selected is .Some(id) {
+            for i in 0..state.rows.len() {
+                if state.rows[i].id == id { state.cursor = i; break }
+            }
+        }
+    }
+    if state.basis is .Some(id) && archive_row(state, id).is_none() { state.basis = .None }
+}
+
+priv fn open_archive(mut state: Archive, data: str, project: str) needs { std.sys.Fs } {
+    state = Archive { project: project.clone() }
+    reload_archive(mut state, data, project)
+}
+
+priv fn confirm_archive_delete(mut state: Archive, data: str, project: str) needs { std.sys.Fs } {
+    let id = state.deleting ?? return
+    state.deleting = .None
+    if state.project != project || archive_row(state, id).is_none() {
+        state.notice = "削除する観測を再読込してください"
+        return
+    }
+    let deleted = core.delete_saved_observation(data, project, id) catch { e => {
+        state.notice = "観測の削除に失敗しました  ${e.message}"
+        return
+    } }
+    reload_archive(mut state, data, project)
+    if !state.load_error {
+        state.notice = if deleted { "観測 #$id を削除しました" } else { "観測 #$id はすでに削除されています" }
+    }
+}
+
+/// True requests exiting the read-only archive. A pending deletion absorbs
+/// Escape to cancel it instead. Emergency stop is handled by the caller.
+priv fn archive_key(mut state: Archive, data: str, project: str, key: u32) -> bool needs { std.sys.Fs } {
+    if state.deleting.is_some() {
+        if key == 0xff1b {
+            state.deleting = .None
+            state.notice = "削除を取り消しました"
+        } else if key == 0xff0d || key == 0xff8d {
+            confirm_archive_delete(mut state, data, project)
+        }
+        return false
+    }
+    if key == 0xff1b { return true }
+    if key == 'r' {
+        state.notice.clear()
+        reload_archive(mut state, data, project)
+        return false
+    }
+    if state.rows.is_empty() || state.load_error { return false }
+    if key == 0xff52 {
+        if state.cursor != 0 { state.cursor -= 1 }
+    } else if key == 0xff54 {
+        if state.cursor + 1 < state.rows.len() { state.cursor += 1 }
+    } else if key == 0xff55 {
+        state.cursor = state.cursor - std.num.min(state.cursor, 8u64)
+    } else if key == 0xff56 {
+        state.cursor = std.num.min(state.cursor + 8, state.rows.len() - 1)
+    } else if key == 'c' {
+        let id = state.rows[state.cursor].id
+        state.basis = if state.basis == .Some(id) { .None } else { .Some(id) }
+    } else if key == 'd' {
+        state.deleting = .Some(state.rows[state.cursor].id)
+    }
+    false
+}
+
+priv fn archive_observation_text(v: core.Observation) -> str {
+    match v {
+        .Ok(_) => "取得済み    ${observation_text(v)}",
+        .Missing => "欠測",
+        .Nonfinite(_) => "非有限    ${observation_text(v)}",
+    }
+}
+
+priv fn archive_detail(c: gui.Canvas, name: str, value: str, x: f64, y: f64, width: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.text(x, y, name, 12.0, 0.67, 0.73, 0.81)?
+    c.clip(gui.Rect { x: x + 90.0, y: y - 17.0, width: std.num.max(0.0, width - 90.0), height: 21.0 })
+    defer c.unclip()
+    c.text(x + 90.0, y, value, 14.0, 0.92, 0.94, 0.97)?
+}
+
+priv fn archive_compare_text(state: Archive, current: core.SavedObservation) -> str {
+    let id = state.basis ?? return "C で比較元を指定"
+    let previous = archive_row(state, id) ?? return "比較元は削除されています"
+    let delta = core.compare_saved(previous, current) catch { e => return "#$id   ${e.message}" }
+    "#$id  ${previous.point.item}  ${observation_text(previous.point.value)}    差分  ${difference_text(delta)}"
+}
+
+priv fn paint_archive(c: gui.Canvas, state: Archive, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.text(30.0, 99.0, "保存した観測", 24.0, 0.98, 0.98, 1.0)?
+    c.text(width - 156.0, 98.0, "閲覧専用   ${state.rows.len()} 件", 14.0, 0.58, 0.87, 0.81)?
+    let project_clip = gui.Rect { x: 30.0, y: 107.0, width: width - 60.0, height: 21.0 }
+    c.clip(project_clip)
+    c.text(30.0, 122.0, state.project, 12.0, 0.67, 0.73, 0.80)?
+    c.unclip()
+
+    let selected = archive_selected(state)
+    if selected is .Some(row) {
+        // At small window sizes, keep the details available even when only
+        // keyboard navigation fits. Larger windows show the nearby rows.
+        let detail_y = std.num.max(128.0, height - 226.0)
+        let available_list = detail_y - 160.0
+        let count = if available_list >= 34.0 { (available_list / 34.0).to_u64() } else { 0u64 }
+        if count > 0 {
+            c.fill(28.0, 133.0, width - 56.0, 27.0, 0.16, 0.18, 0.22)
+            c.text(42.0, 151.0, "項目", 12.0, 0.69, 0.74, 0.81)?
+            c.text(width * 0.39, 151.0, "型 / 値・取得状態", 12.0, 0.69, 0.74, 0.81)?
+            c.text(width * 0.70, 151.0, "取得時刻", 12.0, 0.69, 0.74, 0.81)?
+            let start = if state.cursor >= count { state.cursor + 1 - count } else { 0u64 }
+            for i in start..std.num.min(start + count, state.rows.len()) {
+                let entry = state.rows[i]
+                let y = 160.0 + (i - start).to_f64() * 34.0
+                if i == state.cursor {
+                    c.fill(28.0, y, width - 56.0, 33.0, 0.18, 0.20, 0.25)
+                    c.fill(28.0, y, 3.0, 33.0, 1.0, 0.36, 0.32)
+                }
+                let marker = if state.basis == .Some(entry.id) { "● " } else { "" }
+                c.clip(gui.Rect { x: 42.0, y, width: width * 0.39 - 52.0, height: 34.0 })
+                c.text(42.0, y + 23.0, "$marker#${entry.id}  ${entry.point.item}", 13.0, 0.94, 0.95, 0.98)?
+                c.unclip()
+                c.clip(gui.Rect { x: width * 0.39, y, width: width * 0.31 - 8.0, height: 34.0 })
+                c.text(width * 0.39, y + 23.0, "${type_label(entry.point.kind)}   ${observation_text(entry.point.value)}",
+                    13.0, 0.90, 0.93, 0.97)?
+                c.unclip()
+                c.clip(gui.Rect { x: width * 0.70, y, width: width * 0.30 - 34.0, height: 34.0 })
+                c.text(width * 0.70, y + 23.0, entry.point.time, 12.0, 0.67, 0.74, 0.82)?
+                c.unclip()
+                c.fill(28.0, y + 33.0, width - 56.0, 1.0, 0.18, 0.21, 0.25)
+            }
+        }
+        let y = detail_y
+        let detail_height = height - y - 64.0
+        let pitch = detail_height / 8.0
+        c.fill(28.0, y, width - 56.0, detail_height, 0.15, 0.17, 0.21)
+        let x = 40.0
+        let detail_width = width - 80.0
+        archive_detail(c, "観測 ${state.cursor + 1}/${state.rows.len()}", "#${row.id}    ${row.point.item}", x, y + pitch - 3.0, detail_width)?
+        archive_detail(c, "ゲーム", row.context.game_name, x, y + 2.0 * pitch - 3.0, detail_width)?
+        archive_detail(c, "ゲーム ID", row.context.game_id, x, y + 3.0 * pitch - 3.0, detail_width)?
+        archive_detail(c, "ビルド", row.context.build, x, y + 4.0 * pitch - 3.0, detail_width)?
+        let shared = if row.shared { "共有中" } else { "未共有" }
+        archive_detail(c, "元セッション", "#${row.source_session}      $shared", x, y + 5.0 * pitch - 3.0, detail_width)?
+        archive_detail(c, "取得時刻", row.point.time, x, y + 6.0 * pitch - 3.0, detail_width)?
+        archive_detail(c, "型・状態", "${type_label(row.point.kind)}    ${archive_observation_text(row.point.value)}", x, y + 7.0 * pitch - 3.0, detail_width)?
+        archive_detail(c, "比較元 → 差分", archive_compare_text(state, row), x, y + 8.0 * pitch - 3.0, detail_width)?
+        if state.deleting is .Some(id) {
+            let deleting = archive_row(state, id) ?? return
+            let shared = if deleting.shared { "（共有も解除）" } else { "" }
+            c.fill(28.0, height - 57.0, width - 56.0, 31.0, 0.35, 0.18, 0.16)
+            c.clip(gui.Rect { x: 34.0, y: height - 57.0, width: width - 68.0, height: 31.0 })
+            c.text(39.0, height - 36.0, "#$id  ${deleting.point.item} を削除しますか？ $shared",
+                14.0, 1.0, 0.81, 0.74)?
+            c.unclip()
+            c.text(30.0, height - 9.0, "Enter  削除確定     Esc  取消", 13.0, 0.94, 0.88, 0.82)?
+            return
+        }
+    } else {
+        let text = if state.load_error { "保存した観測を取得できません" } else { "保存した観測はありません" }
+        c.text(30.0, 177.0, text, 18.0, 0.87, 0.90, 0.94)?
+    }
+    if !state.notice.is_empty() {
+        c.clip(gui.Rect { x: 30.0, y: height - 54.0, width: width - 60.0, height: 22.0 })
+        c.text(30.0, height - 36.0, state.notice, 13.0, 1.0, 0.76, 0.62)?
+        c.unclip()
+    }
+    c.text(30.0, height - 9.0, "↑ ↓  選択     C  比較元     D  削除     R  再読込     Esc  戻る", 13.0, 0.75, 0.80, 0.87)?
+}

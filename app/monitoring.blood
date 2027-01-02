@@ -1,0 +1,73 @@
+namespace bloodtrainer
+
+priv fn observation_context(target: core.InspectTarget, project: str) -> core.ObservationContext {
+    let game_id = if target.fields.steam_app_id is .Some(id) { "steam:$id" }
+        else { "local:${target.fields.local_id ?? ""}" }
+    core.ObservationContext {
+        project: project.clone(), game_id, game_name: target.name.clone(), build: target.build.clone() ?? "未確認",
+    }
+}
+
+priv fn show_archive(mut ui: Inspector, data: str) needs { std.sys.Fs } {
+    if ui.project.is_empty() { ui.message = "起動時に --project で保存先を指定してください"; return }
+    open_archive(mut ui.archive, data, ui.project)
+    ui.browsing = true
+}
+
+priv fn watch_key(mut ui: Inspector, key: u32) {
+    if key == 'w' || key == 0xff1b { ui.watching = false; ui.message = ""; return }
+    if ui.next.is_some() { return }
+    let count = ui.watches.rows.len()
+    if count == 0 { return }
+    if key == 0xff52 && ui.watch_cursor > 0 { ui.watch_cursor -= 1 }
+    if key == 0xff54 && ui.watch_cursor + 1 < count { ui.watch_cursor += 1 }
+    let index = ui.watch_cursor
+    ui.message = ""
+    if key == 'p' { ui.next = .Some(.Monitor(.Pause)) }
+    if key == 'h' { ui.next = .Some(.Monitor(.Clear(index))) }
+    if key == 0xffff { ui.next = .Some(.Monitor(.Remove(index))) }
+    if key == 's' {
+        if ui.source.is_none() {
+            ui.message = "起動時に --project で保存先を指定してください"
+            return
+        }
+        let row = ui.watches.rows[index]
+        ui.saving = .Some(core.ObservationPoint {
+            item: "", kind: row.kind, value: row.current, time: row.time.clone(),
+        })
+    }
+}
+
+// Pin the chosen sample while the author enters a name. Later observations
+// must not silently change what an Enter key saves.
+priv fn save_key(mut ui: Inspector, data: str, key: u32) needs { std.sys.Fs } {
+    let .Some(point) = std.mem.replace(mut ui.saving, .None) else { return }
+    if key == 0xff1b { ui.message = ""; return }
+    if key == 0xff0d || key == 0xff8d {
+        if point.item.trim().is_empty() { ui.message = "項目名を入力してください" }
+        else if std.mem.replace(mut ui.source, .None) is .Some(source) {
+            let saved = try core.save_observation(data, mut source, point)
+            ui.source = .Some(source)
+            match saved {
+                .Ok(row) => { ui.message = "観測を保存しました   #${row.id}   F6 で閲覧"; return },
+                .Err(e) => ui.message = e.message,
+            }
+        }
+    } else if key == 0xff08 && !point.item.is_empty() {
+        let until = std.text.floor_char_boundary(point.item, point.item.len() - 1)
+        point.item = point.item[0..until].clone()
+    } else if key >= 32 && key <= 126 && point.item.len() < 96 {
+        point.item.push(std.text.from_scalar(key))
+    }
+    ui.saving = .Some(point)
+}
+
+priv fn paint_save(c: gui.Canvas, point: core.ObservationPoint, message: str, width: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.text(28.0, 174.0, "選択した観測を保存", 20.0, 0.94, 0.95, 0.98)?
+    c.text(28.0, 218.0, "${point.time}      ${type_label(point.kind)}     ${observation_text(point.value)}", 15.0, 0.58, 0.92, 0.79)?
+    search_form_field(c, gui.Rect { x: 28.0, y: 250.0, width: width - 56.0, height: 36.0 },
+        "項目名", "${point.item}▏", true, true)?
+    c.text(28.0, 323.0, "Enter  この観測を保存     Esc  取消      実行時の位置は保存されません", 14.0, 0.83, 0.86, 0.90)?
+    c.text(28.0, 361.0, message, 14.0, 1.0, 0.75, 0.62)?
+}

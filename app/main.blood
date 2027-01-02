@@ -1,6 +1,6 @@
 namespace bloodtrainer
 
-priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer inspect (--local LOCAL_ID | --steam APP_ID FILE.exe)\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
+priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer inspect (--local LOCAL_ID | --steam APP_ID FILE.exe) [--project DIR]\nbloodtrainer inspect --project DIR\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
 
 @derive(std.Json)
 priv struct Response<T> {

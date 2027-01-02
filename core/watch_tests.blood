@@ -1,0 +1,28 @@
+namespace core
+
+test "overlapping Trainer actions mark only the affected samples and never turn a missing value into zero" {
+    let marks = Marks {}
+    let changed = ScanRange { start: 20, length: 4 }
+    mark_range(mut marks, changed, .Uncertain)
+    assert marked(marks, 18, .I16) == .Clear && marked(marks, 19, .I16) == .Uncertain
+    mark_range(mut marks, changed, .Changed)
+    assert marked(marks, 22, .I32) == .Changed && marked(marks, 24, .I32) == .Clear
+    let row = Watch { address: 20, kind: .I32, pending: .Changed }
+    append_sample(mut row, .Ok(integer_value(.I32, "10")?), "12:00:00")
+    append_sample(mut row, .Missing, "12:00:01")
+    assert row.impact == .Clear && row.history[0].impact == .Changed
+    assert row.history[1].value == .Missing && difference(row.previous, row.current)? is .Missing
+}
+
+test "held range count excludes adjacent values and vanishes on release" {
+    let items = [hold_item()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    s.items[0].access = .Writable
+    assert s.begin_hold(gate, items, 0, .Current, 30) == .Accepted
+    let chosen = ScanRange { start: 81, length: 8 }
+    assert s.holds_in([chosen]) == 1
+    assert s.holds_in([ScanRange { start: 84, length: 10 }]) == 0
+    s.release(gate, .None, 31)
+    assert s.holds_in([chosen]) == 0
+}
