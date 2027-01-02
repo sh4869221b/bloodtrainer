@@ -28,8 +28,9 @@ pub fn Selection.matches(selection: Selection, game: RunningGame, build: str, tr
         selection.definition == trainer.id && selection.version == trainer.version
 }
 
-@derive(Copy)
 pub struct LiveItem {
+    pub reading: Option<Reading> = .None,
+    priv denied: bool = false,
     pub access: Connection = .ReadOnly,
     pub watch: bool = false,
     pub hold: Option<Scalar> = .None,
@@ -65,6 +66,10 @@ pub struct Session {
     pub selected: Option<Selection> = .None,
     pub items: Vec<LiveItem> = [],
     pub stopping: Stopping = .Ready,
+    pub consent: Option<Consent> = .None,
+    pub time: str = "",
+    priv measured: u64 = 0,
+    priv next_read: u64 = 0,
     pub active: Option<Work> = .None,
     priv pending: Vec<Work> = [],
     priv next: u64 = 1,
@@ -75,15 +80,11 @@ pub struct Session {
 
 pub fn session() -> Session { Session {} }
 
-pub fn Session.attach(mut s: Session, move selection: Selection, move items: Vec<LiveItem>) -> bool {
-    if s.active.is_some() || s.selected.is_some() || items.is_empty() { return false }
+pub fn Session.attach(mut s: Session, move selection: Selection, features: [Feature]) -> bool {
+    if s.active.is_some() || s.selected.is_some() || features.is_empty() { return false }
     s.selected = .Some(selection)
-    s.items = items
-    s.connection = .ReadOnly
-    for item in s.items {
-        if item.access == .Unverified { s.connection = .Unverified }
-        if item.access == .Writable { s.connection = .Writable; break }
-    }
+    s.items = [LiveItem {} for _ in features]
+    s.connection = .Waiting
     true
 }
 
@@ -98,10 +99,10 @@ priv fn collides(work: Work, item: u64, kind: WorkKind) -> bool {
 }
 
 pub fn Session.submit(mut s: Session, item: u64, kind: WorkKind) -> Admission {
-    if s.selected.is_none() || s.stopping != .Ready { return .Stopped }
+    if s.selected.is_none() || s.stopping != .Ready || s.consent.is_none() { return .Stopped }
     if item >= s.items.len() { return .Disabled }
     let row = s.items[item]
-    if changes(kind) && (row.uncertain || !(row.access is .Writable | .Unverified) ||
+    if changes(kind) && (s.consent != .Some(.Change) || row.uncertain || !(row.access is .Writable | .Unverified) ||
         (kind == .Freeze && row.access != .Writable)) { return .Disabled }
     if s.active is .Some(work) && collides(work, item, kind) { return .Busy }
     for work in s.pending {
@@ -121,6 +122,7 @@ pub fn Session.dispatch(mut s: Session, gate: TransferGate, now: u64) -> Option<
     let work = s.pending.remove(best) ?? return .None
     work.started = now
     s.active = .Some(work)
+    if work.kind == .Observe { s.next_read = now + 200000000 }
     if changes(work.kind) { gate.allowed.store(work.id, .Release) }
     .Some(work)
 }
@@ -145,6 +147,9 @@ pub fn Session.release(mut s: Session, gate: TransferGate, item: Option<u64>, no
 
 priv fn disconnected(mut s: Session) {
     s.items.clear()
+    s.measured = 0
+    s.next_read = 0
+    s.time.clear()
     s.selected = .None
     s.connection = .Disconnected
     s.disconnecting = false
@@ -152,6 +157,7 @@ priv fn disconnected(mut s: Session) {
 
 pub fn Session.stop(mut s: Session, gate: TransferGate, now: u64) {
     s.pending.clear()
+    s.consent = .None
     for i in 0..s.items.len() {
         s.items[i].watch = false
         s.items[i].hold = .None

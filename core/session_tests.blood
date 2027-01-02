@@ -10,8 +10,12 @@ priv fn sample_selection(start: str) -> Selection {
 
 priv fn active_session() -> Session {
     let s = Session {}
-    let item = LiveItem { access: .Writable, watch: true }
-    assert s.attach(sample_selection("1"), [item, item])
+    assert s.attach(sample_selection("1"), [example_item("money", .I32), example_item("speed", .F32)])
+    assert s.confirm(.Change)
+    for i in 0..s.items.len() {
+        s.items[i].access = .Writable
+        s.items[i].watch = true
+    }
     s
 }
 
@@ -65,11 +69,12 @@ test "a late completion after stop never reactivates a previous process or satis
     assert s.stopping == .Draining && s.items[1].uncertain
     s.check_time(gate, 1000000003)
     assert s.stopping == .Unconfirmed
-    assert !s.attach(sample_selection("2"), [LiveItem {}])
+    assert !s.attach(sample_selection("2"), [example_item("coins", .I32)])
     assert s.complete(gate, work.id, 1000000020) == .Expired
     assert s.connection == .Disconnected && s.items.is_empty()
-    assert s.attach(sample_selection("2"), [LiveItem {}])
-    assert s.connection == .ReadOnly && s.submit(0, .Manual) == .Disabled
+    assert s.attach(sample_selection("2"), [example_item("coins", .I32)])
+    assert s.connection == .Waiting && s.submit(0, .Manual) == .Stopped
+    assert s.confirm(.Observe) && s.submit(0, .Manual) == .Disabled
     assert s.submit(0, .Observe) == .Accepted
     let .Some(next) = s.dispatch(gate, 1000000022) else { assert false; return }
     assert next.kind == .Observe && next.id != work.id

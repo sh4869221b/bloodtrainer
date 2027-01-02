@@ -1,0 +1,78 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Consent { Observe, Change }
+
+pub fn Session.confirm(mut s: Session, scope: Consent) -> bool {
+    if s.selected.is_none() || s.stopping != .Ready || s.consent.is_some() { return false }
+    s.consent = .Some(scope)
+    true
+}
+
+pub fn Session.redisplay(mut s: Session) {
+    s.next_read = 0
+}
+
+pub fn Session.refresh_due(s: Session, visible: bool, now: u64) -> bool {
+    if s.consent.is_none() || s.stopping != .Ready || s.active.is_some() || now < s.next_read { return false }
+    if visible { return true }
+    for row in s.items {
+        if row.watch { return true }
+    }
+    false
+}
+
+priv fn invalidate_item(mut s: Session, index: u64) {
+    s.items[index].hold = .None
+    s.items[index].access = .ReadOnly
+    s.pending.retain(|work| work.item != index || !changes(work.kind))
+}
+
+priv fn refresh_access(mut s: Session) {
+    s.connection = .ReadOnly
+    for row in s.items {
+        if row.access == .Unverified { s.connection = .Unverified }
+        if row.access == .Writable { s.connection = .Writable; break }
+    }
+}
+
+priv fn accept_samples(mut s: Session, features: [Feature], move frame: Snapshot) -> bool {
+    if s.consent.is_none() || frame.measured < s.measured || frame.rows.len() != s.items.len() ||
+        features.len() != s.items.len() { return false }
+    for i in 0..frame.rows.len() {
+        let row = frame.rows[i]
+        let prior = s.items[i].reading
+        let changed = if prior is .Some(before) {
+            before.reference != row.reference || before.conflict != row.conflict
+        } else { true }
+        let usable = row.value is .Ok(_) && !row.conflict && row.reference.is_some()
+        if changed || !usable { invalidate_item(mut s, i) }
+        if usable && s.consent == .Some(.Change) && !(features[i].control is .Display) &&
+            row.reference is .Some(reference) && reference.site.writable && !s.items[i].denied {
+            if s.items[i].access != .Writable { s.items[i].access = .Unverified }
+        } else {
+            s.items[i].access = .ReadOnly
+        }
+        s.items[i].reading = .Some(row.clone())
+    }
+    s.measured = frame.measured
+    s.time = frame.time
+    refresh_access(mut s)
+    true
+}
+
+/// Apply only a reply that belongs to the sole current request and its session.
+pub fn Session.observed(mut s: Session, gate: TransferGate, id: u64, features: [Feature],
+    move frame: Snapshot, now: u64) -> bool {
+    if s.complete(gate, id, now) != .Current { return false }
+    accept_samples(mut s, features, move frame)
+}
+
+pub fn Scalar.display(value: Scalar) -> str {
+    match value.kind {
+        .I8 | .I16 | .I32 | .I64 => "${signed_integer(value)}",
+        .U8 | .U16 | .U32 | .U64 => "${value.bits}",
+        .F32 => std.json.encode(std.f32.from_bits(value.bits.to_u32())),
+        .F64 => std.json.encode(value.as_float()),
+    }
+}

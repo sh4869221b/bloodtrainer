@@ -153,3 +153,126 @@ test "PE metadata rejects malformed or truncated headers without trapping" {
         assert invalid(move bytes)?
     }
 }
+
+priv const DATA_SECTION_TABLE: u64 = 0x188
+
+priv fn data_section(mut bytes: std.bytes.Bytes, index: u64, name: str, start: u32, size: u32, raw: u32, flags: u32) {
+    let at = DATA_SECTION_TABLE + index * 40
+    bytes.put_u64_le(at, std.bytes.load_u64_le(name, 0))
+    bytes.put_u32_le(at + 8, size)
+    bytes.put_u32_le(at + 12, start)
+    bytes.put_u32_le(at + 16, if raw == 0 { 0 } else { 0x200 })
+    bytes.put_u32_le(at + 20, raw)
+    bytes.put_u32_le(at + 36, flags)
+}
+
+priv fn data_fixture() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.zeroed(0x1000)
+    bytes.put_u16_le(0, 0x5a4d)
+    bytes.put_u32_le(60, 0x80)
+    bytes.put_u32_le(0x80, 0x4550)
+    bytes.put_u16_le(0x84, 0x8664)
+    bytes.put_u16_le(0x86, 7)
+    bytes.put_u16_le(0x94, 0xf0)
+    bytes.put_u16_le(0x96, 0x0002)
+    bytes.put_u16_le(0x98, 0x20b)
+    bytes.put_u32_le(0x98 + 32, 0x1000)
+    bytes.put_u32_le(0x98 + 36, 0x200)
+    bytes.put_u32_le(0x98 + 56, 0x8000)
+    bytes.put_u32_le(0x98 + 60, 0x400)
+    bytes.put_u32_le(0x98 + 108, 16)
+    data_section(mut bytes, 0, ".data\0\0\0", 0x1000, 0x120, 0x400, 0xc0000040)
+    data_section(mut bytes, 1, ".rdata\0\0", 0x2000, 0x70, 0x600, 0x40000040)
+    data_section(mut bytes, 2, ".bss\0\0\0\0", 0x3000, 0x100, 0, 0xc0000080)
+    data_section(mut bytes, 3, ".text\0\0\0", 0x4000, 0x100, 0x800, 0x60000020)
+    data_section(mut bytes, 4, ".pdata\0\0", 0x5000, 0x80, 0xa00, 0x40000040)
+    data_section(mut bytes, 5, ".rsrc\0\0\0", 0x6000, 0x80, 0xc00, 0x40000040)
+    data_section(mut bytes, 6, ".other\0\0", 0x7000, 0x80, 0xe00, 0xc0000040)
+    // Import and exception directories describe metadata in mapped memory.
+    bytes.put_u32_le(0x98 + 112 + 8, 0x2020)
+    bytes.put_u32_le(0x98 + 112 + 12, 0x30)
+    bytes.put_u32_le(0x98 + 112 + 24, 0x5000)
+    bytes.put_u32_le(0x98 + 112 + 28, 0x80)
+    bytes
+}
+
+priv fn ranges_fixture(move bytes: std.bytes.Bytes) -> Vec<DataRange>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    std.sys.Fs.write("/data.exe", std.bytes.Bytes.into_vec(move bytes))?
+    let fd = std.sys.Fs.open("/data.exe", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    data_ranges(fd, std.sys.Fs.size(fd)?)?
+}
+
+test "PE data ranges exclude padding and mapped metadata but accept x64 data and BSS" {
+    provide { std.sys.MemFs } {
+        let expected = [
+            DataRange { offset: 0x1000, size: 0x120, writable: true },
+            DataRange { offset: 0x2000, size: 0x20, writable: false },
+            DataRange { offset: 0x2050, size: 0x20, writable: false },
+            DataRange { offset: 0x3000, size: 0x100, writable: true },
+        ]
+        assert ranges_fixture(data_fixture())? == expected
+        let bytes = data_fixture()
+        bytes.put_u16_le(0x96, 0x2002) // A DLL also has module-relative data.
+        bytes.put_u32_le(DATA_SECTION_TABLE + 16, 0)
+        bytes.put_u32_le(DATA_SECTION_TABLE + 20, 0) // LLD may emit zero-fill ".data".
+        assert ranges_fixture(move bytes)? == expected
+    }
+}
+
+test "PE data ranges reject executable or discardable sections regardless of their names" {
+    provide { std.sys.MemFs } {
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 36, 0xe0000040)
+        bytes.put_u32_le(DATA_SECTION_TABLE + 40 + 36, 0x40000060)
+        bytes.put_u32_le(DATA_SECTION_TABLE + 80 + 36, 0xc2000080)
+        assert ranges_fixture(move bytes)?.is_empty()
+    }
+}
+
+priv fn invalid_data(move bytes: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = ranges_fixture(move bytes)?
+        false
+    } catch {
+        InvalidPE { .. } => true,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+test "PE data ranges reject invalid image bounds and overlapping file or virtual sections" {
+    provide { std.sys.MemFs } {
+        let bytes = data_fixture()
+        bytes.put_u16_le(0x84, 0xaa64)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 12, 0x100)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 8, 0xffffffff)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 20, 0x1000)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 40 + 12, 0x1000)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 40 + 12, 0x2100)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(DATA_SECTION_TABLE + 40 + 20, 0x400)
+        assert invalid_data(move bytes)?
+
+        let bytes = data_fixture()
+        bytes.put_u32_le(0x98 + 112 + 12, 0xffffffff)
+        assert invalid_data(move bytes)?
+    }
+}

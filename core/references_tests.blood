@@ -1,0 +1,89 @@
+namespace core
+
+priv fn memory_layout() -> GameMap {
+    let image = GameModule {
+        base: 0x1000,
+        ranges: [core.pe.DataRange { offset: 16, size: 48, writable: true }],
+    }
+    let modules = Map.new<str, GameModule>()
+    modules.insert("Game.exe", image)
+    let regions: Vec<Mapping> = []
+    for line in [
+        "1000-1010 r-xp 00000000 08:00 40   /games/Game.exe",
+        "1010-1040 rw-p 00000000 00:00 0",
+        "2000-2010 rw-p 00000000 00:00 0",
+        "2020-2030 r--p 00000000 00:00 0",
+    ] {
+        if mapping(line) is .Some(m) { regions.push(m) }
+    }
+    GameMap { regions, modules }
+}
+
+priv fn reference_build() -> Build fails { toml.Error, FieldError } {
+    let doc = toml.parse(r#"
+[[builds]]
+id = "1"
+[builds.targets]
+player = { module = "Game.exe", offset = 16, type = "u32", access = "read", lifetime = "process" }
+item = { module = "Game.exe", offset = 24, pointer_offsets = [-4], type = "i32", access = "read_write", lifetime = "instance", identity_target = "player", invalid_identities = [0] }
+alias = { module = "Game.exe", offset = 32, pointer_offsets = [0], type = "i16", access = "read_write", lifetime = "instance", identity_target = "player" }
+"#)?
+    read_targets(doc)?[0].clone()
+}
+
+priv fn example_item(name: str, kind: ValueType) -> Feature {
+    Feature {
+        id: name.clone(), name: name.clone(), target: name.clone(),
+        control: .Button(Scalar { kind, bits: 12 }),
+        description: .None, group: .None, unit: .None, restore: .None,
+    }
+}
+
+test "game module names must be unique and full-width data must have live page access" {
+    let layout = memory_layout()
+    let module = layout.modules.get("Game.exe")?
+    assert module_access(module, 20, 4) == .Some(true)
+    assert module_access(module, 63, 2).is_none() && module_access(module, 8, 1).is_none()
+    assert region_access(layout.regions, 0x1000, 1, false).is_none()
+    assert region_access(layout.regions, 0x200e, 4, true).is_none()
+    assert region_access(layout.regions, 0x2020, 4, true) == .Some(false)
+    let .Some(first) = mapping("1000-2000 r--p 00000000 08:00 30  /games/My Game.exe") else { assert false; return }
+    let .Some(second) = mapping("3000-4000 r--p 00000000 08:00 40  /else/my game.exe") else { assert false; return }
+    assert module_header([first.clone()], "My Game.exe") == .Some(0)
+    assert module_header([first, second], "My Game.exe").is_none()
+    assert pointer_step(4, -5).is_none() && pointer_step(0, 8).is_none()
+    assert pointer_step(0x1000, std.i64.MIN).is_none()
+    assert pointer_step(std.sys.MAX_FILE_LEN, 1).is_none()
+}
+
+test "indirect references retain identity and reject cycles and live aliases" {
+    provide { std.sys.MemFs } {
+        let layout = memory_layout()
+        let build = reference_build()?
+        let features = [example_item("item", .I32), example_item("alias", .I16)]
+        let bytes = std.bytes.Bytes.zeroed(0x2030)
+        bytes.put_u32_le(0x1010, 7)
+        bytes.put_u64_le(0x1018, 0x2004)
+        bytes.put_u64_le(0x1020, 0x2002)
+        bytes.put_u32_le(0x2000, 42)
+        std.sys.Fs.write("/mem", std.bytes.Bytes.into_vec(move bytes))?
+        let fd = std.sys.Fs.open("/mem", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let overlap = read_items(layout, fd, build, features)
+        assert overlap[0].conflict && overlap[1].conflict
+        assert overlap[0].value == .Ok(integer_value(.I32, "42")?)
+        let _ = std.sys.Fs.write_at(fd, 0x1020, [8, 32, 0, 0, 0, 0, 0, 0])?
+        let next = read_items(layout, fd, build, features)
+        assert !next[0].conflict && !next[1].conflict
+        let _ = std.sys.Fs.write_at(fd, 0x1010, [8, 0, 0, 0])?
+        let changed = read_items(layout, fd, build, features)
+        assert changed[0].reference != next[0].reference && changed[0].value == next[0].value
+        let _ = std.sys.Fs.write_at(fd, 0x1010, [0, 0, 0, 0])?
+        assert read_items(layout, fd, build, features)[0].value == .Missing
+        let _ = std.sys.Fs.write_at(fd, 0x1020, [16, 16, 0, 0, 0, 0, 0, 0])?
+        let identity_collision = read_items(layout, fd, build, features)
+        assert identity_collision[0].conflict && identity_collision[1].conflict
+        let _ = std.sys.Fs.write_at(fd, 0x1018, [28, 16, 0, 0, 0, 0, 0, 0])?
+        assert locate(layout, fd, build.targets.get("item")?).is_none()
+    }
+}

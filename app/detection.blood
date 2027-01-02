@@ -7,7 +7,7 @@ priv struct Detection {
     detail: str,
 }
 
-priv fn detect(home: str, data: str, definition: core.Definition, choice: Option<core.RunningGame>)
+priv fn detect(home: str, library: core.Library, definition: core.Definition, choice: Option<core.RunningGame>)
     -> Detection needs { std.sys.Fs, std.sys.Clock } {
     let game = definition.game
     let target = if game.steam_app_id is .Some(id) {
@@ -15,7 +15,6 @@ priv fn detect(home: str, data: str, definition: core.Definition, choice: Option
     } else {
         core.GameTarget.Local(game.local_id.clone() ?? "")
     }
-    let library = core.discover(home, data)
     let running = core.running_games(home, library, target, 0) catch {
         core.DetectionError.NotInstalled => return Detection { state: .Unavailable, detail: "ゲームのインストール先または手動登録を確認してください" },
         core.DetectionError.InvalidExecutable => return Detection { state: .Unavailable, detail: "ゲーム本体のファイル名を確認してください" },
@@ -43,30 +42,52 @@ priv fn detect(home: str, data: str, definition: core.Definition, choice: Option
     Detection { selection: .Some(selection), state: .Waiting, detail: "対象ビルドが一致しました" }
 }
 
-priv struct Detector {
-    requests: std.sync.Channel<Option<core.RunningGame>>,
-    replies: std.sync.Channel<Detection>,
+priv enum Task {
+    Detect(Option<core.RunningGame>),
+    Observe { work: core.Work, selection: core.Selection },
 }
 
-priv fn detector() -> Detector {
-    Detector {
-        requests: std.sync.Channel.new<Option<core.RunningGame>>(1),
-        replies: std.sync.Channel.unbounded<Detection>(),
+priv enum Update {
+    Detected(Detection),
+    Observed { id: u64, result: Result<core.Snapshot, core.GameError> },
+}
+
+priv struct Engine {
+    requests: std.sync.Channel<Task>,
+    replies: std.sync.Channel<Update>,
+    gate: core.TransferGate,
+}
+
+priv fn engine() -> Engine {
+    Engine {
+        requests: std.sync.Channel.new<Task>(1),
+        replies: std.sync.Channel.unbounded<Update>(),
+        gate: core.transfer_gate(),
     }
 }
 
-priv fn release_detector(move d: Detector) {
-    let Detector { requests, replies } = move d
+priv fn release_engine(move engine: Engine) {
+    let Engine { requests, replies, .. } = move engine
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move replies)
 }
 
-priv fn detect_worker(d: Detector, home: str, data: str, definition: Option<core.Definition>)
+priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<core.Definition>)
     needs { std.sys.Fs, std.sys.Clock } {
     let .Some(def) = definition else { return }
+    let library = core.Library {}
     loop {
-        let choice = d.requests.recv() ?? break
-        let result = detect(home, data, def, choice)
-        if d.replies.try_send(move result).is_err() { break }
+        let job = engine.requests.recv() ?? break
+        let reply = match job {
+            .Detect(choice) => {
+                library = core.discover(home, data)
+                Update.Detected(detect(home, library, def, choice))
+            },
+            .Observe { work, selection } => {
+                let result = try core.observe_game(library, def, selection)
+                Update.Observed { id: work.id, result }
+            },
+        }
+        if engine.replies.try_send(move reply).is_err() { break }
     }
 }

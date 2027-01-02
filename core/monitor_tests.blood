@@ -1,0 +1,60 @@
+namespace core
+
+priv fn sample_frame(at: u64, player: u64) -> Snapshot {
+    let id = Identity {
+        site: Site { address: 40, path: [], writable: false },
+        value: Scalar { kind: .U32, bits: player },
+    }
+    let location = Reference {
+        site: Site { address: 80, path: [8], writable: true },
+        identity: .Some(id),
+    }
+    let reading = Reading { value: .Ok(Scalar { kind: .I32, bits: 500 }), reference: .Some(location) }
+    Snapshot { rows: [reading], measured: at, time: "12:00:00" }
+}
+
+test "observation requires consent and never grants write access from a successful read" {
+    let s = session()
+    let items = [example_item("coins", .I32)]
+    let gate = transfer_gate()
+    assert s.attach(sample_selection("1"), items) && !s.refresh_due(true, 0)
+    assert s.confirm(.Observe) && !s.confirm(.Change)
+    assert s.refresh_due(true, 0) && !s.refresh_due(false, 0)
+    assert s.submit(0, .Observe) == .Accepted
+    let .Some(work) = s.dispatch(gate, 0) else { assert false; return }
+    assert s.items[0].reading.is_none()
+    assert s.observed(gate, work.id, items, sample_frame(2, 1), 3)
+    assert s.connection == .ReadOnly && s.submit(0, .Manual) == .Disabled
+    assert !s.refresh_due(true, 199999999)
+    s.items[0].watch = true
+    assert s.refresh_due(false, 200000000)
+    s.stop(gate, 200000001)
+    assert s.consent.is_none() && s.time.is_empty()
+    assert s.attach(sample_selection("2"), items) && s.confirm(.Change)
+    assert accept_samples(mut s, items, sample_frame(12, 1))
+    assert s.connection == .Unverified && s.submit(0, .Freeze) == .Disabled
+}
+
+test "missing or replaced observations discard queued changes and do not revive a hold" {
+    let s = session()
+    let items = [example_item("coins", .I32)]
+    let gate = transfer_gate()
+    assert s.attach(sample_selection("4"), items) && s.confirm(.Change)
+    assert accept_samples(mut s, items, sample_frame(20, 1))
+    s.items[0].access = .Writable
+    s.items[0].hold = .Some(integer_value(.I32, "500")?)
+    assert s.submit(0, .Freeze) == .Accepted
+    assert !accept_samples(mut s, items, sample_frame(19, 2))
+    assert s.items[0].hold.is_some()
+    assert accept_samples(mut s, items, sample_frame(30, 2))
+    assert s.connection == .Unverified && s.items[0].hold.is_none() && s.dispatch(gate, 31).is_none()
+    assert s.submit(0, .Manual) == .Accepted
+    let missing = Snapshot { rows: [Reading {}], measured: 32, time: "12:00:01" }
+    assert accept_samples(mut s, items, move missing)
+    assert s.dispatch(gate, 33).is_none() && s.submit(0, .Manual) == .Disabled
+    assert accept_samples(mut s, items, sample_frame(34, 1))
+    assert s.items[0].hold.is_none() && s.connection == .Unverified
+    let conflict = sample_frame(35, 1)
+    conflict.rows[0].conflict = true
+    assert accept_samples(mut s, items, move conflict) && s.submit(0, .Manual) == .Disabled
+}
