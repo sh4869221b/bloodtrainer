@@ -71,7 +71,7 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
     }
     let stop = gui.Rect { x: width - 208.0, y: 13.0, width: 104.0, height: 36.0 }
     layout.widgets.push(widget(STOP_BUTTON, stop, .Urgent))
-    if view.session.stopping != .Unconfirmed && !view.closing {
+    if menu_available(view) {
         layout.widgets.push(widget(MENU_BUTTON, gui.Rect { x: width - 100.0, y: 13.0, width: 92.0, height: 36.0 }, .Select))
     }
     if view.session.consent.is_some() && width >= 560.0 {
@@ -79,6 +79,11 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
         layout.widgets.push(widget(RELEASE_BUTTON, release, .Urgent))
     }
     layout
+}
+
+priv fn menu_available(view: Desktop) -> bool {
+    !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
+        view.session.review.phase == .Idle
 }
 
 priv fn toggle_menu(mut view: Desktop) {

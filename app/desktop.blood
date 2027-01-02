@@ -253,7 +253,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                     halt(mut view, engine.gate, now, "全停止しました")
                 } else if key == 0xffc6 && !view.closing {
                     view.hide_requested = true
-                } else if key == 0xffc7 && !view.closing && !view.previous_exit && view.session.stopping != .Unconfirmed {
+                } else if key == 0xffc7 && menu_available(view) {
                     toggle_menu(mut view)
                 } else if view.menu {
                     if key == 0xff1b { toggle_menu(mut view) }
