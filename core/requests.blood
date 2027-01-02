@@ -63,6 +63,9 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
         }
         return done
     }
+    // The first readback may already belong to a replacement. Mark the
+    // operation uncertain before invalidating its original reference.
+    if reply.result.effect is .Partial | .Unknown { block_unknown(mut s, index) }
     if reply.frame is .Some(frame) {
         let _ = accept_samples(mut s, features, move frame)
     }
@@ -75,7 +78,6 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
             s.items[index].denied = true
             s.items[index].hold = .None
         },
-        .Partial | .Unknown => block_unknown(mut s, index),
         _ => (),
     }
     s.items[index].last = .Some(reply.result)

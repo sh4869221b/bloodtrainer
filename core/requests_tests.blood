@@ -77,3 +77,16 @@ test "revoking an admitted operation before transfer prevents old work on a new 
     assert s.finished_change(gate, items, report(op, .Applied), 34) == .Obsolete
     assert s.consent.is_none() && s.items[0].last.is_none() && s.connection == .Waiting
 }
+
+test "a replacement already visible in an unknown readback requires reconnection" {
+    let gate = transfer_gate()
+    let items = [counter()]
+    let s = editable(items)
+    let op = issue_edit(mut s, items, gate, 200, 20)?
+    assert gate.claim(op.work, 21)
+    let replacement = observed_move(op, .Unknown, sample_frame(22, 2))
+    assert s.finished_change(gate, items, move replacement, 23) == .Current
+    assert accept_samples(mut s, items, sample_frame(24, 2))
+    assert s.items[0].reconnect && !s.acknowledge(0)
+    assert s.change(items, 0, .Step(true))? == .Disabled
+}
