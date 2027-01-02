@@ -21,16 +21,22 @@ pub struct RecordedDraftResult {
     pub result: DraftTestResult,
 }
 
+pub struct DraftRun {
+    pub snapshot: DraftRevision,
+    priv id: i64,
+}
+
 priv const DRAFT_RESULTS_TABLE: str = "CREATE TABLE IF NOT EXISTS draft_results (
+    run INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     kind TEXT NOT NULL,
     build TEXT NOT NULL,
     feature TEXT NOT NULL,
-    passed INTEGER NOT NULL CHECK(passed IN (0,1)),
-    time TEXT NOT NULL,
-    message TEXT NOT NULL,
-    PRIMARY KEY(project_id,revision,kind,build,feature)
+    passed INTEGER CHECK(passed IN (0,1)),
+    time TEXT,
+    message TEXT,
+    UNIQUE(project_id,revision,kind,build,feature)
 )"
 
 priv fn draft_test_kind(kind: DraftTestKind) -> str {
@@ -61,22 +67,23 @@ priv fn validate_test_key(key: DraftTestKey) fails { DraftError } {
 
 /// Test a stable revision. Retire any previous outcome for the same test so a
 /// later failure to store this run cannot leave a stale pass in its place.
-pub fn begin_draft_test(data_home: str, base: DraftRevision, key: DraftTestKey) -> DraftRevision
+pub fn begin_draft_test(data_home: str, base: DraftRevision, key: DraftTestKey) -> DraftRun
     needs { std.sys.Fs } fails { DraftError } {
     validate_test_key(key)?
     try {
         let db = open_storage_writer(data_home)?
         defer bsqlite.Database.close(move db)
-        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRevision {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRun {
             let current = require_draft_base(mut tx, base)?
             if current.state == .Pending { fail DraftError { message: "ファイル未反映の確定版を復旧してください" } }
             confirm_draft_files(current.project, current.files)?
             let _ = tx.exec(DRAFT_RESULTS_TABLE)?
-            let _ = tx.exec_params("DELETE FROM draft_results WHERE project_id=? AND revision=? AND kind=? AND build=? AND feature=?",
-                [bsqlite.OwnedVal.Int(current.project_id), bsqlite.OwnedVal.Int(current.revision),
-                 bsqlite.OwnedVal.text(draft_test_kind(key.kind)), bsqlite.OwnedVal.text(key.build),
-                 bsqlite.OwnedVal.text(key.feature)])?
-            current
+            let fields = [bsqlite.OwnedVal.Int(current.project_id), bsqlite.OwnedVal.Int(current.revision),
+                bsqlite.OwnedVal.text(draft_test_kind(key.kind)), bsqlite.OwnedVal.text(key.build),
+                bsqlite.OwnedVal.text(key.feature)]
+            let _ = tx.exec_params("DELETE FROM draft_results WHERE project_id=? AND revision=? AND kind=? AND build=? AND feature=?", fields)?
+            let _ = tx.exec_params("INSERT INTO draft_results (project_id,revision,kind,build,feature) VALUES (?,?,?,?,?)", fields)?
+            DraftRun { snapshot: current, id: tx.last_insert_rowid() }
         })?
     } catch {
         DraftError { message } => fail DraftError { message },
@@ -86,8 +93,9 @@ pub fn begin_draft_test(data_home: str, base: DraftRevision, key: DraftTestKey) 
 
 /// Result completion refers to the contents frozen when the test started, even
 /// when a new draft has since been committed or moved to another directory.
-pub fn record_draft_result(data_home: str, snapshot: DraftRevision, result: DraftTestResult)
+pub fn record_draft_result(data_home: str, run: DraftRun, result: DraftTestResult)
     needs { std.sys.Fs } fails { DraftError } {
+    let snapshot = run.snapshot
     validate_test_key(result.key)?
     if snapshot.state != .Applied || result.time.is_empty() || result.time.contains("\0") || result.message.contains("\0") {
         fail DraftError { message: "試験結果と取得時刻を確認してください" }
@@ -103,14 +111,13 @@ pub fn record_draft_result(data_home: str, snapshot: DraftRevision, result: Draf
             let json = rows.rows[0].vals[0].as_str() ?? fail DraftError { message: "確定版を読み込めません" }
             let files = std.json.decode<Vec<DraftFile>>(json) catch { _ => fail DraftError { message: "確定版を読み込めません" } }
             if !same_draft_files(snapshot.files, files) { fail DraftError { message: "試験開始時の内容が確定版と一致しません" } }
-            let _ = tx.exec(DRAFT_RESULTS_TABLE)?
-            let _ = tx.exec_params("INSERT INTO draft_results VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(project_id,revision,kind,build,feature) DO UPDATE SET
-                passed=excluded.passed, time=excluded.time, message=excluded.message",
-                [bsqlite.OwnedVal.Int(snapshot.project_id), bsqlite.OwnedVal.Int(snapshot.revision),
+            let changed = tx.exec_params("UPDATE draft_results SET passed=?, time=?, message=?
+                WHERE run=? AND project_id=? AND revision=? AND kind=? AND build=? AND feature=? AND passed IS NULL",
+                [bsqlite.OwnedVal.bool(result.passed), bsqlite.OwnedVal.text(result.time), bsqlite.OwnedVal.text(result.message),
+                 bsqlite.OwnedVal.Int(run.id), bsqlite.OwnedVal.Int(snapshot.project_id), bsqlite.OwnedVal.Int(snapshot.revision),
                  bsqlite.OwnedVal.text(draft_test_kind(result.key.kind)), bsqlite.OwnedVal.text(result.key.build),
-                 bsqlite.OwnedVal.text(result.key.feature), bsqlite.OwnedVal.bool(result.passed),
-                 bsqlite.OwnedVal.text(result.time), bsqlite.OwnedVal.text(result.message)])?
+                 bsqlite.OwnedVal.text(result.key.feature)])?
+            if changed != 1 { fail DraftError { message: "開始した試験が置き換えられたか、既に結果が記録されています" } }
         })?
     } catch {
         DraftError { message } => fail DraftError { message },
@@ -140,7 +147,7 @@ pub fn draft_results(data_home: str, project_id: i64) -> Vec<RecordedDraftResult
         defer bsqlite.Database.close(move db)
         let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='draft_results'")?
         if tables.rows.is_empty() { return [] }
-        db.query_params("SELECT revision,kind,build,feature,passed,time,message FROM draft_results WHERE project_id=?
+        db.query_params("SELECT revision,kind,build,feature,passed,time,message FROM draft_results WHERE project_id=? AND passed IS NOT NULL
             ORDER BY revision,kind,build,feature", [bsqlite.OwnedVal.Int(project_id)])?
     } catch { e => fail DraftError { message: bsqlite.error_text(e) } }
     let results: Vec<RecordedDraftResult> = []

@@ -168,6 +168,27 @@ test "results refer to the revision frozen at test start and a moved project kee
     }
 }
 
+test "a late pass cannot replace an in-progress retry or its newer failure" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-draft-retry")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("draft")?
+        std.sys.Fs.make_dir_all(project)?
+        let first = register_draft(data, project, [])?
+        let pass = draft_live_result(true)
+        let old = begin_draft_test(data, first, pass.key)?
+        let retry = begin_draft_test(data, first, pass.key)?
+        assert (try record_draft_result(data, old, pass)) is .Err(_)
+        assert draft_results(data, first.project_id)?.is_empty()
+        record_draft_result(data, retry, draft_live_result(false))?
+        assert (try record_draft_result(data, old, pass)) is .Err(_)
+        assert (try record_draft_result(data, retry, pass)) is .Err(_)
+        let results = draft_results(data, first.project_id)?
+        assert results.len() == 1 && !results[0].result.passed
+    }
+}
+
 test "draft filenames cannot escape the selected project or follow linked inputs" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("bloodtrainer-draft-paths")?
