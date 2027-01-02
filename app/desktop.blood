@@ -4,6 +4,7 @@ bundle DesktopIO = { std.sys.Process, core.SupervisorClock, gui.Native, std.Unsa
 
 priv struct Desktop {
     control: DesktopControl = DesktopControl {},
+    browser: Browser = Browser {},
     text: FormInput = FormInput {},
     ime_available: bool = false,
     data_home: str = "",
@@ -39,6 +40,9 @@ priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) 
     gate.cancel_display(.Panel)
     view.control.panel_due = 0
     view.history_list.visible = false
+    view.browser.list.visible = false
+    view.browser.next = .None
+    browser_cancel(mut view.browser)
     panel_mode(mut view.panel, .Hidden)
     view.menu = false
     close_inspector(mut view, gate, reason)
@@ -56,6 +60,8 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     view.pending = false
     if view.paused { return }
     view.next_scan = now + 1000000000
+    view.browser.check = report.check
+    view.browser.proton = report.proton
     if view.session.selected is .Some(prior) {
         if report.selection is .Some(next) && prior.matches(next.game, next.build, def.trainer) { return }
         halt(mut view, gate, now, "対象が終了したか、ビルドの一致を確認できなくなりました")
@@ -66,7 +72,8 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     view.candidates = report.candidates
     view.cursor = 0
     if report.selection is .Some(selection) {
-        view.panel.cursor = 0
+        let order = panel_order(view.panel, def.features.len())
+        view.panel.cursor = if order.is_empty() { 0 } else { order[0] }
         view.panel.output = 0
         view.chosen = .Some(selection.game.clone())
         let _ = view.session.attach(selection, def.features)
@@ -76,13 +83,14 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     }
 }
 
-priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core.Definition>, now: u64)
+priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core.Definition>, definitions: [core.Definition], now: u64)
     needs { std.sys.Fs, std.sys.Clock } {
     let before = view.session.stopping
     view.session.check_time(engine.gate, now)
     if before != view.session.stopping { view.redraw = true }
     if engine.replies.try_recv() is .Ok(reply) {
         match reply {
+            .Library { games, versions } => refresh_browser(mut view, move games, definitions, versions),
             .Trial { id, reply } => trial_done(mut view, engine.gate, id, move reply, now),
             .Inspected { result, ticket } => inspected(mut view, engine.gate, move result, ticket, now),
             .Detected(report) => if definition is .Some(def) { receive(mut view, engine.gate, def, move report, now) },
@@ -134,7 +142,14 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
             },
         }
     }
-    if view.probe.waiting { return }
+    if view.probe.waiting || view.browser.waiting { return }
+    if view.browser.requested && !view.pending && view.session.active.is_none() && view.browser.list.visible {
+        if engine.requests.try_send(.Library).is_ok() {
+            view.browser.waiting = true
+            view.browser.requested = false
+            return
+        }
+    }
     if view.paused || definition.is_none() || view.probe.next is .Some(.Close) {
         run_inspector(mut view, engine, now)
         return
@@ -183,6 +198,7 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
         return
     }
     if key == 0xff09 && view.has_next {
+        view.browser.next = .None
         start_review(mut view, gate, .Switch, now)
         return
     }
@@ -233,6 +249,7 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
     if input is .Resize { view.redraw = true }
     if input is .FocusLost || input is .Close {
         form_cancel(mut view.probe, mut view.text)
+        browser_cancel(mut view.browser)
         history_cancel(mut view.history_list)
         clear_input(mut view)
         reset_pointer(mut view)
@@ -243,13 +260,20 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
             view.redraw = true
         }
     }
+    if browser_input(mut view, mut window, engine.gate, input, now)? { return }
     if manager_text(mut view, mut window, definition, input)? { return }
     button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
+    if !(view.browser.action is .None) {
+        let action = std.mem.replace(mut view.browser.action, .None)
+        browser_action(mut view, mut window, engine.gate, action, now)?
+    }
     if input is .Close { view.hide_requested = true }
     let exiting = view.exit_requested
     view.exit_requested = false
     if input is .Key { key, pressed, shift, .. } && pressed {
-        if key == 0xffbf && !view.previous_exit {
+        if key == 0xffbe && menu_available(view) && !view.menu && !view.history_list.visible {
+            browse(mut view)
+        } else if key == 0xffbf && !view.previous_exit {
             toggle_panel(mut view)
         } else if key == 0xffc0 && !view.previous_exit {
             choose_output(mut view.panel, window.outputs, true)
@@ -272,7 +296,8 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
             view.probe.saving = .None
             if view.history_list.visible { view.history_list.visible = false }
             else {
-                let scope_game: Option<str> = if definition is .Some(def) { .Some(core.history_game_id(def.game)) }
+                let scope_game: Option<str> = if view.browser.list.visible { browser_history(view) }
+                    else if definition is .Some(def) { .Some(core.history_game_id(def.game)) }
                     else if view.probe.subject is .Some(target) { .Some(core.history_game_id(target.fields)) }
                     else { .None }
                 open_history(mut view.history_list, data, scope_game, history_session(view.history))
@@ -340,14 +365,18 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
 }
 
 priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.Definition>, data: str,
-    has_next: bool, move probe: Inspector) -> bool
+    definitions: [core.Definition], index: u64, move probe: Inspector) -> Option<u64>
     needs { DesktopIO, std.os.Libc } fails { gui.WindowError, OwnerError } {
     let window = gui.open()?
     defer gui.close(move window)
     let monitor = lock_monitor(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "",
         std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "", window.connection_fd())
     defer lock_close(mut monitor)
-    let view = Desktop { has_next, probe, data_home: data.clone(), paused: engine.gate.stopped() }
+    let view = Desktop {
+        has_next: definitions.len() > 1, probe, data_home: data.clone(), paused: engine.gate.stopped(),
+        browser: Browser { index },
+    }
+    if definitions.is_empty() && !view.probe.visible { browse(mut view) }
     engine.gate.start_supervision(core.supervisor_now())
     defer engine.gate.cancel_display(.Panel)
     defer engine.gate.cancel_display(.Main)
@@ -421,13 +450,18 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 history_update(mut view.history, data, engine_frame, view.session, [], .Inspector, .None)
             }
         }
-        if !view.previous_exit { update_engine(mut view, engine, definition, now) }
+        if !view.previous_exit { update_engine(mut view, engine, definition, definitions, now) }
         if view.session.stopping == .Unconfirmed && view.history_list.visible {
             view.history_list = HistoryList {}
         }
         if !selected && view.session.selected.is_some() { choose_output(mut view.panel, window.outputs, false) }
-        if view.closing && view.session.stopping == .Ready { window.dismiss()?; return false }
-        if view.session.review.phase == .Done { window.dismiss()?; return view.session.review.destination == .Switch }
+        if view.closing && view.session.stopping == .Ready { window.dismiss()?; return .None }
+        if view.session.review.phase == .Done {
+            window.dismiss()?
+            if view.session.review.destination != .Switch || definitions.is_empty() { return .None }
+            return .Some(view.browser.next ?? ((index + 1) % definitions.len()))
+        }
+        if view.browser.list.visible && view.redraw { browser_session(mut view, definition.is_some()) }
         if view.panel.mode != .Hidden && view.redraw { view.panel.redraw = true }
         display_watch(mut view, window, engine.gate, core.supervisor_now())
         update_panel(mut view, mut window, engine.gate, definition, now)?
@@ -446,7 +480,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             if view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping != .Unconfirmed {
                 history_drawn(mut view.history_list)
             }
-            if view.probe.visible && !view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
+            if view.probe.visible && !view.browser.list.visible && !view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
                 trial_drawn(mut view.probe)
                 if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
             }
@@ -526,11 +560,11 @@ priv fn run_games(mut owner: Owner, d: Engine, home: str, data: str, definitions
                 visible: standalone.is_some() || archive_only, standalone: standalone.clone(),
                 project: project.clone(), archive_only,
             }
-            desktop_loop(mut owner, d, definition, data, definitions.len() > 1, move probe)?
+            desktop_loop(mut owner, d, definition, data, definitions, index, move probe)?
         }
-        if !next { return 0 }
+        let .Some(chosen) = next else { return 0 }
         while d.replies.try_recv() is .Ok(_) {}
         owner_overlay_discard(mut owner)?
-        index = (index + 1) % definitions.len()
+        index = chosen
     }
 }

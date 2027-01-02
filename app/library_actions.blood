@@ -1,0 +1,177 @@
+namespace bloodtrainer
+
+priv const LIBRARY_FIELD: u64 = 0x600000000
+
+priv struct Browser {
+    list: LibraryList = LibraryList {},
+    index: u64 = 0,
+    next: Option<u64> = .None,
+    requested: bool = false,
+    waiting: bool = false,
+    check: Option<core.BuildCheck> = .None,
+    proton: Option<str> = .None,
+    paste: Option<gui.TextEdit> = .None,
+    action: LibraryAction = .None,
+}
+
+priv fn browser_cancel(mut browser: Browser) {
+    browser.list.search.cancel_preedit()
+    browser.paste = .None
+}
+
+priv fn browse(mut view: Desktop) {
+    reset_pointer(mut view)
+    clear_input(mut view)
+    view.probe.trial = .None
+    view.probe.saving = .None
+    browser_cancel(mut view.browser)
+    view.browser.list.visible = !view.browser.list.visible
+    if view.browser.list.visible {
+        view.browser.list.detail = false
+        view.browser.list.detail_row = .None
+        view.browser.list.focus = .Search
+        view.browser.requested = true
+        view.browser.list.notice = "ゲームを検出中"
+    }
+}
+
+priv fn refresh_browser(mut view: Desktop, move games: core.Library, definitions: [core.Definition],
+    versions: [core.LibraryVersion]) {
+    reset_pointer(mut view)
+    view.browser.waiting = false
+    library_refresh(mut view.browser.list, games, definitions, versions)
+    view.redraw = true
+}
+
+priv fn browser_session(mut view: Desktop, loaded: bool) {
+    let active: Option<LibraryActivity> = if loaded {
+        .Some(LibraryActivity {
+            definition_index: view.browser.index, selection: view.session.selected.clone(),
+            connection: view.session.connection, consent: view.session.consent,
+            compatibility: view.browser.check.clone(), configured_proton: view.browser.proton.clone(),
+            detail: if view.message.is_empty() { view.detail.clone() } else { view.message.clone() },
+        })
+    } else { .None }
+    library_activity(mut view.browser.list, active)
+}
+
+priv fn browser_panel(panel: Panel) -> LibraryPanel {
+    let mode = match panel.mode { .Hidden => "非表示", .View => "閲覧", .Control => "操作" }
+    LibraryPanel { output: panel.caption.clone(), mode, shown: panel.shown.clone() }
+}
+
+priv fn browser_history(view: Desktop) -> Option<str> {
+    if !view.browser.list.visible { return .None }
+    let row = library_selected(view.browser.list)?
+    .Some(row.key.game_id.clone())
+}
+
+priv fn library_paste(mut browser: Browser, update: gui.PasteUpdate) {
+    let basis = std.mem.replace(mut browser.paste, .None) ?? return
+    if update.field != LIBRARY_FIELD || !library_searching(browser.list) { return }
+    let edit = browser.list.search
+    if !edit.preedit.is_empty() || basis.text != edit.text || basis.caret != edit.caret || basis.anchor != edit.anchor { return }
+    if !update.reason.is_empty() { browser.list.notice = update.reason.clone(); return }
+    if !form_accepts(.Text, update.text) { browser.list.notice = "検索語は1行で入力してください"; return }
+    browser.list.search.replace_selection(update.text)
+    library_search_changed(mut browser.list)
+}
+
+priv fn browser_action(mut view: Desktop, mut window: gui.Window, gate: core.TransferGate,
+    action: LibraryAction, now: u64) needs { DesktopIO, std.os.Libc } fails { gui.WindowError } {
+    view.redraw = true
+    match action {
+        .None => (),
+        .ReleaseAll => {
+            release_all(mut view, gate, now)
+            view.browser.list.notice = if view.session.stopping == .Ready { "全固定を解除しました" } else { "全固定を解除中" }
+        },
+        .Close => { browser_cancel(mut view.browser); reset_pointer(mut view) },
+        .Refresh => { view.browser.requested = true; view.browser.list.notice = "ゲームを再検出中" },
+        .SelectDefinition(index) => {
+            if view.paused && !allow_reconnect(view, gate) {
+                view.browser.list.notice = "停止完了後に再接続してください"
+                return
+            }
+            view.browser.list.visible = false
+            view.probe.visible = false
+            reset_pointer(mut view)
+            if index != view.browser.index {
+                view.browser.next = .Some(index)
+                start_review(mut view, gate, .Switch, now)
+            } else if view.paused {
+                view.paused = false
+                view.next_scan = 0
+            }
+        },
+        .History(game) => {
+            reset_pointer(mut view)
+            open_history(mut view.history_list, view.data_home, .Some(game.clone()), history_session(view.history))
+        },
+        .PanelItem(index) => {
+            if library_selected(view.browser.list) is .Some(row) {
+                toggle_shown(mut view.panel, row.features.len(), index)
+            }
+            view.browser.list.feature_page = true
+        },
+        .Output => {
+            choose_output(mut view.panel, window.outputs, true)
+            view.panel.redraw = true
+            view.browser.list.notice = view.panel.caption.clone()
+        },
+        .Mode => {
+            let mode: gui.PanelMode = match view.panel.mode { .Hidden => .Control, .Control => .View, .View => .Hidden }
+            display_panel(mut view, mode)
+            view.browser.list.notice = if view.message.is_empty() { browser_panel(view.panel).mode } else { view.message.clone() }
+        },
+        .Text(command) => {
+            if command is .Copy | .Cut {
+                if copy_selection(mut window, view.browser.list.search)? {
+                    if command == .Cut {
+                        view.browser.list.search.replace_selection("")
+                        library_search_changed(mut view.browser.list)
+                    }
+                } else if !view.browser.list.search.selected().is_empty() { view.browser.list.notice = "コピーを利用できません" }
+            } else if command == .Paste {
+                if window.paste_text(LIBRARY_FIELD)? { view.browser.paste = .Some(view.browser.list.search.clone()) }
+                else { view.browser.list.notice = "貼り付けできるテキストがありません" }
+            }
+        },
+    }
+}
+
+priv fn browser_input(mut view: Desktop, mut window: gui.Window, gate: core.TransferGate,
+    input: gui.Event, now: u64) -> bool needs { DesktopIO, std.os.Libc } fails { gui.WindowError } {
+    if !view.browser.list.visible || view.menu || view.history_list.visible || view.closing || view.previous_exit ||
+        view.session.review.phase != .Idle || view.session.stopping == .Unconfirmed { return false }
+    let action = match input {
+        .Ime(update) => {
+            if update.field == LIBRARY_FIELD && library_searching(view.browser.list) &&
+                view.browser.list.search.apply_ime(update) {
+                library_search_changed(mut view.browser.list)
+            }
+            LibraryAction.None
+        },
+        .Paste(update) => { library_paste(mut view.browser, update); LibraryAction.None },
+        .Scroll(delta) => {
+            if !view.browser.list.detail { view.browser.list.focus = .Games }
+            library_key(mut view.browser.list, if delta < 0 { 0xff52 } else { 0xff54 }, gui.TextModifiers {})
+        },
+        .Key { key, pressed: true, shift, ctrl } => {
+            if key == 0xffc9 { return false }
+            if window.composing() {
+                if key == 0xff1b {
+                    window.cancel_text_input()?
+                    browser_cancel(mut view.browser)
+                    view.redraw = true
+                }
+                return true
+            }
+            if key is 0xffbe | 0xffbf | 0xffc0 | 0xffc1 | 0xffc6 | 0xffc7 { return false }
+            library_key(mut view.browser.list, key, gui.TextModifiers { shift, ctrl })
+        },
+        _ => return false,
+    }
+    browser_action(mut view, mut window, gate, action, now)?
+    true
+}

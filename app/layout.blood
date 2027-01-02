@@ -43,6 +43,8 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
         layout.widgets.push(widget(EXIT_BUTTON, gui.Rect { x: 28.0, y: 229.0, width: width - 56.0, height: 46.0 }, .Select))
     } else if view.history_list.visible {
         // Keep the header controls available without exposing the underlying rows.
+    } else if view.browser.list.visible {
+        library_layout(mut layout, view.browser.list, width, height)
     } else if review.phase == .Choosing {
         let (first, end) = review_bounds(view, height)
         for i in first..end {
@@ -139,6 +141,9 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
         .Activate(id) if id == RELEASE_BUTTON => {
             release_all(mut view, gate, now)
             clear_input(mut view)
+        },
+        .Select(id) if id >= LIBRARY_START && view.browser.list.visible => {
+            view.browser.action = library_click(mut view.browser.list, id)
         },
         .Select(id) if id >= FEATURE_ROW && id % 2 == 0 => {
             let index = (id - FEATURE_ROW) / 2

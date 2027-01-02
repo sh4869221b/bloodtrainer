@@ -1,6 +1,8 @@
 namespace bloodtrainer
 
 priv struct Detection {
+    check: Option<core.BuildCheck> = .None,
+    proton: Option<str> = .None,
     selection: Option<core.Selection> = .None,
     candidates: Vec<core.RunningGame> = [],
     state: core.Connection,
@@ -33,16 +35,18 @@ priv fn detect(home: str, library: core.Library, definition: core.Definition, ch
     }
     let check = core.check_build(library, running, game, [])
     let .Some(build) = check.matched_build() else {
-        return Detection { state: .Unavailable, detail: check.reason }
+        return Detection { state: .Unavailable, detail: check.reason.clone(), check: .Some(check), proton: running.configured_tool }
     }
     let hit = running.candidates[0].clone()
     let selection = core.Selection {
         game: hit, build, definition: definition.trainer.id.clone(), version: definition.trainer.version,
     }
-    Detection { selection: .Some(selection), state: .Waiting, detail: "対象ビルドが一致しました" }
+    Detection { selection: .Some(selection), state: .Waiting, detail: "対象ビルドが一致しました",
+        check: .Some(check), proton: running.configured_tool }
 }
 
 priv enum Task {
+    Library,
     Finish,
     Trial { work: core.Work, choice: core.TrialChoice },
     Inspect { command: InspectJob, ticket: u64 },
@@ -52,6 +56,7 @@ priv enum Task {
 }
 
 priv enum Update {
+    Library { games: core.Library, versions: Vec<core.LibraryVersion> },
     Trial { id: u64, reply: TrialReply },
     Inspected { result: InspectUpdate, ticket: u64 },
     Detected(Detection),
@@ -86,6 +91,15 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
     loop {
         let job = engine.requests.recv() ?? break
         if job is .Finish { break }
+        if job is .Library {
+            let games = core.discover(home, data)
+            let versions = core.library_versions(data) catch { e => {
+                games.warnings.push(core.Warning { path: "library.sqlite3", reason: e.message })
+                []
+            } }
+            if engine.replies.try_send(.Library { games, versions }).is_err() { break }
+            continue
+        }
         if job is .Trial { work, choice } {
             let reply = if definition.is_none() { trial_job(mut research, library, choice, engine.gate, work) }
                 else { TrialReply.Rejected("定義が使用中です") }
@@ -100,7 +114,7 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
         }
         let .Some(def) = definition else { break }
         let reply = match job {
-            .Finish | .Inspect { .. } | .Trial { .. } => break,
+            .Library | .Finish | .Inspect { .. } | .Trial { .. } => break,
             .Detect(choice) => {
                 library = core.discover(home, data)
                 Update.Detected(detect(home, library, def, choice))

@@ -1,0 +1,289 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum LibraryFilter { All, Installed, Update, Check }
+
+@derive(Copy, Eq)
+priv enum LibraryFocus { Search, Filter, Games }
+
+/// A snapshot from Core for display only. Looking at a different row neither
+/// creates a session nor changes which definition owns the current one.
+priv struct LibraryActivity {
+    definition_index: u64,
+    selection: Option<core.Selection> = .None,
+    connection: core.Connection,
+    consent: Option<core.Consent> = .None,
+    compatibility: Option<core.BuildCheck> = .None,
+    configured_proton: Option<str> = .None,
+    detail: str = "",
+}
+
+priv struct LibraryPanel {
+    output: str = "",
+    mode: str = "",
+    shown: Option<Vec<u64>> = .None,
+}
+
+@derive(Eq)
+priv struct LibraryKey {
+    source_id: str = "",
+    game_id: str,
+    definition_id: str = "",
+    definition_index: Option<u64> = .None,
+}
+
+priv struct LibraryInstallation {
+    id: str,
+    name: str,
+    executable: str = "",
+    disk_build: Option<str> = .None,
+    count: u64 = 0,
+    available: bool = false,
+}
+
+priv struct LibraryItem {
+    key: LibraryKey,
+    name: str,
+    executable: str = "",
+    disk_build: Option<str> = .None,
+    installations: u64 = 0,
+    game_available: bool = false,
+    definition_name: str = "",
+    file_version: Option<core.Version> = .None,
+    registry_known: bool = false,
+    installed: Option<core.Version> = .None,
+    published: Option<core.Version> = .None,
+    supported: Vec<str> = [],
+    features: Vec<core.Feature> = [],
+    search_text: str = "",
+}
+
+priv struct LibraryList {
+    visible: bool = false,
+    search: gui.TextEdit = gui.text_edit(""),
+    focus: LibraryFocus = .Search,
+    filter: LibraryFilter = .All,
+    rows: Vec<LibraryItem> = [],
+    matches: Vec<u64> = [],
+    cursor: u64 = 0,
+    detail: bool = false,
+    detail_row: Option<u64> = .None,
+    feature_cursor: u64 = 0,
+    feature_page: bool = false,
+    activity: Option<LibraryActivity> = .None,
+    warnings: Vec<core.Warning> = [],
+    notice: str = "",
+}
+
+priv fn game_installations(library: core.Library) -> Vec<LibraryInstallation> {
+    let result: Vec<LibraryInstallation> = []
+    let indexed = Map.new<str, u64>()
+    for game in library.steam {
+        let id = "steam:${game.app_id}"
+        if indexed.get_cloned(id) is .Some(i) {
+            result[i].count += 1
+            if result[i].disk_build != .Some(game.build_id.clone()) { result[i].disk_build = .None }
+            continue
+        }
+        indexed.insert(id.clone(), result.len())
+        result.push(LibraryInstallation {
+            id, name: game.name.clone(), disk_build: .Some(game.build_id.clone()), count: 1, available: true,
+        })
+    }
+    for game in library.local {
+        let id = "local:${game.local_id}"
+        indexed.insert(id.clone(), result.len())
+        result.push(LibraryInstallation { id, name: game.local_id.clone(), count: 1,
+            executable: std.path.file_name(game.executable) ?? "", available: game.available,
+        })
+    }
+    result
+}
+
+priv fn library_item(game: LibraryInstallation, key: LibraryKey) -> LibraryItem {
+    LibraryItem {
+        key: key.clone(), name: game.name.clone(), executable: game.executable.clone(),
+        disk_build: game.disk_build.clone(), installations: game.count, game_available: game.available,
+    }
+}
+
+priv fn use_version_info(mut item: LibraryItem, versions: core.LibraryVersion) {
+    item.registry_known = true
+    item.installed = versions.installed
+    item.published = versions.published
+}
+
+priv fn searchable(mut item: LibraryItem) {
+    item.search_text = std.text.ascii_lower_str("${item.name} ${item.key.game_id} ${item.definition_name} ${item.key.definition_id} ${item.key.source_id}")
+}
+
+priv fn make_library_rows(library: core.Library, definitions: [core.Definition],
+    versions: [core.LibraryVersion]) -> Vec<LibraryItem> {
+    let installations = game_installations(library)
+    let games = Map.new<str, u64>()
+    for i in 0..installations.len() { games.insert(installations[i].id.clone(), i) }
+    let covered = Set.new<str>()
+    let rows: Vec<LibraryItem> = []
+    for i in 0..definitions.len() {
+        let def = definitions[i]
+        let id = core.history_game_id(def.game)
+        let key = LibraryKey { game_id: id.clone(), definition_id: def.trainer.id.clone(), definition_index: .Some(i) }
+        let game = if games.get_cloned(id) is .Some(index) { installations[index].clone() }
+            else { LibraryInstallation { id: id.clone(), name: def.trainer.name.clone() } }
+        let row = library_item(game, key)
+        // For manually registered titles there is no library-provided title.
+        if def.game.local_id.is_some() { row.name = def.trainer.name.clone() }
+        row.definition_name = def.trainer.name.clone()
+        row.executable = def.game.executable.clone()
+        row.file_version = .Some(def.trainer.version)
+        row.supported = def.game.builds.clone()
+        row.features = def.features.clone()
+        // A file with the same ID does not acquire a catalog's identity or version.
+        let _ = covered.insert(id.clone())
+        searchable(mut row)
+        rows.push(row)
+    }
+    for release in versions {
+        let game = if games.get_cloned(release.game_id) is .Some(i) { installations[i].clone() }
+            else { LibraryInstallation { id: release.game_id.clone(), name: release.name.clone() } }
+        let name = if release.name.is_empty() { release.definition_id.clone() } else { release.name.clone() }
+        let row = library_item(game, LibraryKey {
+            source_id: release.source_id.clone(), game_id: release.game_id.clone(), definition_id: release.definition_id.clone(),
+        })
+        row.definition_name = name
+        use_version_info(mut row, release)
+        let _ = covered.insert(release.game_id.clone())
+        searchable(mut row)
+        rows.push(row)
+    }
+    for game in installations {
+        if !covered.insert(game.id.clone()) { continue }
+        let row = library_item(game, LibraryKey { game_id: game.id.clone() })
+        searchable(mut row)
+        rows.push(row)
+    }
+    // The search index also provides a deterministic alphabetic ordering
+    // without scanning the library or inspecting processes on each search.
+    rows.sort_by { a, b => a.search_text.cmp(b.search_text) }
+    rows
+}
+
+priv fn library_active(item: LibraryItem, active: Option<LibraryActivity>) -> Option<LibraryActivity> {
+    let value = active?
+    if item.key.definition_index != .Some(value.definition_index) { return .None }
+    if value.selection is .Some(selection) &&
+        (item.key.definition_id != selection.definition || item.file_version != .Some(selection.version)) { return .None }
+    .Some(value.clone())
+}
+
+priv fn library_build_status(item: LibraryItem, active: Option<LibraryActivity>) -> core.BuildStatus {
+    let value = library_active(item, active) ?? return .Unconfirmed
+    activity_build_status(value)
+}
+
+priv fn activity_build_status(value: LibraryActivity) -> core.BuildStatus {
+    if value.compatibility is .Some(check) {
+        if check.status != .Match { return check.status }
+        if value.selection is .Some(selection) && check.observed_build == .Some(selection.build.clone()) { return .Match }
+        return .Unconfirmed
+    }
+    if value.selection.is_some() { .Match } else { .Unconfirmed }
+}
+
+priv fn library_needs_check(item: LibraryItem, active: Option<LibraryActivity>) -> bool {
+    if !item.game_available || library_build_status(item, active) != .Match { return true }
+    if library_active(item, active) is .Some(state) { return state.connection is .Unavailable | .Disconnected }
+    true
+}
+
+priv fn library_updated(item: LibraryItem) -> bool {
+    if item.installed is .Some(installed) && item.published is .Some(published) { return published > installed }
+    false
+}
+
+priv fn library_filter_matches(item: LibraryItem, filter: LibraryFilter, active: Option<LibraryActivity>) -> bool {
+    match filter {
+        .All => true,
+        .Installed => item.installed.is_some(),
+        .Update => library_updated(item),
+        .Check => library_needs_check(item, active),
+    }
+}
+
+priv fn library_selected(list: LibraryList) -> Option<LibraryItem> {
+    let index = if list.detail { list.detail_row? } else {
+        if list.cursor >= list.matches.len() { return .None }
+        list.matches[list.cursor]
+    }
+    if index < list.rows.len() { .Some(list.rows[index].clone()) } else { .None }
+}
+
+priv fn library_chosen_key(list: LibraryList) -> Option<LibraryKey> {
+    if library_selected(list) is .Some(row) { .Some(row.key.clone()) } else { .None }
+}
+
+priv fn library_filter_rows(mut list: LibraryList, preferred: Option<LibraryKey>) {
+    let query = std.text.ascii_lower_str(list.search.text.trim())
+    list.matches = []
+    list.cursor = 0
+    for i in 0..list.rows.len() {
+        let item = list.rows[i]
+        if !item.search_text.contains(query) || !library_filter_matches(item, list.filter, list.activity) { continue }
+        if preferred is .Some(key) && key == item.key { list.cursor = list.matches.len() }
+        list.matches.push(i)
+    }
+}
+
+priv fn library_search_changed(mut list: LibraryList) {
+    let preferred = library_chosen_key(list)
+    library_filter_rows(mut list, preferred)
+}
+
+priv fn library_refresh(mut list: LibraryList, library: core.Library, definitions: [core.Definition],
+    versions: [core.LibraryVersion]) {
+    let preferred = library_chosen_key(list)
+    list.rows = make_library_rows(library, definitions, versions)
+    list.warnings = library.warnings.clone()
+    list.notice = ""
+    library_filter_rows(mut list, preferred)
+    if !list.detail { return }
+    list.detail_row = .None
+    for i in 0..list.rows.len() {
+        if preferred == .Some(list.rows[i].key.clone()) {
+            list.detail_row = .Some(i)
+            let count = list.rows[i].features.len()
+            list.feature_cursor = if count > 0 { std.num.min(list.feature_cursor, count - 1) } else { 0 }
+            break
+        }
+    }
+    if list.detail_row.is_none() {
+        list.detail = false
+        list.notice = "閲覧中の項目が一覧からなくなりました"
+    }
+}
+
+priv fn open_library(mut list: LibraryList, library: core.Library, definitions: [core.Definition], versions: [core.LibraryVersion]) {
+    list.visible = true
+    list.detail = false
+    list.detail_row = .None
+    library_refresh(mut list, library, definitions, versions)
+}
+
+priv fn check_filter_changes(prior: Option<LibraryActivity>, next: Option<LibraryActivity>) -> bool {
+    if prior.is_none() != next.is_none() { return true }
+    let a = prior ?? return false
+    let b = next ?? return false
+    let status_a = activity_build_status(a)
+    let status_b = activity_build_status(b)
+    a.definition_index != b.definition_index || a.connection != b.connection || status_a != status_b
+}
+
+priv fn library_activity(mut list: LibraryList, active: Option<LibraryActivity>) {
+    let refresh = list.filter == .Check && check_filter_changes(list.activity, active)
+    list.activity = active.clone()
+    if refresh { library_search_changed(mut list) }
+}
+
+priv fn library_searching(list: LibraryList) -> bool {
+    list.visible && !list.detail && list.focus == .Search
+}

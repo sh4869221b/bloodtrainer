@@ -68,7 +68,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     c.text(62.0, 39.0, "BloodTrainer", 21.0, 1.0, 1.0, 1.0)?
     header_buttons(c, view, width)?
     if width >= 650.0 && (!view.has_next || width >= 780.0) {
-        let hint = if view.history.notice.is_empty() { "F4  履歴" } else { "履歴の保存失敗  F4" }
+        let hint = if view.history.notice.is_empty() { "F1 一覧   F4 履歴" } else { "履歴の保存失敗  F4" }
         watch_cell(c, 215.0, 37.0, std.num.min(111.0, width - 580.0), hint, 13.0)?
     }
     if view.previous_exit {
@@ -99,11 +99,18 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
             watch_cell(c, 28.0, 307.0, width - 56.0, "F2  パネル開閉      ${view.panel.caption}", 14.0)?
             watch_cell(c, 28.0, 332.0, width - 56.0, "選択したモニターに表示し、ゲームの移動やワークスペースには追従しません。", 13.0)?
         }
-        c.text(28.0, height - 17.0, "Esc   戻る", 13.0, 0.75, 0.80, 0.87)?
+        c.text(28.0, height - 17.0, "Esc   戻る     F1   ライブラリ", 13.0, 0.75, 0.80, 0.87)?
         return
     }
     if view.history_list.visible {
         paint_history(c, view.history_list, width, height)?
+        return
+    }
+    if view.browser.list.visible {
+        paint_library(c, view.browser.list, browser_panel(view.panel), width, height)?
+        if !view.ime_available && library_searching(view.browser.list) {
+            watch_cell(c, width * 0.45, 88.0, width * 0.29, "text-input-v3 非対応", 12.0)?
+        }
         return
     }
     if view.probe.visible {

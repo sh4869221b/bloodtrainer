@@ -12,7 +12,7 @@ priv fn editor_visible(view: Desktop) -> bool {
 }
 
 priv fn number_available(view: Desktop, definition: Option<core.Definition>) -> bool {
-    if !editor_visible(view) || view.probe.visible || view.session.consent != .Some(.Change) ||
+    if !editor_visible(view) || view.browser.list.visible || view.probe.visible || view.session.consent != .Some(.Change) ||
         view.cursor >= view.session.items.len() { return false }
     let .Some(def) = definition else { return false }
     let row = view.session.items[view.cursor]
@@ -34,6 +34,10 @@ priv fn input_context(view: Desktop, panel: bool) -> (u64, gui.RepeatKind) {
     }
     if view.menu || view.previous_exit || view.closing || view.session.stopping == .Unconfirmed { return (0, .None) }
     if view.history_list.visible { return (HISTORY_ROWS, .Row) }
+    if view.browser.list.visible {
+        if library_searching(view.browser.list) { return (LIBRARY_FIELD, .Caret) }
+        return (LIBRARY_FIELD + 1, .Row)
+    }
     if view.probe.visible {
         if view.text.slot.is_some() { return (view.text.id, .Caret) }
         return (INSPECT_ROWS, .Row)
@@ -48,7 +52,12 @@ priv fn sync_input(mut view: Desktop, mut window: gui.Window, definition: Option
     let panel = window.keyboard_panel()
     let manager = window.keyboard_focused() && !panel && editor_visible(view)
     let focus: Option<gui.TextFocus> = .None
-    if manager && view.probe.visible {
+    if manager && library_searching(view.browser.list) {
+        focus = .Some(gui.TextFocus {
+            field: LIBRARY_FIELD, edit: view.browser.list.search.clone(),
+            rect: library_caret(view.browser.list, window.main.width.to_f64()), ime: true,
+        })
+    } else if manager && view.probe.visible && !view.browser.list.visible {
         if form_field(view.probe, mut view.text, window.main.width.to_f64(), window.main.height.to_f64()) is .Some(field) {
             focus = .Some(gui.TextFocus { field: field.id, edit: field.edit, rect: field.rect, ime: field.ime })
         }
@@ -56,6 +65,7 @@ priv fn sync_input(mut view: Desktop, mut window: gui.Window, definition: Option
         if view.text.slot.is_some() { form_cancel(mut view.probe, mut view.text) }
         if manager && number_available(view, definition) { focus = .Some(number_focus(view.editor, view.cursor)) }
     }
+    if !manager || !library_searching(view.browser.list) { browser_cancel(mut view.browser) }
     window.text_focus(false, focus)?
     let (field, _) = input_context(view, panel)
     window.repeat_context(if window.keyboard_focused() { field } else { 0 })
@@ -135,7 +145,7 @@ priv fn edit_number_key(mut view: Desktop, mut window: gui.Window, key: u32, mod
 
 priv fn manager_text(mut view: Desktop, mut window: gui.Window, definition: Option<core.Definition>, input: gui.Event)
     -> bool needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
-    if !editor_visible(view) { return false }
+    if !editor_visible(view) || view.browser.list.visible { return false }
     if input is .Ime(update) {
         if view.probe.visible {
             let _ = form_ime(mut view.probe, mut view.text, update)
