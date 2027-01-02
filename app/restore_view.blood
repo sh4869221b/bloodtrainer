@@ -24,6 +24,8 @@ priv fn review_key(mut view: Desktop, key: u32) {
 priv fn start_review(mut view: Desktop, gate: core.TransferGate, destination: core.Destination, now: u64) {
     clear_input(mut view)
     view.history_list = HistoryList {}
+    view.browser.list.visible = false
+    browser_cancel(mut view.browser)
     if !(destination is .Item(_)) {
         cancel_search(mut view.probe, gate)
         view.probe.visible = false

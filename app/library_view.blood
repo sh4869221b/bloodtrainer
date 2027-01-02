@@ -1,0 +1,542 @@
+namespace bloodtrainer
+
+priv enum LibraryAction {
+    None, Close, Refresh, SelectDefinition(u64), History(str), PanelItem(u64), Output, Mode, Text(gui.TextAction),
+}
+
+priv const LIBRARY_START: u64 = 0x1000000
+priv const LIBRARY_SEARCH: u64 = LIBRARY_START
+priv const LIBRARY_FILTER_PREV: u64 = LIBRARY_START + 1
+priv const LIBRARY_FILTER_FOCUS: u64 = LIBRARY_START + 2
+priv const LIBRARY_FILTER_NEXT: u64 = LIBRARY_START + 3
+priv const LIBRARY_BACK: u64 = LIBRARY_START + 4
+priv const LIBRARY_PAGE: u64 = LIBRARY_START + 5
+priv const LIBRARY_HISTORY: u64 = LIBRARY_START + 6
+priv const LIBRARY_USE: u64 = LIBRARY_START + 7
+priv const LIBRARY_OUTPUT: u64 = LIBRARY_START + 8
+priv const LIBRARY_MODE: u64 = LIBRARY_START + 9
+priv const LIBRARY_REFRESH: u64 = LIBRARY_START + 10
+priv const LIBRARY_ROWS: u64 = LIBRARY_START + 16
+
+priv fn library_enter(key: u32) -> bool { key == 0xff0d || key == 0xff8d }
+
+priv fn library_filter_label(filter: LibraryFilter) -> str {
+    match filter {
+        .All => "すべて", .Installed => "導入済み", .Update => "更新あり", .Check => "要確認",
+    }
+}
+
+priv fn library_next_filter(filter: LibraryFilter, forward: bool) -> LibraryFilter {
+    let items: Vec<LibraryFilter> = [.All, .Installed, .Update, .Check]
+    items[search_index(items, filter, forward)]
+}
+
+priv fn library_next_focus(focus: LibraryFocus, forward: bool) -> LibraryFocus {
+    let items: Vec<LibraryFocus> = [.Search, .Filter, .Games]
+    items[search_index(items, focus, forward)]
+}
+
+priv fn library_open_detail(mut list: LibraryList) {
+    if list.cursor >= list.matches.len() { return }
+    list.detail_row = .Some(list.matches[list.cursor])
+    list.detail = true
+    list.feature_cursor = 0
+    list.feature_page = false
+    list.search.cancel_preedit()
+}
+
+priv fn library_detail_key(mut list: LibraryList, key: u32) -> LibraryAction {
+    if key == 0xff1b {
+        list.detail = false
+        list.detail_row = .None
+        list.focus = .Games
+        return .None
+    }
+    let .Some(row) = library_selected(list) else { return .None }
+    if key == 'h' || key == 'H' { return .History(row.key.game_id.clone()) }
+    if key == 's' || key == 'S' {
+        if row.key.definition_index is .Some(i) { return .SelectDefinition(i) }
+        list.notice = "利用するゲーム別定義を開いてください"
+        return .None
+    }
+    if key == 0xff09 || key == 0xfe20 {
+        list.feature_page = !list.feature_page
+        return .None
+    }
+    if !row.features.is_empty() {
+        match key {
+            0xff52 => if list.feature_cursor > 0 { list.feature_cursor -= 1 },
+            0xff54 => list.feature_cursor = std.num.min(list.feature_cursor + 1, row.features.len() - 1),
+            0xff55 => list.feature_cursor -= std.num.min(list.feature_cursor, 8u64),
+            0xff56 => list.feature_cursor = std.num.min(list.feature_cursor + 8, row.features.len() - 1),
+            _ => (),
+        }
+    }
+    if key is 'p' | 'P' | 'o' | 'O' | 'm' | 'M' | 0x20 {
+        if library_active(row, list.activity).is_none() {
+            list.notice = "使用する定義を切り替えてからパネルを設定してください"
+            return .None
+        }
+        if key == 'o' || key == 'O' { return .Output }
+        if key == 'm' || key == 'M' { return .Mode }
+        if list.feature_cursor < row.features.len() { return .PanelItem(list.feature_cursor) }
+    }
+    .None
+}
+
+priv fn library_key(mut list: LibraryList, key: u32, modifiers: gui.TextModifiers) -> LibraryAction {
+    list.notice = ""
+    if library_searching(list) && !list.search.preedit.is_empty() {
+        let action = list.search.key(key, modifiers)
+        if action == .Handled { library_search_changed(mut list) }
+        return .Text(action)
+    }
+    if !modifiers.ctrl && key == 0xffc2 { return .Refresh } // F5
+    if list.detail { return if modifiers.ctrl { .None } else { library_detail_key(mut list, key) } }
+    if !modifiers.ctrl {
+        if key == 0xff1b {
+            list.visible = false
+            list.search.cancel_preedit()
+            return .Close
+        }
+        if key == 0xff09 || key == 0xfe20 {
+            list.focus = library_next_focus(list.focus, !modifiers.shift && key != 0xfe20)
+            list.search.cancel_preedit()
+            return .None
+        }
+        if library_enter(key) {
+            if list.focus != .Games { list.focus = .Games } else { library_open_detail(mut list) }
+            return .None
+        }
+        if list.focus == .Filter && (key == 0xff51 || key == 0xff53) {
+            list.filter = library_next_filter(list.filter, key == 0xff53)
+            library_search_changed(mut list)
+            return .None
+        }
+        if list.focus == .Games && !list.matches.is_empty() {
+            match key {
+                0xff52 => if list.cursor > 0 { list.cursor -= 1 },
+                0xff54 => list.cursor = std.num.min(list.cursor + 1, list.matches.len() - 1),
+                0xff55 => list.cursor -= std.num.min(list.cursor, 8u64),
+                0xff56 => list.cursor = std.num.min(list.cursor + 8, list.matches.len() - 1),
+                _ => (),
+            }
+            return .None
+        }
+    }
+    if library_searching(list) {
+        let action = edit_form_key(mut list.search, key, modifiers, .Text)
+        if action == .Handled { library_search_changed(mut list) }
+        return .Text(action)
+    }
+    .None
+}
+
+priv fn library_search_rect(width: f64) -> gui.Rect {
+    let filter = std.num.min(190.0, width * 0.36)
+    gui.Rect { x: 28.0, y: 118.0, width: std.num.max(0.0, width - 64.0 - filter), height: 39.0 }
+}
+
+priv fn library_filter_rect(width: f64, part: u64) -> gui.Rect {
+    let search = library_search_rect(width)
+    let x = search.x + search.width + 8.0
+    let w = width - x - 28.0
+    let arrow = std.num.min(w * 0.23, 30.0)
+    if part == 0 { return gui.Rect { x, y: search.y, width: arrow, height: search.height } }
+    if part == 2 { return gui.Rect { x: x + w - arrow, y: search.y, width: arrow, height: search.height } }
+    gui.Rect { x: x + arrow, y: search.y, width: w - 2.0 * arrow, height: search.height }
+}
+
+priv fn library_nav_rect(width: f64, slot: u64) -> gui.Rect {
+    let w = (width - 56.0 - 3.0 * 6.0) / 4.0
+    gui.Rect { x: 28.0 + slot.to_f64() * (w + 6.0), y: 118.0, width: w, height: 26.0 }
+}
+
+priv fn library_refresh_rect(width: f64) -> gui.Rect {
+    gui.Rect { x: width - 118.0, y: 70.0, width: 90.0, height: 25.0 }
+}
+
+priv fn library_settings_rect(width: f64, top: f64, mode: bool) -> gui.Rect {
+    let w = (width - 62.0) / 2.0
+    gui.Rect { x: if mode { 34.0 + w } else { 28.0 }, y: top, width: w, height: 24.0 }
+}
+
+priv fn library_caret(list: LibraryList, width: f64) -> gui.Rect {
+    caret_rectangle(library_search_rect(width), list.search)
+}
+
+priv fn version_text(version: Option<core.Version>, missing: str) -> str {
+    if version is .Some(v) { "${v.major}.${v.minor}.${v.patch}" } else { missing.clone() }
+}
+
+priv fn library_versions_text(item: LibraryItem) -> str {
+    let installed = version_text(item.installed, if item.registry_known { "未導入" } else { "未取得" })
+    let released = version_text(item.published, "未取得")
+    "導入 $installed   配布 $released"
+}
+
+priv fn library_file_text(item: LibraryItem) -> str {
+    if item.file_version.is_some() { "--file v${version_text(item.file_version, "")}" } else { "定義未読込" }
+}
+
+priv fn build_status_label(status: core.BuildStatus) -> str {
+    match status {
+        .Match => "一致", .Unconfirmed => "未確認", .Mismatch => "不一致", .KnownIssue => "既知の不具合",
+    }
+}
+
+priv fn paint_library_status(c: gui.Canvas, status: core.BuildStatus, x: f64, y: f64, width: f64, text: str)
+    needs { gui.Native } fails { gui.WindowError } {
+    let color: (f64, f64, f64) = match status {
+        .Match => (0.56, 0.88, 0.78),
+        .Unconfirmed => (0.98, 0.80, 0.60),
+        .Mismatch | .KnownIssue => (1.0, 0.52, 0.49),
+    }
+    c.clip(gui.Rect { x, y: y - 16.0, width: std.num.max(0.0, width), height: 21.0 })
+    defer c.unclip()
+    c.text(x, y, text, 13.0, color.0, color.1, color.2)?
+}
+
+priv fn library_connection_text(item: LibraryItem, active: Option<LibraryActivity>) -> str {
+    if library_active(item, active) is .Some(value) { return connection_name(value.connection) }
+    "接続未確認"
+}
+
+priv fn library_reason(item: LibraryItem, active: Option<LibraryActivity>) -> str {
+    if library_active(item, active) is .Some(value) {
+        if value.compatibility is .Some(check) {
+            if check.status == .Match && activity_build_status(value) != .Match { return "実行対象が照合結果と一致していません" }
+            return check.reason.clone()
+        }
+        if !value.detail.is_empty() { return value.detail.clone() }
+        if value.selection.is_some() { return "実行ビルドを照合済み" }
+    }
+    if !item.game_available { return "ゲームの本体・登録を確認してください" }
+    if item.installations > 1 { return "複数のインストール先が検出されました。実行対象を確認してください" }
+    "実行時の版と接続は未確認です"
+}
+
+priv fn library_active_text(list: LibraryList) -> str {
+    let active = list.activity ?? return "操作中の定義なし"
+    for row in list.rows {
+        if library_active(row, list.activity).is_some() {
+            return "使用中  ${row.name}  /  ${connection_name(active.connection)}"
+        }
+    }
+    "使用中の定義は現在の一覧にありません"
+}
+
+priv fn library_list_bounds(cursor: u64, rows: u64, count: u64) -> (u64, u64) {
+    if count == 0 || rows == 0 { return (0, 0) }
+    let selected = std.num.min(cursor, rows - 1)
+    let first = if selected < count { 0u64 } else { selected + 1 - count }
+    (first, std.num.min(first + count, rows))
+}
+
+priv fn library_game_bounds(list: LibraryList, height: f64) -> (u64, u64) {
+    let count = (std.num.max(0.0, height - 185.0 - 52.0) / 50.0).to_u64()
+    library_list_bounds(list.cursor, list.matches.len(), count)
+}
+
+priv fn library_game_rect(width: f64, slot: u64) -> gui.Rect {
+    gui.Rect { x: 28.0, y: 185.0 + slot.to_f64() * 50.0, width: width - 56.0, height: 49.0 }
+}
+
+priv fn library_feature_top(list: LibraryList, height: f64) -> Option<f64> {
+    if list.feature_page { return .Some(168.0) }
+    if height >= 435.0 { .Some(268.0) } else { .None }
+}
+
+priv fn library_feature_bounds(list: LibraryList, row: LibraryItem, top: f64, bottom: f64) -> (u64, u64) {
+    let count = (std.num.max(0.0, bottom - top - 28.0 - 26.0) / 31.0).to_u64()
+    library_list_bounds(list.feature_cursor, row.features.len(), count)
+}
+
+priv fn library_feature_rect(width: f64, top: f64, slot: u64, toggle: bool) -> gui.Rect {
+    let x = width * 0.81
+    let y = top + 28.0 + slot.to_f64() * 31.0
+    if toggle { gui.Rect { x, y, width: width - 28.0 - x, height: 30.0 } }
+    else { gui.Rect { x: 28.0, y, width: x - 28.0, height: 30.0 } }
+}
+
+priv fn library_add_widget(mut layout: gui.Layout, id: u64, bounds: gui.Rect, enabled: bool = true) {
+    layout.widgets.push(gui.Widget { id, bounds, clip: bounds, role: .Select, enabled })
+}
+
+priv fn library_layout(mut layout: gui.Layout, list: LibraryList, width: f64, height: f64) {
+    if !list.visible { return }
+    if !list.detail {
+        library_add_widget(mut layout, LIBRARY_SEARCH, library_search_rect(width))
+        library_add_widget(mut layout, LIBRARY_FILTER_PREV, library_filter_rect(width, 0))
+        library_add_widget(mut layout, LIBRARY_FILTER_FOCUS, library_filter_rect(width, 1))
+        library_add_widget(mut layout, LIBRARY_FILTER_NEXT, library_filter_rect(width, 2))
+        library_add_widget(mut layout, LIBRARY_REFRESH, library_refresh_rect(width))
+        let (start, end) = library_game_bounds(list, height)
+        for i in start..end {
+            library_add_widget(mut layout, LIBRARY_ROWS + 3 * list.matches[i], library_game_rect(width, i - start))
+        }
+        return
+    }
+    let row = library_selected(list) ?? return
+    library_add_widget(mut layout, LIBRARY_BACK, library_nav_rect(width, 0))
+    library_add_widget(mut layout, LIBRARY_PAGE, library_nav_rect(width, 1))
+    library_add_widget(mut layout, LIBRARY_HISTORY, library_nav_rect(width, 2))
+    library_add_widget(mut layout, LIBRARY_USE, library_nav_rect(width, 3), row.key.definition_index.is_some())
+    let top = library_feature_top(list, height) ?? return
+    let active = library_active(row, list.activity).is_some()
+    library_add_widget(mut layout, LIBRARY_OUTPUT, library_settings_rect(width, top, false), active)
+    library_add_widget(mut layout, LIBRARY_MODE, library_settings_rect(width, top, true), active)
+    let (start, end) = library_feature_bounds(list, row, top, height - 58.0)
+    for i in start..end {
+        library_add_widget(mut layout, LIBRARY_ROWS + i * 3 + 1, library_feature_rect(width, top, i - start, false))
+        library_add_widget(mut layout, LIBRARY_ROWS + i * 3 + 2, library_feature_rect(width, top, i - start, true), active)
+    }
+}
+
+priv fn library_click(mut list: LibraryList, id: u64) -> LibraryAction {
+    if !list.visible { return .None }
+    list.notice = ""
+    if list.detail {
+        if id == LIBRARY_BACK { return library_detail_key(mut list, 0xff1b) }
+        if id == LIBRARY_PAGE { return library_detail_key(mut list, 0xff09) }
+        if id == LIBRARY_HISTORY { return library_detail_key(mut list, 'h') }
+        if id == LIBRARY_USE { return library_detail_key(mut list, 's') }
+        if id == LIBRARY_OUTPUT { return library_detail_key(mut list, 'o') }
+        if id == LIBRARY_MODE { return library_detail_key(mut list, 'm') }
+        if id < LIBRARY_ROWS { return .None }
+        let slot = (id - LIBRARY_ROWS) / 3
+        let part = (id - LIBRARY_ROWS) % 3
+        let row = library_selected(list) ?? return .None
+        if part == 0 || slot >= row.features.len() { return .None }
+        list.feature_cursor = slot
+        if part == 2 { return library_detail_key(mut list, 'p') }
+        return .None
+    }
+    if id == LIBRARY_SEARCH { list.focus = .Search; return .None }
+    if id == LIBRARY_REFRESH { return .Refresh }
+    if id == LIBRARY_FILTER_PREV || id == LIBRARY_FILTER_FOCUS || id == LIBRARY_FILTER_NEXT {
+        list.focus = .Filter
+        list.search.cancel_preedit()
+        if id != LIBRARY_FILTER_FOCUS {
+            list.filter = library_next_filter(list.filter, id == LIBRARY_FILTER_NEXT)
+            library_search_changed(mut list)
+        }
+        return .None
+    }
+    if id >= LIBRARY_ROWS && (id - LIBRARY_ROWS) % 3 == 0 {
+        let index = (id - LIBRARY_ROWS) / 3
+        for i in 0..list.matches.len() {
+            if list.matches[i] != index { continue }
+            list.cursor = i
+            list.focus = .Games
+            library_open_detail(mut list)
+            break
+        }
+    }
+    .None
+}
+
+priv fn paint_library_button(c: gui.Canvas, rect: gui.Rect, label: str, enabled: bool = true)
+    needs { gui.Native } fails { gui.WindowError } {
+    if enabled {
+        c.fill(rect.x, rect.y, rect.width, rect.height, 0.22, 0.25, 0.30)
+        watch_cell(c, rect.x + 7.0, rect.y + 17.0, rect.width - 14.0, label, 12.0)?
+    } else {
+        c.fill(rect.x, rect.y, rect.width, rect.height, 0.14, 0.15, 0.18)
+        c.clip(rect)
+        defer c.unclip()
+        c.text(rect.x + 7.0, rect.y + 17.0, label, 12.0, 0.48, 0.50, 0.56)?
+    }
+}
+
+priv fn paint_library_list(c: gui.Canvas, list: LibraryList, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let w = width - 56.0
+    c.text(28.0, 89.0, "ライブラリ", 22.0, 0.98, 0.98, 1.0)?
+    watch_cell(c, width * 0.45, 88.0, width * 0.55 - 122.0, "${list.matches.len()} / ${list.rows.len()} 件", 13.0)?
+    paint_library_button(c, library_refresh_rect(width), "再検出 F5")?
+    watch_cell(c, 28.0, 110.0, w, library_active_text(list), 13.0)?
+    let search = library_search_rect(width)
+    c.fill(search.x, search.y, search.width, search.height, 0.16, 0.18, 0.22)
+    if list.focus == .Search { c.fill(search.x, search.y, 3.0, search.height, 1.0, 0.36, 0.32) }
+    watch_cell(c, search.x + 9.0, search.y + 13.0, search.width - 18.0, "名称検索", 11.0)?
+    let query = if library_searching(list) { visible_form_edit(list.search, search.width).display() } else { list.search.text.clone() }
+    watch_cell(c, search.x + 9.0, search.y + 32.0, search.width - 18.0, query, 15.0)?
+    let prev = library_filter_rect(width, 0)
+    let filter = library_filter_rect(width, 1)
+    let next = library_filter_rect(width, 2)
+    c.fill(filter.x, filter.y, filter.width, filter.height, 0.16, 0.18, 0.22)
+    if list.focus == .Filter { c.fill(filter.x, filter.y, 3.0, filter.height, 1.0, 0.36, 0.32) }
+    watch_cell(c, filter.x + 7.0, filter.y + 13.0, filter.width - 14.0, "絞り込み", 11.0)?
+    watch_cell(c, filter.x + 7.0, filter.y + 32.0, filter.width - 14.0, library_filter_label(list.filter), 15.0)?
+    c.fill(prev.x, prev.y, prev.width, prev.height, 0.22, 0.25, 0.30)
+    c.fill(next.x, next.y, next.width, next.height, 0.22, 0.25, 0.30)
+    watch_cell(c, prev.x + 9.0, prev.y + 26.0, prev.width - 12.0, "‹", 18.0)?
+    watch_cell(c, next.x + 9.0, next.y + 26.0, next.width - 12.0, "›", 18.0)?
+    c.fill(28.0, 163.0, w, 22.0, 0.15, 0.17, 0.21)
+    watch_cell(c, 40.0, 179.0, width * 0.51 - 40.0, "ゲーム / 定義", 12.0)?
+    watch_cell(c, width * 0.51, 179.0, width * 0.25 - 4.0, "互換性", 12.0)?
+    watch_cell(c, width * 0.76, 179.0, width * 0.24 - 28.0, "接続", 12.0)?
+    let (start, end) = library_game_bounds(list, height)
+    for i in start..end {
+        let item = list.rows[list.matches[i]]
+        let rect = library_game_rect(width, i - start)
+        let y = rect.y
+        c.fill(rect.x, y, rect.width, rect.height, 0.11, 0.13, 0.16)
+        if i == list.cursor {
+            c.fill(rect.x, y, rect.width, rect.height, 0.20, 0.22, 0.27)
+            if list.focus == .Games { c.fill(rect.x, y, 3.0, rect.height, 1.0, 0.36, 0.32) }
+        }
+        let status = library_build_status(item, list.activity)
+        let active = if library_active(item, list.activity).is_some() { "◆ " } else { "" }
+        let name = if item.definition_name.is_empty() || item.definition_name == item.name { item.name.clone() }
+            else { "${item.name} / ${item.definition_name}" }
+        watch_cell(c, 40.0, y + 18.0, width * 0.51 - 45.0, "$active$name", 15.0)?
+        paint_library_status(c, status, width * 0.51, y + 18.0, width * 0.25 - 4.0, build_status_label(status))?
+        watch_cell(c, width * 0.76, y + 18.0, width * 0.24 - 28.0, library_connection_text(item, list.activity), 12.0)?
+        watch_cell(c, 40.0, y + 33.0, width * 0.62 - 45.0, library_versions_text(item), 12.0)?
+        let update = if library_updated(item) { "  更新あり" } else { "" }
+        watch_cell(c, width * 0.62, y + 33.0, width * 0.38 - 28.0, "${library_file_text(item)}$update", 12.0)?
+        watch_cell(c, 40.0, y + 46.0, w - 24.0, library_reason(item, list.activity), 10.0)?
+    }
+    if list.matches.is_empty() { watch_cell(c, 40.0, 210.0, w - 24.0, "条件に一致するゲームがありません", 15.0)? }
+    let warning = if list.warnings.is_empty() { "" }
+        else { "検出エラー ${list.warnings.len()} 件  ${list.warnings[0].reason}" }
+    watch_cell(c, 28.0, height - 36.0, w, if list.notice.is_empty() { warning } else { list.notice.clone() }, 12.0)?
+    watch_cell(c, 28.0, height - 20.0, w, "Tab 欄移動    ←→ 絞り込み    ↑↓ 選択    Enter 詳細", 12.0)?
+    watch_cell(c, 28.0, height - 5.0, w, "F5 再検出    PgUp/PgDn ページ    Esc 戻る", 12.0)?
+}
+
+priv fn library_installation_text(item: LibraryItem) -> str {
+    if !item.game_available {
+        return if item.installations > 0 { "本体が見つかりません" } else { "本体未登録" }
+    }
+    let number = item.disk_build ?? "未取得"
+    "${item.installations} 箇所   ディスク Build $number"
+}
+
+priv fn library_proton_versions(active: Option<LibraryActivity>) -> (str, str) {
+    let .Some(state) = active else { return ("未確認", "未取得") }
+    let configured = (state.configured_proton ?? "未取得").clone()
+    if state.selection is .Some(selection) {
+        ((selection.game.proton_version ?? "未確認").clone(), configured)
+    } else { ("未確認", configured) }
+}
+
+priv fn library_observed_build(active: Option<LibraryActivity>) -> str {
+    if active is .Some(state) {
+        if state.compatibility is .Some(check) && check.observed_build is .Some(observed) { return observed.clone() }
+        if state.selection is .Some(selection) { return selection.build.clone() }
+    }
+    "未確認"
+}
+
+priv fn library_report_text(check: core.BuildCheck) -> str {
+    if check.reports.is_empty() { return "確認日時  ${check.checked_at}" }
+    let report = check.reports[0]
+    let source = if report.source == .Author { "作者確認" } else { "利用者報告" }
+    let finding = match report.finding {
+        .Verified => "検証済み", .Ambiguous => "同一番号の異なる版", .KnownIssue => "既知の不具合",
+    }
+    let authors = 0u64
+    let users = 0u64
+    for item in check.reports {
+        if item.source == .Author { authors += 1 } else { users += 1 }
+    }
+    "作者 $authors / 利用者 $users   $source $finding  ${report.checked_at}  ${report.reason}"
+}
+
+priv fn panel_item_shown(panel: LibraryPanel, index: u64) -> bool {
+    if panel.shown is .Some(items) { return items.contains(index) }
+    true
+}
+
+priv fn paint_library_features(c: gui.Canvas, list: LibraryList, row: LibraryItem, panel: LibraryPanel,
+    width: f64, top: f64, bottom: f64) needs { gui.Native } fails { gui.WindowError } {
+    let w = width - 56.0
+    let active = library_active(row, list.activity).is_some()
+    if active {
+        let output = if panel.output.is_empty() { "未選択" } else { panel.output.clone() }
+        let mode = if panel.mode.is_empty() { "非表示" } else { panel.mode.clone() }
+        paint_library_button(c, library_settings_rect(width, top, false), "O 出力  $output")?
+        paint_library_button(c, library_settings_rect(width, top, true), "M モード  $mode")?
+    } else { watch_cell(c, 28.0, top + 16.0, w, "S  使用定義を切り替えるとパネルを設定できます", 13.0)? }
+    let start_y = top + 28.0
+    if row.features.is_empty() {
+        watch_cell(c, 40.0, start_y + 23.0, w - 24.0, "読み込まれた機能はありません", 15.0)?
+        return
+    }
+    let (start, end) = library_feature_bounds(list, row, top, bottom)
+    for i in start..end {
+        let feature = row.features[i]
+        let select = library_feature_rect(width, top, i - start, false)
+        let toggle = library_feature_rect(width, top, i - start, true)
+        let y = select.y
+        c.fill(select.x, y, select.width, select.height, 0.11, 0.13, 0.16)
+        if i == list.feature_cursor {
+            c.fill(select.x, y, select.width, select.height, 0.20, 0.22, 0.27)
+            c.fill(select.x, y, 3.0, select.height, 1.0, 0.36, 0.32)
+        }
+        let group = feature.group ?? "その他"
+        watch_cell(c, 40.0, y + 20.0, width * 0.25 - 45.0, group, 12.0)?
+        watch_cell(c, width * 0.25, y + 20.0, width * 0.40 - 5.0, feature.name, 14.0)?
+        watch_cell(c, width * 0.65, y + 20.0, width * 0.16 - 4.0,
+            "${control_name(feature.control)} ${feature.unit ?? ""}", 12.0)?
+        let shown = if active { if panel_item_shown(panel, i) { "■ 表示" } else { "□ 非表示" } } else { "閲覧のみ" }
+        paint_library_button(c, toggle, shown, active)?
+    }
+    if list.feature_cursor < row.features.len() && bottom - start_y >= 26.0 {
+        let selected = row.features[list.feature_cursor]
+        watch_cell(c, 40.0, bottom - 5.0, w - 24.0,
+            "${selected.name}  ${selected.description ?? selected.id.clone()}", 12.0)?
+    }
+}
+
+priv fn paint_library_detail(c: gui.Canvas, list: LibraryList, row: LibraryItem, panel: LibraryPanel,
+    width: f64, height: f64) needs { gui.Native } fails { gui.WindowError } {
+    let w = width - 56.0
+    let active = library_active(row, list.activity)
+    let status = library_build_status(row, list.activity)
+    let marker = if active.is_some() { "使用中の定義" } else { "閲覧のみ" }
+    watch_cell(c, 28.0, 90.0, width * 0.72 - 28.0, row.name, 22.0)?
+    watch_cell(c, width * 0.72, 90.0, width * 0.28 - 28.0, marker, 13.0)?
+    watch_cell(c, 28.0, 110.0, w, "${row.key.game_id}   ${row.key.definition_id}   ${row.executable}", 13.0)?
+    paint_library_button(c, library_nav_rect(width, 0), "Esc 戻る")?
+    paint_library_button(c, library_nav_rect(width, 1), if list.feature_page { "Tab 概要" } else { "Tab 機能" })?
+    paint_library_button(c, library_nav_rect(width, 2), "H 履歴")?
+    paint_library_button(c, library_nav_rect(width, 3), "S 使用定義", row.key.definition_index.is_some())?
+    if list.feature_page {
+        watch_cell(c, 28.0, 163.0, w, "機能グループ ${row.features.len()} 項目", 14.0)?
+    } else {
+        watch_cell(c, 28.0, 160.0, w, "ゲーム本体 ${library_installation_text(row)}", 13.0)?
+        watch_cell(c, 28.0, 177.0, w, "${library_versions_text(row)}   ${library_file_text(row)}", 13.0)?
+        let build = library_observed_build(active)
+        watch_cell(c, 28.0, 194.0, w, "実行 Build $build   /   ${library_connection_text(row, list.activity)}", 13.0)?
+        let (proton, configured) = library_proton_versions(active)
+        watch_cell(c, 28.0, 211.0, w, "実行 Proton  $proton", 13.0)?
+        watch_cell(c, 28.0, 228.0, width * 0.59 - 28.0, "設定 Proton  $configured", 13.0)?
+        paint_library_status(c, status, width * 0.59, 228.0, width * 0.41 - 28.0, "互換性  ${build_status_label(status)}")?
+        watch_cell(c, 28.0, 244.0, w, library_reason(row, list.activity), 12.0)?
+        if active is .Some(state) && state.compatibility is .Some(check) {
+            watch_cell(c, 28.0, 260.0, w, library_report_text(check), 12.0)?
+        } else if !row.supported.is_empty() {
+            watch_cell(c, 28.0, 260.0, w, "定義の対応ビルド  ${std.text.join(row.supported, ", ")}", 12.0)?
+        }
+    }
+    if library_feature_top(list, height) is .Some(top) {
+        paint_library_features(c, list, row, panel, width, top, height - 58.0)?
+    }
+    let warning = if active is .Some(state) && !state.detail.is_empty() && state.detail != library_reason(row, list.activity) {
+        state.detail.clone()
+    } else if list.warnings.is_empty() { "" } else { "検出エラー ${list.warnings.len()} 件  ${list.warnings[0].reason}" }
+    watch_cell(c, 28.0, height - 36.0, w, if list.notice.is_empty() { warning } else { list.notice.clone() }, 12.0)?
+    watch_cell(c, 28.0, height - 20.0, w, "S 使用定義を選択    H 履歴    Tab 概要/機能    Esc 戻る", 12.0)?
+    watch_cell(c, 28.0, height - 5.0, w, "↑↓ 機能選択    P 表示項目    O 出力    M 表示モード", 12.0)?
+}
+
+priv fn paint_library(c: gui.Canvas, list: LibraryList, panel: LibraryPanel, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.fill(0.0, 62.0, width, std.num.max(0.0, height - 62.0), 0.073, 0.083, 0.105)
+    if list.detail && library_selected(list) is .Some(row) { paint_library_detail(c, list, row, panel, width, height)? }
+    else { paint_library_list(c, list, width, height)? }
+}

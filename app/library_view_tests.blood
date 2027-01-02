@@ -1,0 +1,170 @@
+namespace bloodtrainer
+
+priv fn library_test_definition(id: str, name: str, game: core.BuildFields) -> core.Definition {
+    core.Definition {
+        trainer: core.Trainer { id: id.clone(), name: name.clone(), author: "Test", license: "MIT", language: "ja",
+            version: core.Version { major: 1, minor: 0, patch: 0 } },
+        game: game.clone(), builds: [], features: [core.Feature { id: "balance", name: "所持金", target: "wallet",
+            control: .Display, description: .None, group: .Some("基本"), unit: .None, restore: .None }],
+    }
+}
+
+priv fn library_test_local(id: str, name: str) -> core.Definition {
+    library_test_definition(id, name, core.BuildFields { local_id: .Some(id.clone()), executable: "Game.exe", builds: ["1.0.0.0"] })
+}
+
+test "registry filters distinguish file versions from installed and released definition versions" {
+    let lib = core.Library { steam: [
+        core.SteamGame { app_id: 7, name: "Relay", install_dir: "/first", build_id: "100" },
+        core.SteamGame { app_id: 7, name: "Relay", install_dir: "/second", build_id: "101" },
+    ], local: [core.LocalGame { local_id: "port", executable: "/port/Game.exe", available: true }] }
+    let def = library_test_local("port", "港のゲーム")
+    let versions = [
+        LibraryVersion { game_id: "steam:7", definition_id: "one", name: "One",
+            installed: .Some(core.Version { major: 1, minor: 9, patch: 0 }),
+            published: .Some(core.Version { major: 1, minor: 10, patch: 0 }) },
+        LibraryVersion { game_id: "steam:7", definition_id: "two", name: "Two",
+            installed: .Some(core.Version { major: 2, minor: 0, patch: 0 }),
+            published: .Some(core.Version { major: 1, minor: 9, patch: 0 }) },
+    ]
+    let list = LibraryList {}
+    open_library(mut list, lib, [def], versions)
+    assert list.rows.len() == 3 && list.matches.len() == 3
+    list.search = gui.text_edit("港")
+    library_search_changed(mut list)
+    assert list.matches.len() == 1
+    let file = library_selected(list).get()?
+    assert library_file_text(file) == "--file v1.0.0"
+    assert library_versions_text(file) == "導入 未取得   配布 未取得"
+    list.search = gui.text_edit("RELAY")
+    list.filter = .Installed
+    library_search_changed(mut list)
+    assert list.matches.len() == 2
+    list.filter = .Update
+    library_search_changed(mut list)
+    assert list.matches.len() == 1
+    let updated = library_selected(list).get()?
+    assert updated.key.definition_id == "one" && updated.installations == 2 && updated.disk_build.is_none()
+    assert library_versions_text(updated) == "導入 1.9.0   配布 1.10.0"
+    assert library_file_text(updated) == "定義未読込"
+    assert library_build_status(updated, .None) == .Unconfirmed
+}
+
+test "library search consumes IME composition and opens the filtered row only after commit" {
+    let list = LibraryList {}
+    open_library(mut list, core.Library {}, [library_test_local("port", "港"), library_test_local("land", "Land")], [])
+    assert library_searching(list) && list.matches.len() == 2
+    assert list.search.apply_ime(gui.ImeUpdate { surface: 1, field: 1, preedit: "みなと", caret_begin: 9, caret_end: 9 })
+    assert library_key(mut list, 0xff0d, gui.TextModifiers {}) is .Text(_)
+    assert !list.detail && library_searching(list)
+    assert list.search.apply_ime(gui.ImeUpdate { surface: 1, field: 1, commit: "港" })
+    library_search_changed(mut list)
+    assert list.matches.len() == 1 && library_selected(list).get()?.key.game_id == "local:port"
+    let rect = library_search_rect(480.0)
+    let caret = library_caret(list, 480.0)
+    assert caret.x >= rect.x && caret.x <= rect.x + rect.width
+    assert library_key(mut list, 0xff0d, gui.TextModifiers {}) is .None
+    assert list.focus == .Games && !list.detail
+    assert library_key(mut list, 0xff0d, gui.TextModifiers {}) is .None
+    assert list.detail && library_selected(list).get()?.key.game_id == "local:port"
+}
+
+test "library detail and runtime activity remain independent until an explicit switch request" {
+    let first = library_test_local("alpha", "Alpha")
+    let second = library_test_local("beta", "Beta")
+    let lib = core.Library { local: [
+        core.LocalGame { local_id: "alpha", executable: "/alpha/Game.exe", available: true },
+        core.LocalGame { local_id: "beta", executable: "/beta/Game.exe", available: true },
+    ] }
+    let list = LibraryList {}
+    open_library(mut list, lib, [first.clone(), second.clone()], [])
+    let active = LibraryActivity { definition_index: 0, connection: .Writable,
+        selection: .Some(core.Selection { game: core.RunningGame { pid: 10, start_ticks: "1", executable: "/alpha/Game.exe",
+            launch_order: "1", route: "local", proton_version: .None, runtime_version: .None, runtime_app_id: .None },
+            build: "1.0.0.0", definition: "alpha", version: first.trainer.version }) }
+    library_activity(mut list, .Some(active.clone()))
+    list.filter = .Check
+    library_search_changed(mut list)
+    assert list.matches.len() == 1 && library_selected(list).get()?.key.game_id == "local:beta"
+    library_open_detail(mut list)
+    assert library_key(mut list, 'o', gui.TextModifiers {}) is .None
+    assert library_key(mut list, 'p', gui.TextModifiers {}) is .None
+    assert library_key(mut list, 'm', gui.TextModifiers {}) is .None
+    assert library_key(mut list, 'h', gui.TextModifiers {}) is .History(game) && game == "local:beta"
+    assert library_key(mut list, 's', gui.TextModifiers {}) is .SelectDefinition(1)
+    assert list.activity.clone().get()?.definition_index == 0
+    library_refresh(mut list, lib, [first, second], [])
+    assert list.detail && library_selected(list).get()?.key.game_id == "local:beta"
+    active.compatibility = .Some(core.BuildCheck { status: .Match, reason: "different build", checked_at: "now", observed_build: .Some("other") })
+    library_activity(mut list, .Some(active))
+    assert list.matches.len() == 2 && list.detail && library_selected(list).get()?.key.game_id == "local:beta"
+    assert library_build_status(list.rows[0], list.activity) == .Unconfirmed
+    let mismatch = LibraryActivity { definition_index: 0, connection: .ReadOnly,
+        compatibility: .Some(core.BuildCheck { status: .Mismatch, reason: "unexpected build", checked_at: "now",
+            observed_build: .Some("1.1.0.0") }) }
+    assert library_observed_build(.Some(mismatch)) == "1.1.0.0"
+}
+
+priv fn library_test_click(mut list: LibraryList, layout: gui.Layout, id: u64) -> LibraryAction {
+    let .Some(widget) = layout.widget(id) else { assert false; return .None }
+    let bounds = widget.bounds
+    let x = bounds.x + bounds.width / 2.0
+    let y = bounds.y + bounds.height / 2.0
+    let input = gui.input()
+    let _ = input.update(layout)
+    input.press(x, y, .Drawn)
+    if input.release(x, y, .Drawn) is .Some(.Select(selected)) { return library_click(mut list, selected) }
+    .None
+}
+
+test "mouse controls map to visible library rows and do not change another game's panel settings" {
+    let first = library_test_local("alpha", "Alpha")
+    let second = library_test_local("beta", "Beta")
+    let list = LibraryList {}
+    open_library(mut list, core.Library {}, [first, second], [])
+    library_activity(mut list, .Some(LibraryActivity { definition_index: 0, connection: .Waiting }))
+    let layout = gui.Layout {}
+    library_layout(mut layout, list, 480.0, 320.0)
+    assert library_test_click(mut list, layout, LIBRARY_FILTER_NEXT) is .None && list.filter == .Installed
+    assert list.matches.is_empty()
+    assert library_test_click(mut list, layout, LIBRARY_FILTER_PREV) is .None && list.filter == .All
+    assert library_test_click(mut list, layout, LIBRARY_SEARCH) is .None && library_searching(list)
+    assert library_test_click(mut list, layout, LIBRARY_REFRESH) is .Refresh
+    list.cursor = 1
+    layout.widgets.clear()
+    library_layout(mut layout, list, 480.0, 320.0)
+    assert layout.widget(LIBRARY_ROWS).is_none() // Only the second row is visible at the minimum height.
+    assert library_test_click(mut list, layout, LIBRARY_ROWS + 3) is .None && list.detail
+    assert library_selected(list).get()?.key.game_id == "local:beta"
+    layout.widgets.clear()
+    library_layout(mut layout, list, 480.0, 320.0)
+    assert library_test_click(mut list, layout, LIBRARY_HISTORY) is .History(game) && game == "local:beta"
+    assert library_test_click(mut list, layout, LIBRARY_USE) is .SelectDefinition(1)
+    assert list.activity.clone().get()?.definition_index == 0
+    assert library_test_click(mut list, layout, LIBRARY_PAGE) is .None && list.feature_page
+    layout.widgets.clear()
+    library_layout(mut layout, list, 480.0, 320.0)
+    assert !layout.widget(LIBRARY_OUTPUT).get()?.enabled && !layout.widget(LIBRARY_MODE).get()?.enabled
+    assert library_test_click(mut list, layout, LIBRARY_ROWS + 1) is .None
+    assert library_test_click(mut list, layout, LIBRARY_ROWS + 2) is .None
+    assert library_test_click(mut list, layout, LIBRARY_BACK) is .None && !list.detail
+}
+
+test "minimum-sized detail features have nonoverlapping click regions above the footer" {
+    let list = LibraryList {}
+    open_library(mut list, core.Library {}, [library_test_local("alpha", "Alpha")], [])
+    library_activity(mut list, .Some(LibraryActivity { definition_index: 0, connection: .Waiting }))
+    library_open_detail(mut list)
+    list.feature_page = true
+    let layout = gui.Layout {}
+    library_layout(mut layout, list, 480.0, 320.0)
+    for i in 0..layout.widgets.len() {
+        let rect = layout.widgets[i].bounds
+        assert rect.y >= 62.0 && rect.y + rect.height <= 320.0 - 58.0
+        assert rect.x >= 28.0 && rect.x + rect.width <= 480.0 - 28.0
+        for j in 0..i { assert rect.intersection(layout.widgets[j].bounds).is_none() }
+    }
+    assert library_test_click(mut list, layout, LIBRARY_ROWS + 2) is .PanelItem(0)
+    assert library_test_click(mut list, layout, LIBRARY_OUTPUT) is .Output
+    assert library_test_click(mut list, layout, LIBRARY_MODE) is .Mode
+}

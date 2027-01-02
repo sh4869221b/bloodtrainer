@@ -5,11 +5,31 @@ priv struct Panel {
     output: u32 = 0,
     output_lost: bool = false,
     caption: str = "",
+    shown: Option<Vec<u64>> = .None,
     available: bool = false,
     cursor: u64 = 0,
     pointer: gui.Input = gui.input(),
     redraw: bool = false,
     note: str = "",
+}
+
+priv fn panel_order(panel: Panel, count: u64) -> Vec<u64> {
+    panel.shown.clone() ?? [i for i in 0..count]
+}
+
+priv fn panel_position(order: [u64], index: u64) -> u64 {
+    for i in 0..order.len() { if order[i] == index { return i } }
+    0
+}
+
+priv fn toggle_shown(mut panel: Panel, count: u64, index: u64) {
+    if index >= count { return }
+    let prior = panel_order(panel, count)
+    let order = [i for i in 0..count if prior.contains(i) != (i == index)]
+    if !order.contains(panel.cursor) { panel.cursor = if order.is_empty() { 0 } else { order[0] } }
+    panel.shown = if order.len() == count { .None } else { .Some(order) }
+    panel.pointer.cancel()
+    panel.redraw = true
 }
 
 priv fn panel_mode(mut panel: Panel, mode: gui.PanelMode) {
@@ -98,7 +118,8 @@ priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGa
     if input is .LayoutDiscarded { .. } { view.panel.redraw = true; return }
     if view.panel.mode != .Control { return }
     let action: Option<u64> = .None
-    let count = view.session.items.len()
+    let order = panel_order(view.panel, view.session.items.len())
+    let count = order.len()
     if input is .Button { x, y, button, pressed } && button == 0x110 {
         let shown = window.panel_visibility(view.panel.pointer.revision())
         if pressed { view.panel.pointer.press(x, y, shown); return }
@@ -120,18 +141,19 @@ priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGa
         release_all(mut view, gate, now)
         view.redraw = true
     }
-    if action is .Some(id) && id >= FEATURE_ROW && id - FEATURE_ROW < count {
+    if action is .Some(id) && id >= FEATURE_ROW && order.contains(id - FEATURE_ROW) {
         view.panel.cursor = id - FEATURE_ROW
     }
+    let position = panel_position(order, view.panel.cursor)
     if (key == 0xff09 || key == 0xfe20) && count != 0 {
         let back = key == 0xfe20 || input is .Key { shift: true, .. }
-        view.panel.cursor = (view.panel.cursor + if back { count - 1 } else { 1 }) % count
+        view.panel.cursor = order[(position + if back { count - 1 } else { 1 }) % count]
     }
-    if (key == 0xff52 || (input is .Scroll(delta) && delta < 0)) && view.panel.cursor != 0 {
-        view.panel.cursor -= 1
+    if (key == 0xff52 || (input is .Scroll(delta) && delta < 0)) && position != 0 {
+        view.panel.cursor = order[position - 1]
     }
-    if (key == 0xff54 || (input is .Scroll(delta) && delta > 0)) && view.panel.cursor + 1 < count {
-        view.panel.cursor += 1
+    if (key == 0xff54 || (input is .Scroll(delta) && delta > 0)) && position + 1 < count {
+        view.panel.cursor = order[position + 1]
     }
     if key != 0 || action.is_some() || input is .Scroll(_) { view.panel.redraw = true }
 }
