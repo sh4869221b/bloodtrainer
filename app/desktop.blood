@@ -4,6 +4,8 @@ bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clo
 
 priv struct Desktop {
     session: core.Session = core.session(),
+    editor: Editor = Editor {},
+    message: str = "",
     detail: str = "",
     candidates: Vec<core.RunningGame> = [],
     cursor: u64 = 0,
@@ -15,6 +17,7 @@ priv struct Desktop {
 }
 
 priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    clear_input(mut view)
     view.session.stop(gate, now)
     view.chosen = .None
     view.candidates.clear()
@@ -52,11 +55,24 @@ priv fn update_engine(mut view: Desktop, engine: Engine, def: core.Definition, n
     if engine.replies.try_recv() is .Ok(reply) {
         match reply {
             .Detected(report) => receive(mut view, engine.gate, def, move report, now),
+            .Changed(report) => {
+                let failure: Option<str> = if report.failure is .Some(error) {
+                    .Some("${outcome(report.result)}   ${error.reason}")
+                } else { .None }
+                let index = report.work.item
+                let done = view.session.finished_change(engine.gate, def.features, move report, now)
+                if done != .Obsolete && !view.paused {
+                    if failure is .Some(reason) { halt(mut view, engine.gate, now, reason) }
+                    else if index == view.cursor { view.message = "" }
+                }
+                view.redraw = true
+            },
             .Observed { id, result } => {
                 view.redraw = true
                 match result {
                     .Ok(frame) => {
                         let accepted = view.session.observed(engine.gate, id, def.features, move frame, now)
+                        if !editor_still_valid(view) { clear_input(mut view) }
                         if !accepted && !view.paused {
                             halt(mut view, engine.gate, now, "観測が期限内に終了しませんでした")
                         }
@@ -78,9 +94,19 @@ priv fn update_engine(mut view: Desktop, engine: Engine, def: core.Definition, n
             let _ = view.session.submit(0, .Observe)
         }
         if view.session.selected is .Some(selected) && view.session.dispatch(engine.gate, now) is .Some(work) {
-            let task = Task.Observe { work, selection: selected.clone() }
+            let id = work.id
+            let task = if work.kind == .Observe {
+                Task.Observe { work, selection: selected.clone() }
+            } else if view.session.operation() is .Some(op) {
+                Task.Change(op)
+            } else {
+                let _ = view.session.complete(engine.gate, id, now)
+                view.message = "操作の許可を再確認してください"
+                view.redraw = true
+                return
+            }
             if engine.requests.try_send(move task).is_err() {
-                let _ = view.session.complete(engine.gate, work.id, now)
+                let _ = view.session.complete(engine.gate, id, now)
                 halt(mut view, engine.gate, now, "観測を開始できません")
             }
             view.redraw = true
@@ -90,7 +116,7 @@ priv fn update_engine(mut view: Desktop, engine: Engine, def: core.Definition, n
     }
 }
 
-priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u64) {
+priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Definition, key: u32, now: u64) {
     if key == 0xffc9 { // F12
         halt(mut view, gate, now, "全停止しました")
         return
@@ -107,9 +133,10 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u
         return
     }
     if view.session.consent.is_some() {
-        if key == 0xff52 && view.cursor > 0 { view.cursor -= 1 }
-        if key == 0xff54 && view.cursor + 1 < view.session.items.len() { view.cursor += 1 }
-        if key == 'm' { view.session.items[view.cursor].watch = !view.session.items[view.cursor].watch }
+        if key == 0xff52 && view.cursor > 0 { clear_input(mut view); view.cursor -= 1 }
+        else if key == 0xff54 && view.cursor + 1 < view.session.items.len() { clear_input(mut view); view.cursor += 1 }
+        else if key == 'm' { view.session.items[view.cursor].watch = !view.session.items[view.cursor].watch }
+        else { input_change(mut view, def, key) }
         view.redraw = true
         return
     }
@@ -129,6 +156,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
     let window = gui.open()?
     defer gui.close(move window)
     let view = Desktop {}
+    defer view.session.stop(engine.gate, std.sys.Clock.now())
     if definition.is_some() { view.session.connection = .Waiting }
     loop {
         if owner_poll(mut owner)? {
@@ -141,9 +169,14 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         if event is .Some(input) {
             if input is .Close { break }
             if input is .Resize { view.redraw = true }
+            if input is .FocusLost { clear_input(mut view) }
             if input is .Key { key, pressed, .. } && pressed {
-                if key == 0xff1b { break }
-                desktop_key(mut view, engine.gate, key, now)
+                if key == 0xff1b {
+                    if view.editor.basis.is_none() { break }
+                    clear_input(mut view)
+                } else if definition is .Some(def) {
+                    desktop_key(mut view, engine.gate, def, key, now)
+                }
             }
         }
         if definition is .Some(def) { update_engine(mut view, engine, def, now) }
@@ -156,10 +189,9 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             view.redraw = false
         }
     }
-    view.session.stop(engine.gate, std.sys.Clock.now())
 }
 
-priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks } fails { std.sys.IoError, gui.WindowError, OwnerError } {
+priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, gui.WindowError, OwnerError } {
     if !args.is_empty() && args.len() != 2 { return error(false, 2, "arguments", USAGE)? }
     let endpoint = std.sys.Fs.resolve(gui.endpoint()?)?
     let owner = match claim_owner(endpoint)? {
