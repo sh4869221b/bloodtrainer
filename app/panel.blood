@@ -117,7 +117,7 @@ priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGa
     if key == 0xff1b || action == .Some(PANEL_CLOSE) { display_panel(mut view, .Hidden); return }
     if key == 'v' || action == .Some(PANEL_VIEW) { display_panel(mut view, .View); return }
     if key == 'u' || action == .Some(RELEASE_BUTTON) {
-        view.session.release(gate, .None, now)
+        release_all(mut view, gate, now)
         view.redraw = true
     }
     if action is .Some(id) && id >= FEATURE_ROW && id - FEATURE_ROW < count {

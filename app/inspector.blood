@@ -76,7 +76,7 @@ priv fn show_inspector(mut view: Desktop, def: core.Definition) {
     }
 }
 
-priv fn run_inspector(mut view: Desktop, engine: Engine, now: u64) {
+priv fn run_inspector(mut view: Desktop, engine: Engine, now: u64) needs { std.sys.Fs, std.sys.Clock } {
     if view.probe.waiting || view.pending || view.session.active.is_some() { return }
     if std.mem.replace(mut view.probe.submitted, .None) is .Some(choice) {
         send_trial(mut view, engine, choice, now)
@@ -123,6 +123,10 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
             view.probe.message = ""
         },
         .Connected(layout) => {
+            if view.probe.standalone.is_some() {
+                history_connect(mut view.history, core.history_source(core.history_game_id(layout.target.fields),
+                    "inspector", layout.target.build ?? "未確認"))
+            }
             if !view.probe.project.is_empty() {
                 view.probe.source = .Some(core.observation_source(observation_context(layout.target, view.probe.project)))
             }

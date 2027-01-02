@@ -1,0 +1,131 @@
+namespace core
+
+test "history stores only typed requests and outcomes, assigns connection IDs, pages and deletes within the selected game" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-history")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let maximum = integer_value(.U64, "18446744073709551615")?
+        assert history_rows(data, .None, .None, 30)?.is_empty()
+        assert delete_history(data, .None, .None)? == 0
+        prune_history(data)?
+        assert !std.sys.Fs.exists(data)?
+        let source = history_source("steam:123", "money-test", "45")
+        let entries: Vec<HistoryEntry> = [
+            HistoryEntry { origin: .Panel, item_id: "money", action: .Change, requested: .Some(maximum), result: .Pending },
+            HistoryEntry { origin: .Manager, item_id: "money", action: .HoldRelease, requested: .Some(maximum),
+                result: .Released, reason: .AllRelease },
+        ]
+        let first = save_history(data, mut source, entries)?
+        let next = save_history(data, mut source, [HistoryEntry {
+            origin: .Studio, item_id: "money", action: .Restore, result: .Refused, reason: .PermissionLost,
+        }])?
+        let later_source = history_source("steam:123", "money-test", "45")
+        let later = save_history(data, mut later_source, [entries[0].clone()])?
+        let other = history_source("local:relay", "inspector", "1.0.0.0")
+        let other_id = save_history(data, mut other, [HistoryEntry {
+            origin: .Inspector, item_id: "trial", action: .Trial, requested: .Some(maximum), result: .Mismatch,
+        }])?
+        let newest = history_rows(data, .None, .None, 2)?
+        assert newest.len() == 2 && newest[0].id == other_id[0] && newest[1].id == later[0]
+        let previous = history_rows(data, .Some("steam:123"), .Some(newest[1].id), 12)?
+        assert previous.len() == 3 && previous[0].id == next[0] && previous[2].id == first[0]
+        assert previous[0].source_session == first[0] && previous[1].source_session == first[0]
+        assert first[0] == previous[2].source_session && newest[1].source_session != first[0]
+        assert previous[2].game_id == "steam:123" && previous[2].definition_id == "money-test" && previous[2].build == "45"
+        assert previous[2].entry.origin == .Panel && previous[2].entry.requested == .Some(maximum)
+        assert !previous[2].time.is_empty()
+        assert finish_history(data, first[0], .Applied, .None)?
+        assert !finish_history(data, first[0], .Unknown, .Timeout)?
+        assert !finish_history(data, later[0], .Pending, .None)?
+        let again = history_rows(data, .Some("steam:123"), .None, 30)?
+        assert again[3].entry.result == .Applied && again[0].entry.result == .Pending
+        assert delete_history(data, .Some("local:relay"), .Some(later[0]))? == 0
+        assert delete_history(data, .Some("steam:123"), .Some(later[0]))? == 1
+        assert !finish_history(data, later[0], .Applied, .None)?
+        assert delete_history(data, .Some("steam:123"), .None)? == 3
+        assert history_rows(data, .None, .None, 30)?.len() == 1
+        assert delete_history(data, .None, .None)? == 1
+        let library = discover(temp.path(), data)
+        assert library.local.is_empty() && library.warnings.is_empty()
+    }
+}
+
+test "operation history expiration removes values older than thirty days even after reopening without a new operation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-history-expiry")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let source = history_source("local:relay", "inspector", "1.0.0.0")
+        let record = HistoryEntry { origin: .Inspector, item_id: "trial", action: .Trial, result: .Unknown }
+        let rows = save_history(data, mut source, [record.clone(), record.clone()])?
+        {
+            let db = open_storage_writer(data)?
+            defer bsqlite.Database.close(move db)
+            let past = history_cutoff(std.sys.Clock.wall().ns) - 1
+            let _ = db.exec_params("UPDATE operation_history SET created_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Int(past), bsqlite.OwnedVal.Int(rows[0])])?
+        }
+        let visible = history_rows(data, .None, .None, 10)?
+        assert visible.len() == 1 && visible[0].id == rows[1]
+        assert visible[0].source_session == rows[0]
+        prune_history(data)?
+        {
+            let db = bsqlite.Database.open(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let actual = db.query("SELECT id FROM operation_history")?
+            assert actual.rows.len() == 1
+        }
+        let newest = save_history(data, mut source, [record])?[0]
+        assert newest > rows[1]
+        let visible = history_rows(data, .None, .None, 10)?
+        assert visible[0].source_session == rows[0]
+    }
+}
+
+test "expired and cancelled transfer results never claim success in history" {
+    assert history_result(.Applied, .Expired) == .Unknown
+    assert history_result(.Applied, .Cancelled) == .Unknown
+    assert history_result(.Cancelled, .Cancelled) == .Cancelled
+    assert history_result(.Partial, .Expired) == .Partial
+    assert history_result(.Mismatch, .Current) == .Mismatch
+}
+
+pub fn history_test_features() -> Vec<Feature> {
+    let small = Scalar { kind: .I32, bits: 25 }
+    let big = Scalar { kind: .I32, bits: 50 }
+    let step = Scalar { kind: .I32, bits: 1 }
+    [
+        Feature { id: "fixed", name: "固定", target: "fixed", control: .Number(NumberControl {
+            limits: Limits { min: small, max: big }, last: 25, step,
+            freeze_modes: [.Current, .Custom, .Preset(big)],
+        }), description: .None, group: .None, unit: .None, restore: .None },
+        Feature { id: "button", name: "適用", target: "button", control: .Button(big),
+            description: .None, group: .None, unit: .None, restore: .None },
+    ]
+}
+
+pub fn history_test_session(features: [Feature]) -> Session {
+    let session = Session {}
+    let selection = Selection {
+        game: RunningGame {
+            pid: 21, start_ticks: "10", executable: "/game.exe", route: "manual_runtime", launch_order: "game_first",
+            proton_version: .None, runtime_version: .None, runtime_app_id: .None,
+        },
+        definition: "test", version: Version { major: 0, minor: 0, patch: 0 }, build: "1",
+    }
+    let _ = session.attach(selection, features)
+    let _ = session.confirm(.Change)
+    for i in 0..features.len() {
+        session.items[i].reading = .Some(Reading { value: .Ok(Scalar { kind: .I32, bits: 25 }) })
+        session.items[i].access = .Writable
+    }
+    session
+}
+
+
+pub fn history_test_report(work: Work, effect: Effect) -> TransferReport {
+    TransferReport { work: work.clone(), result: ChangeResult {
+        effect, requested: Scalar { kind: .I32, bits: 50 },
+    } }
+}

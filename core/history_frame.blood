@@ -1,0 +1,74 @@
+namespace core
+
+@derive(Copy, Eq)
+pub struct HistoryHold {
+    pub goal: Goal,
+    pub target: Scalar,
+    priv starting_at: Option<u64>,
+}
+
+@derive(Eq)
+pub struct HistoryWork {
+    pub id: u64,
+    pub item: u64,
+    pub kind: WorkKind,
+    pub action: HistoryAction,
+    pub requested: Scalar,
+    pub goal: Option<Goal>,
+}
+
+// The first due time changes on explicit restart. Later deadlines are
+// periodic checks, not new requests, even as the hold starts adjusting.
+pub fn HistoryHold.continues(current: HistoryHold, prior: HistoryHold) -> bool {
+    current.goal == prior.goal && current.target == prior.target &&
+        (current.starting_at.is_none() || current.starting_at == prior.starting_at)
+}
+
+pub struct HistoryFrame {
+    pub manual: Vec<HistoryWork> = [],
+    pub holds: Vec<Option<HistoryHold>> = [],
+    pub active: Option<HistoryWork> = .None,
+    pub expired_work: Option<u64> = .None,
+    pub consent: Option<Consent> = .None,
+    pub review: ReviewPhase = .Idle,
+    pub selected: bool = false,
+}
+
+// Captures only the operation metadata used by history. References,
+// observations, paths, and the hold's periodic counters are excluded.
+pub fn Work.history_work(work: Work) -> Option<HistoryWork> {
+    let order = work.order?
+    let action: HistoryAction = match order.action {
+        .Restore => .Restore,
+        .Hold(_) => .HoldStart,
+        _ => .Change,
+    }
+    let goal: Option<Goal> = match order.action {
+        .Hold(mode) => .Some(mode),
+        _ => .None,
+    }
+    .Some(HistoryWork { id: work.id, item: work.item, kind: work.kind, action, requested: order.target, goal })
+}
+
+pub fn history_frame(session: Session) -> HistoryFrame {
+    let frame = HistoryFrame { consent: session.consent, review: session.review.phase, selected: session.selected.is_some() }
+    for row in session.items {
+        frame.holds.push(if row.hold is .Some(hold) {
+            .Some(HistoryHold {
+                goal: hold.goal, target: hold.target,
+                starting_at: if hold.state == .Starting { .Some(hold.due) } else { .None },
+            })
+        } else { .None })
+    }
+    if session.active is .Some(work) {
+        if session.expired { frame.expired_work = .Some(work.id) }
+        if work.history_work() is .Some(record) {
+            frame.active = .Some(record.clone())
+            if record.kind == .Manual { frame.manual.push(record) }
+        }
+    }
+    for pending in session.pending {
+        if pending.kind == .Manual && pending.history_work() is .Some(record) { frame.manual.push(record) }
+    }
+    frame
+}

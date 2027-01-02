@@ -67,6 +67,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     }
     c.text(62.0, 39.0, "BloodTrainer", 21.0, 1.0, 1.0, 1.0)?
     header_buttons(c, view, width)?
+    if width >= 650.0 && (!view.has_next || width >= 780.0) {
+        let hint = if view.history.notice.is_empty() { "F4  履歴" } else { "履歴の保存失敗  F4" }
+        watch_cell(c, 215.0, 37.0, std.num.min(111.0, width - 580.0), hint, 13.0)?
+    }
     if view.previous_exit {
         c.text(30.0, 128.0, "前回の操作結果は未確認です", 23.0, 1.0, 0.72, 0.54)?
         c.text(30.0, 172.0, "前回の操作は再送しません。ゲーム側の値を確認してください。", 15.0, 0.92, 0.93, 0.96)?
@@ -98,6 +102,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(28.0, height - 17.0, "Esc   戻る", 13.0, 0.75, 0.80, 0.87)?
         return
     }
+    if view.history_list.visible {
+        paint_history(c, view.history_list, width, height)?
+        return
+    }
     if view.probe.visible {
         paint_inspector(c, view, width, height)?
         return
@@ -123,7 +131,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     c.text(30.0, 140.0, "${label(def.game.executable, 32)}       ${label(def.trainer.id, 24)}   v${version.major}.${version.minor}.${version.patch}", 14.0, 0.68, 0.72, 0.79)?
     c.fill(width - 181.0, 85.0, 153.0, 36.0, 0.17, 0.19, 0.23)
     c.text(width - 164.0, 109.0, status, 15.0, 1.0, 0.76, 0.64)?
-    if view.has_next && width >= 720.0 { c.text(246.0, 38.0, "Tab   次の定義", 14.0, 0.74, 0.79, 0.84)? }
+    if view.has_next && width >= 720.0 {
+        let left = if width >= 780.0 { 330.0 } else { 222.0 }
+        watch_cell(c, left, 38.0, width - left - 362.0, "Tab  次の定義", 13.0)?
+    }
     if view.session.selected is .Some(s) {
         c.text(30.0, 176.0, "Build  ${label(s.build, 18)}      PID  ${s.game.pid}      ${s.game.route}  /  ${s.game.launch_order}", 14.0, 0.56, 0.87, 0.78)?
     } else {

@@ -1,0 +1,83 @@
+namespace bloodtrainer
+
+priv fn history_view_entry(item: str) -> core.HistoryEntry {
+    core.HistoryEntry { origin: .Panel, item_id: item.clone(), action: .HoldStart,
+        requested: .Some(core.Scalar { kind: .I32, bits: 10 }), result: .Applied,
+    }
+}
+
+test "operation history pages keep the game filter and distinguish the current connection from past ones" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-history-view")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let past = core.history_source("local:relay", "test", "1")
+        let entries: Vec<core.HistoryEntry> = [history_view_entry("field") for _ in 0u64..HISTORY_PAGE]
+        let previous = core.save_history(data, mut past, entries)?
+        let current = core.history_source("local:relay", "test", "1")
+        let recent = core.save_history(data, mut current, [history_view_entry("recent")])?
+        let other = core.history_source("local:other", "test", "2")
+        let _ = core.save_history(data, mut other, [history_view_entry("other")])?
+        let list = HistoryList {}
+        open_history(mut list, data, .Some("local:relay"), current.session_id())
+        assert list.visible && !list.load_error && list.rows.len() == HISTORY_PAGE && list.has_next
+        assert list.rows[0].id == recent[0] && history_session_text(list, list.rows[0]) == "現在 #${recent[0]}"
+        assert history_session_text(list, list.rows[1]) == "過去 #${previous[0]}"
+        assert !history_key(mut list, data, 0xff56) && list.pages.len() == 1
+        assert list.rows.len() == 1 && list.rows[0].id == previous[0] && !list.has_next
+        assert !history_key(mut list, data, 0xff55)
+        assert list.pages.is_empty() && list.rows[0].id == recent[0]
+        assert history_list_bounds(20, 48, 3) == (18, 21)
+        assert history_list_bounds(1, 48, 3) == (0, 3)
+        assert history_list_bounds(0, 0, 3) == (0, 0)
+        assert history_key(mut list, data, 0xff1b) && !list.visible
+    }
+}
+
+test "history deletion requires a visible confirmation and bulk deletion stays within the chosen game" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-history-view-remove")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let source = core.history_source("local:relay", "test", "1")
+        let ids = core.save_history(data, mut source, [history_view_entry("old"), history_view_entry("new")])?
+        let other = core.history_source("local:other", "test", "2")
+        let other_id = core.save_history(data, mut other, [history_view_entry("other")])?[0]
+        let list = HistoryList {}
+        open_history(mut list, data, .Some("local:relay"), source.session_id())
+        assert !history_key(mut list, data, 'd') && list.deleting == .One(ids[1])
+        assert !history_key(mut list, data, 'y') && list.rows.len() == 2
+        history_drawn(mut list)
+        assert !history_key(mut list, data, 0xff54) && list.deleting == .One(ids[1])
+        assert !history_key(mut list, data, 0xff1b) && list.visible && list.deleting == .No
+        assert !history_key(mut list, data, 'd')
+        history_drawn(mut list)
+        assert !history_key(mut list, data, 'y') && list.rows.len() == 1 && list.rows[0].id == ids[0]
+        assert !history_key(mut list, data, 'a') && list.deleting == .All
+        history_cancel(mut list)
+        assert !history_key(mut list, data, 'y') && list.rows.len() == 1
+        assert !history_key(mut list, data, 'a')
+        history_drawn(mut list)
+        assert !history_key(mut list, data, 'y') && list.rows.is_empty()
+        let remaining = core.history_rows(data, .None, .None, 10)?
+        assert remaining.len() == 1 && remaining[0].id == other_id
+        assert history_key(mut list, data, 0xff1b)
+    }
+}
+
+test "an empty history and a broken storage database are different states and neither can confirm a deletion" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-history-view-error")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let list = HistoryList {}
+        open_history(mut list, data, .None, .None)
+        assert list.rows.is_empty() && !list.load_error && list.notice.is_empty()
+        std.sys.Fs.make_dir_all("$data/bloodtrainer")?
+        std.sys.write_text("$data/bloodtrainer/library.sqlite3", "broken sqlite")?
+        assert !history_key(mut list, data, 'r')
+        assert list.load_error && list.rows.is_empty() && !list.notice.is_empty()
+        assert !history_key(mut list, data, 'a') && list.deleting == .No
+        assert !history_key(mut list, data, 'd') && list.deleting == .No
+    }
+}

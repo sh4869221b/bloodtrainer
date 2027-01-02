@@ -1,0 +1,243 @@
+namespace bloodtrainer
+
+priv const HISTORY_PAGE: u64 = 48
+
+@derive(Copy, Eq)
+priv enum HistoryDelete { No, One(i64), All }
+
+priv struct HistoryList {
+    visible: bool = false,
+    game_id: Option<str> = .None,
+    current: Option<i64> = .None,
+    rows: Vec<core.HistoryRow> = [],
+    cursor: u64 = 0,
+    before: Option<i64> = .None,
+    pages: Vec<Option<i64>> = [],
+    has_next: bool = false,
+    deleting: HistoryDelete = .No,
+    confirmation_drawn: bool = false,
+    load_error: bool = false,
+    notice: str = "",
+}
+
+priv fn history_selected(list: HistoryList) -> Option<core.HistoryRow> {
+    if list.cursor >= list.rows.len() { .None } else { .Some(list.rows[list.cursor].clone()) }
+}
+
+priv fn history_cancel(mut list: HistoryList) {
+    list.deleting = .No
+    list.confirmation_drawn = false
+}
+
+priv fn history_drawn(mut list: HistoryList) {
+    if list.deleting != .No { list.confirmation_drawn = true }
+}
+
+priv fn history_page(mut list: HistoryList, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    history_cancel(mut list)
+    list.load_error = false
+    list.notice = ""
+    list.cursor = 0
+    list.has_next = false
+    list.rows = core.history_rows(data, list.game_id, list.before, HISTORY_PAGE + 1) catch { e => {
+        list.load_error = true
+        list.notice = "操作履歴を取得できません  ${e.message}"
+        []
+    } }
+    if list.rows.len() > HISTORY_PAGE {
+        list.has_next = true
+        let _ = list.rows.try_remove(HISTORY_PAGE)
+    }
+}
+
+priv fn open_history(mut list: HistoryList, data: str, game_id: Option<str>, current: Option<i64>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    list = HistoryList { visible: true, game_id: game_id.clone(), current }
+    history_page(mut list, data)
+}
+
+priv fn history_newest(mut list: HistoryList, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    list.before = .None
+    list.pages.clear()
+    history_page(mut list, data)
+}
+
+priv fn history_next(mut list: HistoryList, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !list.has_next || list.rows.is_empty() { return }
+    let next = list.rows[list.rows.len() - 1].id
+    list.pages.push(list.before)
+    list.before = .Some(next)
+    history_page(mut list, data)
+}
+
+priv fn history_previous(mut list: HistoryList, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    if list.pages.is_empty() { return }
+    let prior = list.pages.try_remove(list.pages.len() - 1) ?? return
+    list.before = prior
+    history_page(mut list, data)
+}
+
+priv fn history_remove(mut list: HistoryList, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !list.confirmation_drawn || list.deleting == .No { return }
+    if list.deleting is .One(id) && !(history_selected(list) is .Some(row) && row.id == id) {
+        history_cancel(mut list)
+        list.notice = "削除する記録を再選択してください"
+        return
+    }
+    let id: Option<i64> = if list.deleting is .One(value) { .Some(value) } else { .None }
+    history_cancel(mut list)
+    let count = core.delete_history(data, list.game_id, id) catch { e => {
+        list.notice = "操作履歴を削除できません  ${e.message}"
+        return
+    } }
+    history_newest(mut list, data)
+    if !list.load_error { list.notice = "操作履歴 $count 件を削除しました" }
+}
+
+/// The deletion prompt consumes navigation keys and requires a distinct Y
+/// after drawing. Escape first cancels the deletion, then closes the history.
+priv fn history_key(mut list: HistoryList, data: str, key: u32) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    if list.deleting != .No {
+        if key == 0xff1b {
+            history_cancel(mut list)
+            list.notice = "削除を取り消しました"
+        } else if key == 'y' || key == 'Y' { history_remove(mut list, data) }
+        return false
+    }
+    if key == 0xff1b {
+        list.visible = false
+        return true
+    }
+    if key == 'r' || key == 'R' {
+        history_newest(mut list, data)
+        return false
+    }
+    if list.load_error || list.rows.is_empty() { return false }
+    if key == 0xff52 {
+        if list.cursor > 0 { list.cursor -= 1 }
+        else if !list.pages.is_empty() {
+            history_previous(mut list, data)
+            if !list.rows.is_empty() { list.cursor = list.rows.len() - 1 }
+        }
+    } else if key == 0xff54 {
+        if list.cursor + 1 < list.rows.len() { list.cursor += 1 }
+        else { history_next(mut list, data) }
+    } else if key == 0xff55 {
+        history_previous(mut list, data)
+    } else if key == 0xff56 {
+        history_next(mut list, data)
+    } else if key == 'd' || key == 'D' || key == 0xffff {
+        list.deleting = .One(list.rows[list.cursor].id)
+        list.confirmation_drawn = false
+    } else if key == 'a' || key == 'A' {
+        list.deleting = .All
+        list.confirmation_drawn = false
+    }
+    false
+}
+
+priv fn history_scope(list: HistoryList) -> str {
+    if list.game_id is .Some(game) { "対象ゲーム   $game" } else { "すべてのゲーム" }
+}
+
+priv fn history_session_text(list: HistoryList, row: core.HistoryRow) -> str {
+    let state = if list.current == .Some(row.source_session) { "現在" } else { "過去" }
+    "$state #${row.source_session}"
+}
+
+priv fn history_value_text(entry: core.HistoryEntry) -> str {
+    if entry.requested is .Some(value) { "${type_label(value.kind)}   ${value.display()}" }
+    else { "—" }
+}
+
+priv fn paint_history_delete(c: gui.Canvas, list: HistoryList, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.text(28.0, 88.0, "操作履歴の削除確認", 21.0, 1.0, 0.75, 0.60)?
+    let w = width - 56.0
+    if list.deleting is .One(id) {
+        let .Some(row) = history_selected(list) else { return }
+        if row.id != id { return }
+        watch_cell(c, 28.0, 119.0, w, "個別の記録 #$id  ${history_session_text(list, row)}", 16.0)?
+        watch_cell(c, 28.0, 146.0, w, "${row.game_id}   ビルド ${row.build}")?
+        watch_cell(c, 28.0, 169.0, w, "${row.definition_id}   ${row.entry.item_id}   ${row.entry.action.label()}")?
+        watch_cell(c, 28.0, 192.0, w, row.time)?
+    } else {
+        let scope = if list.game_id is .Some(game) { "ゲーム $game の全履歴" } else { "すべてのゲームの全履歴" }
+        watch_cell(c, 28.0, 124.0, w, scope, 16.0)?
+        watch_cell(c, 28.0, 155.0, w, "表示中のページ以外の記録もすべて削除します。", 15.0)?
+    }
+    watch_cell(c, 28.0, height - 57.0, w, "削除した履歴は元に戻せません。", 14.0)?
+    c.fill(28.0, height - 43.0, w, 32.0, 0.32, 0.17, 0.15)
+    watch_cell(c, 40.0, height - 22.0, w - 24.0, "Y   削除確定       Esc   取消", 15.0)?
+}
+
+priv fn history_list_bounds(cursor: u64, rows: u64, count: u64) -> (u64, u64) {
+    if count == 0 || rows == 0 { return (0, 0) }
+    let selected = std.num.min(cursor, rows - 1)
+    let first = if selected < count { 0u64 } else { selected + 1 - count }
+    (first, std.num.min(first + count, rows))
+}
+
+priv fn paint_history(c: gui.Canvas, list: HistoryList, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    if list.deleting != .No {
+        paint_history_delete(c, list, width, height)?
+        return
+    }
+    let w = width - 56.0
+    let compact = height < 420.0
+    c.text(28.0, 89.0, "操作履歴", 22.0, 0.98, 0.98, 1.0)?
+    watch_cell(c, width * 0.64, 89.0, width * 0.36 - 28.0,
+        "ページ ${list.pages.len() + 1}   ${list.rows.len()} 件", 13.0)?
+    let source = if list.current is .Some(id) { "   現在 #$id" } else { "" }
+    watch_cell(c, 28.0, 110.0, w, "${history_scope(list)}$source   /   過去30日")?
+    if list.load_error || list.rows.is_empty() {
+        let message = if list.load_error { "操作履歴を取得できません" } else { "操作履歴はありません" }
+        watch_cell(c, 28.0, 155.0, w, message, 17.0)?
+    } else if history_selected(list) is .Some(row) {
+        let detail_y = height - (if compact { 168.0 } else { 188.0 })
+        let top = if compact { 119.0 } else { 148.0 }
+        let pitch = if compact { 29.0 } else { 34.0 }
+        if !compact {
+            c.fill(28.0, 121.0, w, 27.0, 0.16, 0.18, 0.22)
+            watch_cell(c, 40.0, 140.0, width * 0.31 - 40.0, "日時 / セッション", 12.0)?
+            watch_cell(c, width * 0.31, 140.0, width * 0.31, "操作元 / 項目", 12.0)?
+            watch_cell(c, width * 0.62, 140.0, width * 0.38 - 34.0, "結果", 12.0)?
+        }
+        let available = std.num.max(0.0, detail_y - top)
+        let (start, end) = history_list_bounds(list.cursor, list.rows.len(), (available / pitch).to_u64())
+        for i in start..end {
+            let entry = list.rows[i]
+            let y = top + (i - start).to_f64() * pitch
+            if i == list.cursor {
+                c.fill(28.0, y, w, pitch - 1.0, 0.20, 0.22, 0.27)
+                c.fill(28.0, y, 3.0, pitch - 1.0, 1.0, 0.36, 0.32)
+            }
+            let label = if compact { "#${entry.id}  ${history_session_text(list, entry)}" } else {
+                "${history_session_text(list, entry)}  ${entry.time}"
+            }
+            watch_cell(c, 40.0, y + 21.0, std.num.max(0.0, width * 0.31 - 45.0), label, 12.0)?
+            watch_cell(c, width * 0.31, y + 21.0, width * 0.31 - 4.0,
+                "${entry.entry.origin.label()}  ${entry.entry.item_id}", 12.0)?
+            watch_cell(c, width * 0.62, y + 21.0, width * 0.38 - 34.0, entry.entry.result.label(), 12.0)?
+        }
+        let detail_h = height - detail_y - 49.0
+        let spacing = detail_h / 6.0
+        c.fill(28.0, detail_y, w, detail_h, 0.15, 0.17, 0.21)
+        let x = 40.0
+        let detail_width = w - 24.0
+        archive_detail(c, "記録 / 日時", "#${row.id}   ${row.time}", x, detail_y + spacing - 3.0, detail_width)?
+        archive_detail(c, "ゲーム ID", "${row.game_id}   Build ${row.build}", x, detail_y + spacing * 2.0 - 3.0, detail_width)?
+        archive_detail(c, "定義 / 項目", "${row.definition_id}   ${row.entry.item_id}", x, detail_y + spacing * 3.0 - 3.0, detail_width)?
+        archive_detail(c, "セッション", "${history_session_text(list, row)}   ${row.entry.origin.label()}", x,
+            detail_y + spacing * 4.0 - 3.0, detail_width)?
+        archive_detail(c, "操作 / 要求", "${row.entry.action.label()}   ${history_value_text(row.entry)}", x,
+            detail_y + spacing * 5.0 - 3.0, detail_width)?
+        archive_detail(c, "結果 / 理由", "${row.entry.result.label()}   ${row.entry.reason.label()}", x,
+            detail_y + spacing * 6.0 - 3.0, detail_width)?
+    }
+    watch_cell(c, 28.0, height - 36.0, w, list.notice, 12.0)?
+    watch_cell(c, 28.0, height - 20.0, w, "↑ ↓ 選択    PgUp/PgDn ページ    R 再読込    Esc 戻る", 12.0)?
+    watch_cell(c, 28.0, height - 5.0, w, "D 個別削除    A 全削除（対象ゲームの全履歴）", 12.0)?
+}

@@ -1,0 +1,195 @@
+namespace core
+
+priv const HISTORY_TABLE: str = "CREATE TABLE IF NOT EXISTS operation_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_session INTEGER CHECK(source_session > 0),
+    game_id TEXT NOT NULL,
+    definition_id TEXT NOT NULL,
+    build TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    origin TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    kind TEXT,
+    requested TEXT,
+    result TEXT NOT NULL,
+    reason TEXT NOT NULL
+)"
+
+priv const HISTORY_RETENTION_NS: i64 = 2592000000000000
+
+priv fn history_cutoff(now: i64) -> i64 {
+    if now < std.i64.MIN + HISTORY_RETENTION_NS { std.i64.MIN }
+    else { now - HISTORY_RETENTION_NS }
+}
+
+priv fn history_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'operation_history'")?
+    !rows.rows.is_empty()
+}
+
+priv fn history_exists(data_home: str) -> bool needs { std.sys.Fs } fails { HistoryError } {
+    std.sys.Fs.exists(database_path(data_home)) catch { e => fail HistoryError { message: e.kind.message() } }
+}
+
+priv fn history_requested(value: Option<Scalar>) -> (bsqlite.OwnedVal, bsqlite.OwnedVal)
+    fails { HistoryError } {
+    let .Some(requested) = value else { return (bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null) }
+    if !valid_scalar(requested.kind, requested) {
+        fail HistoryError { message: "操作履歴の値と型が一致しません" }
+    }
+    let json = requested.to_json_value() catch { e => fail HistoryError { message: e.message } }
+    (bsqlite.OwnedVal.text(observation_kind_text(requested.kind)), bsqlite.OwnedVal.text(json.encode()))
+}
+
+/// Persist only the explicitly requested typed value plus a finite set of
+/// outcomes/reasons. Runtime addresses, readings, raw buffers, executable
+/// paths and error details from other components are never passed here.
+pub fn save_history(data_home: str, mut source: HistorySource, entries: [HistoryEntry])
+    -> Vec<i64> needs { std.sys.Fs, std.sys.Clock } fails { HistoryError } {
+    if entries.is_empty() { return [] }
+    if !required_observation_text(source.game_id) || !required_observation_text(source.definition_id) ||
+        !required_observation_text(source.build) {
+        fail HistoryError { message: "操作履歴の対象ゲームとビルドを指定してください" }
+    }
+    let now = std.sys.Clock.wall().ns
+    let session = source.session
+    let params: Vec<Vec<bsqlite.OwnedVal>> = []
+    for item in entries {
+        if !required_observation_text(item.item_id) {
+            fail HistoryError { message: "操作履歴の対象項目を指定してください" }
+        }
+        let (kind, value) = history_requested(item.requested)?
+        params.push([
+            bsqlite.OwnedVal.text(source.game_id), bsqlite.OwnedVal.text(source.definition_id),
+            bsqlite.OwnedVal.text(source.build), bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.text(std.json.encode(item.origin)), bsqlite.OwnedVal.text(item.item_id),
+            bsqlite.OwnedVal.text(std.json.encode(item.action)), kind, value,
+            bsqlite.OwnedVal.text(std.json.encode(item.result)), bsqlite.OwnedVal.text(std.json.encode(item.reason)),
+        ])
+    }
+    let ids = try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<i64> {
+            let _ = tx.exec(LOCAL_TABLE_SQL)?
+            let _ = tx.exec(HISTORY_TABLE)?
+            let _ = tx.exec_params("DELETE FROM operation_history WHERE created_at < ?",
+                [bsqlite.OwnedVal.Int(history_cutoff(now))])?
+            let ids: Vec<i64> = []
+            let source_session = session
+            for row in params {
+                let args: Vec<bsqlite.OwnedVal> = [if source_session is .Some(id) { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }]
+                for value in row { args.push(value.clone()) }
+                let _ = tx.exec_params("INSERT INTO operation_history (source_session, game_id, definition_id,
+                    build, created_at, origin, item_id, action, kind, requested, result, reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", args)?
+                let id = tx.last_insert_rowid()
+                ids.push(id)
+                if source_session.is_none() { source_session = .Some(id) }
+            }
+            ids
+        })?
+    } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
+    if source.session.is_none() && !ids.is_empty() { source.session = .Some(ids[0]) }
+    ids
+}
+
+/// A late partial transfer may clarify a timeout, but a late success can
+/// never confirm it. Finalization never recreates a deleted row.
+pub fn finish_history(data_home: str, id: i64, result: HistoryResult, reason: HistoryReason)
+    -> bool needs { std.sys.Fs } fails { HistoryError } {
+    if id <= 0 || result == .Pending || !history_exists(data_home)? { return false }
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        if !history_present(mut db)? { return false }
+        db.exec_params("UPDATE operation_history SET result = ?, reason = ? WHERE id = ?
+            AND (result = ? OR (? = 1 AND result = ? AND reason = ?))",
+            [bsqlite.OwnedVal.text(std.json.encode(result)), bsqlite.OwnedVal.text(std.json.encode(reason)),
+             bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(std.json.encode(HistoryResult.Pending)),
+             bsqlite.OwnedVal.Int(if result == .Partial { 1 } else { 0 }),
+             bsqlite.OwnedVal.text(std.json.encode(HistoryResult.Unknown)),
+             bsqlite.OwnedVal.text(std.json.encode(HistoryReason.Timeout))])? != 0
+    } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
+}
+
+priv fn history_row(row: bsqlite.OutRow) -> Option<HistoryRow> {
+    let id = row.vals[0].as_i64()?
+    let source_session = row.vals[1].as_i64()?
+    let game_id = row.vals[2].as_str()?
+    let definition_id = row.vals[3].as_str()?
+    let build = row.vals[4].as_str()?
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: row.vals[5].as_i64()? })
+    let origin = std.json.decode<HistoryOrigin>(row.vals[6].as_str()?) ?? return .None
+    let item_id = row.vals[7].as_str()?
+    let action = std.json.decode<HistoryAction>(row.vals[8].as_str()?) ?? return .None
+    let requested: Option<Scalar> = if row.vals[9] is .Null && row.vals[10] is .Null { .None }
+        else {
+            let kind = target_kind(row.vals[9].as_str()?, "kind") ?? return .None
+            let json = std.json.Value.parse(row.vals[10].as_str()?) ?? return .None
+            let value = scalar_from_json(kind, json) ?? return .None
+            .Some(value)
+        }
+    let result = std.json.decode<HistoryResult>(row.vals[11].as_str()?) ?? return .None
+    let reason = std.json.decode<HistoryReason>(row.vals[12].as_str()?) ?? return .None
+    if id <= 0 || source_session <= 0 { return .None }
+    .Some(HistoryRow { id, source_session, game_id, definition_id, build, time,
+        entry: HistoryEntry { origin, item_id, action, requested, result, reason },
+    })
+}
+
+priv fn history_game_arg(game_id: Option<str>) -> bsqlite.OwnedVal {
+    if game_id is .Some(id) { bsqlite.OwnedVal.text(id) } else { bsqlite.OwnedVal.Null }
+}
+
+/// Bounded newest-first pages. Old history is hidden immediately, including
+/// when no operation has written to the database during the last 30 days.
+pub fn history_rows(data_home: str, game_id: Option<str>, before: Option<i64>, limit: u64)
+    -> Vec<HistoryRow> needs { std.sys.Fs, std.sys.Clock } fails { HistoryError } {
+    if limit == 0 || !history_exists(data_home)? { return [] }
+    let game = history_game_arg(game_id)
+    let prior = if before is .Some(id) { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+    let rows = try {
+        let db = bsqlite.Database.open(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        if !history_present(mut db)? { return [] }
+        db.query_params("SELECT id, coalesce(source_session, id), game_id, definition_id, build,
+            created_at, origin, item_id, action, kind, requested, result, reason FROM operation_history
+            WHERE created_at >= ? AND (? IS NULL OR game_id = ?) AND (? IS NULL OR id < ?)
+            ORDER BY id DESC LIMIT ?",
+            [bsqlite.OwnedVal.Int(history_cutoff(std.sys.Clock.wall().ns)), game.clone(), game,
+             prior.clone(), prior, bsqlite.OwnedVal.Int(std.num.min(limit, 200u64).to_i64())])?
+    } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
+    let result: Vec<HistoryRow> = []
+    for row in rows.rows {
+        result.push(history_row(row) ?? fail HistoryError { message: "操作履歴の形式が正しくありません" })
+    }
+    result
+}
+
+pub fn delete_history(data_home: str, game_id: Option<str>, id: Option<i64>)
+    -> u64 needs { std.sys.Fs } fails { HistoryError } {
+    if !history_exists(data_home)? { return 0 }
+    let game = history_game_arg(game_id)
+    let target = if id is .Some(value) { bsqlite.OwnedVal.Int(value) } else { bsqlite.OwnedVal.Null }
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        if !history_present(mut db)? { return 0 }
+        db.exec_params("DELETE FROM operation_history WHERE (? IS NULL OR game_id = ?) AND (? IS NULL OR id = ?)",
+            [game.clone(), game, target.clone(), target])?.to_u64()
+    } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
+}
+
+/// Run at GUI startup without creating a database when there is no history.
+pub fn prune_history(data_home: str) needs { std.sys.Fs, std.sys.Clock } fails { HistoryError } {
+    if !history_exists(data_home)? { return }
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        if !history_present(mut db)? { return }
+        let _ = db.exec_params("DELETE FROM operation_history WHERE created_at < ?",
+            [bsqlite.OwnedVal.Int(history_cutoff(std.sys.Clock.wall().ns))])?
+    } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
+}

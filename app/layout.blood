@@ -41,6 +41,8 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
     if view.menu {
         layout.widgets.push(widget(HIDE_BUTTON, gui.Rect { x: 28.0, y: 174.0, width: width - 56.0, height: 46.0 }, .Select))
         layout.widgets.push(widget(EXIT_BUTTON, gui.Rect { x: 28.0, y: 229.0, width: width - 56.0, height: 46.0 }, .Select))
+    } else if view.history_list.visible {
+        // Keep the header controls available without exposing the underlying rows.
     } else if review.phase == .Choosing {
         let (first, end) = review_bounds(view, height)
         for i in first..end {
@@ -87,6 +89,7 @@ priv fn menu_available(view: Desktop) -> bool {
 }
 
 priv fn toggle_menu(mut view: Desktop) {
+    history_cancel(mut view.history_list)
     reset_pointer(mut view)
     clear_input(mut view)
     view.probe.trial = .None
@@ -134,7 +137,7 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
         .Select(id) if id == EXIT_BUTTON => { view.menu = false; view.exit_requested = true },
         .Activate(id) if id == STOP_BUTTON => halt(mut view, gate, now, "全停止しました"),
         .Activate(id) if id == RELEASE_BUTTON => {
-            view.session.release(gate, .None, now)
+            release_all(mut view, gate, now)
             clear_input(mut view)
         },
         .Select(id) if id >= FEATURE_ROW && id % 2 == 0 => {
