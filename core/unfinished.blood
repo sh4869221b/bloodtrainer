@@ -4,13 +4,15 @@ namespace core
 /// the user chose to exit. There is no operation to replay on startup.
 pub fn note_unconfirmed_exit(data_home: str)
     needs { std.sys.Fs } fails { RegistrationError } {
-    std.sys.Fs.make_dir_all(std.path.join(data_home, "bloodtrainer")) catch { e => fail .Io(e) }
+    std.sys.Fs.make_dir_all(storage_data_dir(data_home)) catch { e => fail .Io(e) }
     try {
-        let db = bsqlite.Database.open_rw(database_path(data_home))?
+        let db = open_storage_writer(data_home)?
         defer bsqlite.Database.close(move db)
-        let _ = db.exec(LOCAL_TABLE_SQL)?
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS unconfirmed_exit (id INTEGER PRIMARY KEY CHECK (id = 1))")?
-        let _ = db.exec("INSERT OR IGNORE INTO unconfirmed_exit (id) VALUES (1)")?
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let _ = tx.exec(LOCAL_TABLE_SQL)?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS unconfirmed_exit (id INTEGER PRIMARY KEY CHECK (id = 1))")?
+            let _ = tx.exec("INSERT OR IGNORE INTO unconfirmed_exit (id) VALUES (1)")?
+        })?
     } catch { e => fail .Database(bsqlite.error_text(e)) }
 }
 
@@ -37,7 +39,7 @@ pub fn has_unconfirmed_exit(data_home: str) -> bool
 /// Closing the window without acknowledging must leave the notice intact.
 pub fn acknowledge_exit(data_home: str) needs { std.sys.Fs } fails { RegistrationError } {
     try {
-        let db = bsqlite.Database.open_rw(database_path(data_home))?
+        let db = open_storage_writer(data_home)?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("DELETE FROM unconfirmed_exit WHERE id = 1")?
     } catch { e => fail .Database(bsqlite.error_text(e)) }

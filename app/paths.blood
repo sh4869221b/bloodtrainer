@@ -1,0 +1,46 @@
+namespace bloodtrainer
+
+priv fn user_paths(home: str) -> core.StoragePaths needs { std.sys.Env } {
+    core.storage_paths(core.XdgRoots {
+        home: home.clone(),
+        config: std.sys.Env.var("XDG_CONFIG_HOME") ?? "",
+        data: std.sys.Env.var("XDG_DATA_HOME") ?? "",
+        cache: std.sys.Env.var("XDG_CACHE_HOME") ?? "",
+        runtime: std.sys.Env.var("XDG_RUNTIME_DIR") ?? "",
+    })
+}
+
+priv fn require_private_dir(dir: std.os.DirFd, uid: u32, path: str)
+    needs { std.os.Libc } fails { OwnerError, std.os.Errno } {
+    let metadata = dir.borrow().fstat()?
+    if std.sys.stat_uid(metadata) != uid || std.sys.stat_mode(metadata) & 0o777 != 0o700 ||
+        !dir.access_bytes(".", 7) {
+        fail OwnerError { message: "XDG_RUNTIME_DIR directory is not usable by this user: $path" }
+    }
+}
+
+/// A user-private runtime directory is required even when WAYLAND_DISPLAY
+/// is an absolute path. Do not create a fallback elsewhere.
+priv fn runtime_directory(paths: core.StoragePaths) -> str
+    needs { std.os.Libc } fails { OwnerError } {
+    let home = paths.runtime_home ?? fail OwnerError { message: "absolute XDG_RUNTIME_DIR is required" }
+    let path = std.path.join(home, "bloodtrainer")
+    let uid = std.os.current_euid() ?? fail OwnerError { message: "cannot determine runtime directory owner" }
+    try {
+        let root = std.os.DirFd.open_dir_nofollow(home)?
+        defer std.os.DirFd.close_quiet(move root)
+        require_private_dir(root, uid, home)?
+        try {
+            root.mkdir_at_bytes("bloodtrainer", 0o700)?
+        } catch {
+            std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } },
+        }
+        let dir = root.open_dir_at_nofollow("bloodtrainer")?
+        defer std.os.DirFd.close_quiet(move dir)
+        require_private_dir(dir, uid, path)?
+    } catch {
+        std.os.Errno { code } => fail OwnerError { message: "XDG_RUNTIME_DIR $path: ${std.os.Errno { code }.message()}" },
+        _ => ?,
+    }
+    path
+}

@@ -1,0 +1,74 @@
+namespace core
+
+test "XDG paths use absolute overrides, keep app data separate and do not create files" {
+    provide { std.sys.MemFs } {
+        let paths = storage_paths(XdgRoots {
+            home: "/home/player", config: "/config", data: "/data", cache: "/cache", runtime: "/run/player",
+        })
+        assert paths.config_dir == "/config/bloodtrainer"
+        assert paths.data_home == "/data" && paths.data_dir == "/data/bloodtrainer"
+        assert paths.packages_dir == "/data/bloodtrainer/packages"
+        assert database_path(paths.data_home) == "/data/bloodtrainer/library.sqlite3"
+        assert paths.cache_dir == "/cache/bloodtrainer"
+        assert paths.runtime_home == .Some("/run/player")
+        for dir in ["/config", "/data", "/cache", "/run"] {
+            assert !std.sys.Fs.exists(dir)?
+        }
+        let defaults = storage_paths(XdgRoots { home: "/home/player", data: "relative", runtime: "relative" })
+        assert defaults.config_dir == "/home/player/.config/bloodtrainer"
+        assert defaults.data_home == "/home/player/.local/share"
+        assert defaults.packages_dir == "/home/player/.local/share/bloodtrainer/packages"
+        assert defaults.cache_dir == "/home/player/.cache/bloodtrainer"
+        assert defaults.runtime_home.is_none()
+    }
+}
+
+test "local data remains readable during a writer transaction and a failed commit leaves the prior registration" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-storage")?
+        defer std.r#test.TempDir.close(move temp)?
+        let paths = storage_paths(XdgRoots { home: temp.path() })
+        let original = temp.join("Old.exe")?
+        let later = temp.join("New.exe")?
+        std.sys.write_text(original, "old")?
+        std.sys.write_text(later, "new")?
+        register(paths.data_home, "game", original)?
+        let db = bsqlite.Database.open_rw(database_path(paths.data_home))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec_params("UPDATE local_games SET executable = ? WHERE local_id = 'game'",
+            [bsqlite.OwnedVal.text(later)])?
+        let during = discover(temp.path(), paths.data_home)
+        assert during.warnings.is_empty() && during.local[0].executable == original
+        assert (try register(paths.data_home, "game", later)) is .Err(.Database(_))
+        let _ = db.exec("ROLLBACK")?
+        assert discover(temp.path(), paths.data_home).local[0].executable == original
+        register(paths.data_home, "game", later)?
+        let reopened = discover(temp.path(), paths.data_home)
+        assert reopened.warnings.is_empty() && reopened.local[0].executable == later
+        assert !std.sys.Fs.exists(paths.config_dir)?
+        assert !std.sys.Fs.exists(paths.cache_dir)?
+        assert !std.sys.Fs.exists(paths.packages_dir)?
+    }
+}
+
+test "a failed exit notice write rolls back the accompanying table initialization" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-storage-rollback")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE unconfirmed_exit (wrong_column INTEGER PRIMARY KEY)")?
+            let _ = db.exec("INSERT INTO unconfirmed_exit VALUES (7)")?
+        }
+        assert (try note_unconfirmed_exit(data)) is .Err(.Database(_))
+        let reopened = bsqlite.Database.open(database_path(data))?
+        defer bsqlite.Database.close(move reopened)
+        let tables = reopened.query("SELECT name FROM sqlite_master WHERE name = 'local_games'")?
+        assert tables.rows.is_empty()
+        let rows = reopened.query("SELECT wrong_column FROM unconfirmed_exit")?
+        assert rows.rows.len() == 1 && rows.rows[0].vals[0].as_i64() == .Some(7)
+    }
+}
