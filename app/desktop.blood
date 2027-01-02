@@ -375,6 +375,8 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         defer {
             if definition is .Some(def) {
                 history_update(mut view.history, data, engine_frame, view.session, def.features, .Manager, .None)
+            } else if !view.history.pending.is_empty() {
+                history_update(mut view.history, data, engine_frame, view.session, [], .Inspector, .None)
             }
         }
         if !view.previous_exit { update_engine(mut view, engine, definition, now) }

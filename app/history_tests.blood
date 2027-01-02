@@ -142,6 +142,17 @@ test "Inspector history keeps the admitted trial request without candidate locat
         assert rows[0].entry.origin == .Inspector && rows[0].entry.item_id == "trial"
         assert rows[0].entry.requested == .Some(choice.requested) && rows[0].entry.result == .Mismatch
         assert rows[0].entry.reason == .TransferFailed && rows[0].definition_id == "inspector"
+
+        let other = session.begin_trial(gate, choice.index, 20) ?? fail core.InvalidNumber { message: "trial failed" }
+        history_trial_started(mut log, data, other, choice)
+        let running = core.history_frame(session)
+        session.check_time(gate, 1000000021)
+        history_update(mut log, data, running, session, [], .Inspector, .None)
+        let expired = core.history_rows(data, .None, .None, 1)?
+        assert expired[0].entry.result == .Unknown && expired[0].entry.reason == .Timeout
+        let partial = TrialReply.Done(core.ChangeResult { requested: choice.requested, effect: .Partial }, core.WatchList {})
+        history_trial_completed(mut log, data, other.id, partial, session.complete(gate, other.id, 1000000022))
+        assert core.history_rows(data, .None, .None, 1)?[0].entry.result == .Partial
     }
 }
 
