@@ -1,0 +1,109 @@
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum RepeatKind { None, Row, Caret, Candidate }
+
+@derive(Copy, Show)
+pub struct RepeatedKey {
+    pub field: u64,
+    pub key: u32,
+    pub shift: bool,
+    pub ctrl: bool,
+}
+
+@derive(Copy)
+priv struct HeldRepeat {
+    code: u32,
+    event: RepeatedKey,
+    due: u64,
+}
+
+/// Keep the compositor's physical keycodes so a changed keysym cannot turn
+/// an already pressed key into a new activation after a focus change.
+pub struct KeyboardState {
+    priv held: Set<u32> = Set.new<u32>(),
+    priv blocked: Set<u32> = Set.new<u32>(),
+    priv repeating: Option<HeldRepeat> = .None,
+    priv interval_ns: u64 = 0,
+    priv delay_ns: u64 = 0,
+}
+
+pub fn KeyboardState.leave(mut state: KeyboardState) {
+    state.held.clear()
+    state.blocked.clear()
+    state.repeating = .None
+}
+
+pub fn KeyboardState.enter(mut state: KeyboardState, keys: [u32]) {
+    state.leave()
+    for code in keys {
+        let _ = state.held.insert(code)
+        let _ = state.blocked.insert(code)
+    }
+}
+
+priv fn pressed_keys(event: WireEvent) -> Vec<u32> fails { WindowError } {
+    let length = arg(event, 2)?.to_u64()
+    if length % 4 != 0 || length + 12 != event.data.len() {
+        fail WindowError { reason: "Malformed Wayland keyboard enter array" }
+    }
+    let keys: Vec<u32> = []
+    for i in 0..length / 4 { keys.push(arg(event, i + 3)?) }
+    keys
+}
+
+/// Return true only for a new physical press or its ordinary release.
+pub fn KeyboardState.note(mut state: KeyboardState, code: u32, pressed: bool) -> bool {
+    if pressed {
+        if state.held.contains(code) { return false }
+        let _ = state.held.insert(code)
+        // Only the most recently pressed key can repeat.
+        state.repeating = .None
+        return true
+    }
+    if state.repeating is .Some(repeat) && repeat.code == code { state.repeating = .None }
+    let known = state.held.remove(code)
+    let blocked = state.blocked.remove(code)
+    known && !blocked
+}
+
+pub fn KeyboardState.repeat_info(mut state: KeyboardState, rate: i32, delay: i32) {
+    state.repeating = .None
+    state.interval_ns = if rate <= 0 { 0u64 } else { 1000000000 / std.num.min(rate, 1000).to_u64() }
+    state.delay_ns = std.num.max(delay, 0).to_u64() * 1000000
+}
+
+priv fn repeat_allowed(kind: RepeatKind, key: u32) -> bool {
+    match kind {
+        .None => false,
+        .Row => key == 0xff52 || key == 0xff54 || key == 0xff55 || key == 0xff56,
+        .Caret => key == 0xff51 || key == 0xff53 || key == 0xff50 || key == 0xff57,
+        .Candidate => key >= 0xff51 && key <= 0xff54,
+    }
+}
+
+pub fn KeyboardState.cancel_repeat(mut state: KeyboardState) {
+    state.repeating = .None
+}
+
+/// The caller selects a repeatable operation by the current widget's role.
+/// Immediate change keys and one-shot actions must never be armed as candidates.
+pub fn KeyboardState.arm(mut state: KeyboardState, code: u32, repeat: RepeatedKey,
+    kind: RepeatKind, now: u64) {
+    state.repeating = .None
+    if state.interval_ns == 0 || !state.held.contains(code) || state.blocked.contains(code) ||
+        !repeat_allowed(kind, repeat.key) { return }
+    state.repeating = .Some(HeldRepeat { code, event: repeat, due: now + state.delay_ns })
+}
+
+/// Coalesce overdue repeats. A busy interface must not replay a backlog.
+pub fn KeyboardState.repeat(mut state: KeyboardState, field: u64, now: u64) -> Option<RepeatedKey> {
+    let .Some(pending) = state.repeating else { return .None }
+    if pending.event.field != field || !state.held.contains(pending.code) {
+        state.repeating = .None
+        return .None
+    }
+    if now < pending.due { return .None }
+    state.repeating = .Some(HeldRepeat { due: now + state.interval_ns, ..pending })
+    .Some(pending.event)
+}

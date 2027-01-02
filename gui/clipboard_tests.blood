@@ -1,0 +1,62 @@
+namespace gui
+
+test "clipboard paste waits without blocking and cancels the pipe on focus change" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)? }
+        defer close_fd(pair.write)
+        std.os.fcntl_nonblocking(pair.read, true)?
+        let clip = Clipboard { paste: .Some(PasteTransfer {
+            fd: pair.read, surface: 12, field: 99, deadline: std.sys.Clock.now() + CLIP_TIMEOUT,
+        }) }
+        assert clipboard_poll(mut clip).is_none()
+        // A focus change cancels exactly this pending pipe read.
+        clipboard_cancel_paste(mut clip)
+        assert clip.paste.is_none()
+    }
+}
+
+test "clipboard delivers text and its original field only at EOF, handling closed readers gracefully" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)? }
+        std.os.fcntl_nonblocking(pair.read, true)?
+        std.os.fcntl_nonblocking(pair.write, true)?
+        let which = clipboard_fixture(pair)
+        assert clipboard_poll(mut which).is_none()
+        let .Some(update) = clipboard_poll(mut which) else { assert false; return }
+        assert update.surface == 15 && update.field == 25 && update.text == "日本語" && update.reason.is_empty()
+        assert which.paste.is_none() && which.sends.is_empty()
+
+        let broken = std.sys.PipePair { read: -1, write: -1 }
+        provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.pipe2(mut broken, std.os.O_CLOEXEC)? }
+        close_fd(broken.read)
+        let sending = CopyTransfer { fd: broken.write, bytes: std.bytes.of_str("送信"), deadline: std.sys.Clock.now() + CLIP_TIMEOUT }
+        defer close_fd(broken.write)
+        assert !source_write(mut sending, std.sys.Clock.now())
+    }
+}
+
+test "clipboard discards invalid UTF-8 without delivering any text" {
+    provide { Native, std.os.Libc, std.sys.Host } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)? }
+        std.os.fcntl_nonblocking(pair.read, true)?
+        let _ = std.os.Libc.write(pair.write, [0xffu8])?
+        close_fd(pair.write)
+        let clip = Clipboard { paste: .Some(PasteTransfer {
+            fd: pair.read, surface: 10, field: 20, deadline: std.sys.Clock.now() + CLIP_TIMEOUT,
+        }) }
+        assert clipboard_poll(mut clip).is_none()
+        let .Some(result) = clipboard_poll(mut clip) else { assert false; return }
+        assert result.text.is_empty() && !result.reason.is_empty() && clip.paste.is_none()
+    }
+}
+
+priv fn clipboard_fixture(pair: std.sys.PipePair) -> Clipboard needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + CLIP_TIMEOUT
+    Clipboard {
+        paste: .Some(PasteTransfer { fd: pair.read, surface: 15, field: 25, deadline }),
+        sends: [CopyTransfer { fd: pair.write, bytes: std.bytes.of_str("日本語"), deadline }],
+    }
+}

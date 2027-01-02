@@ -11,6 +11,7 @@ priv struct RouteForm {
     path: str = "",
     focus: RouteField = .Meaning,
     caret: u64 = 0,
+    selected: FormSelection = FormSelection {},
 }
 
 priv fn route_field_text(form: RouteForm) -> str {
@@ -28,42 +29,36 @@ priv fn route_form_key(mut form: RouteForm, key: u32, shift: bool) {
         let fields: Vec<RouteField> = [.Meaning, .Action, .Min, .Max, .Path]
         form.focus = fields[search_index(fields, form.focus, !shift && key != 0xfe20)]
         form.caret = route_field_text(form).len()
+        form.selected = FormSelection {}
         return
     }
-    let text = route_field_text(form)
-    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
-    if key == 0xff51 {
-        form.caret = if at == 0 { 0 } else { std.text.prev_grapheme(text, at) }
-        return
+    let editor = route_editor(form)
+    if edit_form_key(mut editor, key, gui.TextModifiers { shift }, route_alphabet(form.focus)) == .Handled {
+        set_route_editor(mut form, editor)
     }
-    if key == 0xff53 {
-        form.caret = if at == text.len() { at } else { std.text.next_grapheme(text, at) }
-        return
+}
+
+priv fn route_alphabet(field: RouteField) -> FormAlphabet {
+    match field {
+        .Meaning | .Action => .Text,
+        .Min | .Max => .Number,
+        .Path => .Ascii,
     }
-    if key == 0xff50 { form.caret = 0; return }
-    if key == 0xff57 { form.caret = text.len(); return }
-    if key == 0xff08 {
-        if at == 0 { return }
-        let previous = std.text.prev_grapheme(text, at)
-        text = "${text[0..previous]}${text[at..text.len()]}"
-        form.caret = previous
-    } else if key == 0xffff {
-        if at == text.len() { return }
-        let after = std.text.next_grapheme(text, at)
-        text = "${text[0..at]}${text[after..text.len()]}"
-        form.caret = at
-    } else {
-        let inserted = if key >= 32 && key <= 126 { std.text.from_scalar(key) }
-            else { numeric_key(key) ?? return }
-        text = "${text[0..at]}$inserted${text[at..text.len()]}"
-        form.caret = at + inserted.len()
-    }
+}
+
+priv fn route_editor(form: RouteForm) -> gui.TextEdit {
+    form_editor(route_field_text(form), form.caret, form.selected)
+}
+
+priv fn set_route_editor(mut form: RouteForm, edit: gui.TextEdit) {
+    form.caret = edit.caret
+    form.selected = form_selection(edit)
     match form.focus {
-        .Meaning => form.meaning = text,
-        .Action => form.action = text,
-        .Min => form.min = text,
-        .Max => form.max = text,
-        .Path => form.path = text,
+        .Meaning => form.meaning = edit.text.clone(),
+        .Action => form.action = edit.text.clone(),
+        .Min => form.min = edit.text.clone(),
+        .Max => form.max = edit.text.clone(),
+        .Path => form.path = edit.text.clone(),
     }
 }
 
@@ -131,11 +126,7 @@ priv fn route_text(route: core.RelativeRoute) -> str {
 
 priv fn route_field_display(form: RouteForm, field: RouteField, text: str, width: f64) -> str {
     if form.focus != field { return text.clone() }
-    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
-    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
-    let start = std.text.floor_char_boundary(text, if at < chars { 0u64 } else { at + 1 - chars })
-    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), std.num.max(at, start + chars - 1)))
-    "${text[start..at]}▏${text[at..end]}"
+    form_display(text, form.caret, form.selected, width)
 }
 
 priv fn route_field(c: gui.Canvas, form: RouteForm, field: RouteField, r: gui.Rect, name: str, value: str,

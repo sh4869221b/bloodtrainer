@@ -5,6 +5,8 @@ priv struct AreaEditor {
     length: str,
     editing_length: bool = true,
     size: u64,
+    caret: u64 = 0,
+    selected: FormSelection = FormSelection {},
 }
 
 priv fn edit_area(mut ui: Inspector, key: u32) fails { core.InvalidNumber } {
@@ -18,7 +20,9 @@ priv fn edit_area(mut ui: Inspector, key: u32) fails { core.InvalidNumber } {
         let area = layout.areas[ui.form.r#region - 2]
         let start = area.suggested_offset()
         let slice = ui.span ?? core.ScanRange { start, length: area.range.length - start }
-        ui.bounds = .Some(AreaEditor { start: "${slice.start}", length: "${slice.length}", size: area.range.length })
+        let length = "${slice.length}"
+        ui.bounds = .Some(AreaEditor { start: "${slice.start}", length: length.clone(),
+            size: area.range.length, caret: length.len() })
         return
     }
     let editor = original.clone()
@@ -35,14 +39,29 @@ priv fn edit_area(mut ui: Inspector, key: u32) fails { core.InvalidNumber } {
     }
     if key == 0xff09 || key == 0xfe20 {
         editor.editing_length = !editor.editing_length
+        editor.caret = area_editor_text(editor).len()
+        editor.selected = FormSelection {}
     } else {
-        let text = if editor.editing_length { editor.length.clone() } else { editor.start.clone() }
-        if key == 0xffff { text.clear() }
-        if key == 0xff08 && !text.is_empty() { text = text[0..text.len()-1].clone() }
-        if key >= '0' && key <= '9' && text.len() < 20 { text.push(std.text.from_scalar(key)) }
-        if editor.editing_length { editor.length = text } else { editor.start = text }
+        let entry = area_editor_value(editor)
+        if edit_form_key(mut entry, key, gui.TextModifiers {}, .Unsigned) == .Handled {
+            set_area_editor(mut editor, entry)
+        }
     }
     ui.bounds = .Some(editor)
+}
+
+priv fn area_editor_text(editor: AreaEditor) -> str {
+    if editor.editing_length { editor.length.clone() } else { editor.start.clone() }
+}
+
+priv fn area_editor_value(editor: AreaEditor) -> gui.TextEdit {
+    form_editor(area_editor_text(editor), editor.caret, editor.selected)
+}
+
+priv fn set_area_editor(mut editor: AreaEditor, value: gui.TextEdit) {
+    editor.caret = value.caret
+    editor.selected = form_selection(value)
+    if editor.editing_length { editor.length = value.text.clone() } else { editor.start = value.text.clone() }
 }
 
 priv fn paint_area(c: gui.Canvas, editor: AreaEditor, message: str, width: f64)
@@ -50,9 +69,13 @@ priv fn paint_area(c: gui.Canvas, editor: AreaEditor, message: str, width: f64)
     c.text(28.0, 171.0, "調査する部分範囲    /    全 ${editor.size} バイト", 18.0, 0.94, 0.95, 0.97)?
     let half = (width - 64.0) / 2.0
     search_form_field(c, gui.Rect { x: 28.0, y: 199.0, width: half, height: 36.0 },
-        "領域先頭からの開始位置（バイト）", editor.start, !editor.editing_length, true)?
+        "領域先頭からの開始位置（バイト）",
+        if editor.editing_length { editor.start.clone() } else { form_display(editor.start, editor.caret, editor.selected, half) },
+        !editor.editing_length, true)?
     search_form_field(c, gui.Rect { x: 36.0 + half, y: 199.0, width: half, height: 36.0 },
-        "長さ（バイト）", editor.length, editor.editing_length, true)?
+        "長さ（バイト）",
+        if editor.editing_length { form_display(editor.length, editor.caret, editor.selected, half) } else { editor.length.clone() },
+        editor.editing_length, true)?
     c.text(28.0, 271.0, "Tab   欄移動      Delete   クリア      Enter   範囲を設定      Esc   取消", 14.0, 0.76, 0.81, 0.88)?
     c.text(28.0, 305.0, message, 14.0, 0.99, 0.75, 0.62)?
 }

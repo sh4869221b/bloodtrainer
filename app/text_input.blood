@@ -1,0 +1,82 @@
+namespace bloodtrainer
+
+priv struct FormSelection {
+    anchor: Option<u64> = .None,
+    preedit: str = "",
+    preedit_begin: i32 = 0,
+    preedit_end: i32 = 0,
+}
+
+priv fn form_editor(text: str, caret: u64, selected: FormSelection) -> gui.TextEdit {
+    gui.TextEdit {
+        text: text.clone(), caret, anchor: selected.anchor ?? caret,
+        preedit: selected.preedit.clone(), preedit_begin: selected.preedit_begin, preedit_end: selected.preedit_end,
+    }
+}
+
+priv fn form_selection(edit: gui.TextEdit) -> FormSelection {
+    FormSelection {
+        anchor: .Some(edit.anchor), preedit: edit.preedit.clone(),
+        preedit_begin: edit.preedit_begin, preedit_end: edit.preedit_end,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FormAlphabet { Text, Number, Unsigned, IdentityList, Ascii, Name }
+
+priv fn form_accepts(chars: FormAlphabet, text: str) -> bool {
+    if chars == .Unsigned && text.len() > 20 || chars == .Name && text.len() > 96 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit = b >= '0' && b <= '9'
+        let number = digit || b == '+' || b == '-' || b == '.' || b == 'e' || b == 'E'
+        let accepted = match chars {
+            .Text | .Name => b >= 32 && b != 127,
+            .Number => number,
+            .Unsigned => digit,
+            .IdentityList => number || b == ',' || b == ' ',
+            .Ascii => b >= 32 && b <= 126,
+        }
+        if !accepted { return false }
+    }
+    true
+}
+
+priv fn edit_form_key(mut edit: gui.TextEdit, key: u32, modifiers: gui.TextModifiers,
+    chars: FormAlphabet) -> gui.TextAction {
+    let prior = edit.clone()
+    // The range form has always used Delete to clear the whole value when
+    // there is no selection, while the other editors delete one grapheme.
+    if chars == .Unsigned && key == 0xffff && edit.anchor == edit.caret && !modifiers.ctrl {
+        edit.anchor = 0
+        edit.caret = edit.text.len()
+        edit.replace_selection("")
+        return .Handled
+    }
+    let action = edit.key(key, modifiers)
+    if action == .Handled && !form_accepts(chars, edit.text) {
+        edit = prior
+        return .Unhandled
+    }
+    action
+}
+
+/// Keep the part around the current cursor inside the existing field clip.
+/// Positions stay at character boundaries even for a Japanese composition.
+priv fn visible_form_edit(edit: gui.TextEdit, width: f64) -> gui.TextEdit {
+    let caret = std.text.floor_char_boundary(edit.text, std.num.min(edit.caret, edit.text.len()))
+    let available = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
+    let start = std.text.floor_char_boundary(edit.text, if caret < available { 0u64 } else { caret + 1 - available })
+    let end = std.text.floor_char_boundary(edit.text,
+        std.num.min(edit.text.len(), std.num.max(caret, start + available - 1)))
+    let anchor = std.text.floor_char_boundary(edit.text, std.num.min(edit.anchor, edit.text.len()))
+    gui.TextEdit {
+        text: edit.text[start..end].clone(), caret: caret-start,
+        anchor: std.num.min(end, std.num.max(start, anchor)) - start,
+        preedit: edit.preedit.clone(), preedit_begin: edit.preedit_begin, preedit_end: edit.preedit_end,
+    }
+}
+
+priv fn form_display(text: str, caret: u64, selected: FormSelection, width: f64) -> str {
+    visible_form_edit(form_editor(text, caret, selected), width).display()
+}

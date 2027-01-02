@@ -5,7 +5,7 @@ priv fn hold_action(mut view: Desktop, gate: core.TransferGate, def: core.Defini
     let index = view.cursor
     let row = view.session.items[index]
     let unverified = row.access == .Unverified
-    if row.hold.is_some() && view.editor.text.is_empty() && !preset {
+    if row.hold.is_some() && view.editor.number.text.is_empty() && !preset {
         view.session.release(gate, .Some(index), now)
         clear_input(mut view)
         view.message = if view.session.stopping == .Ready { "固定を解除しました" } else { "固定を解除中" }
@@ -14,10 +14,10 @@ priv fn hold_action(mut view: Desktop, gate: core.TransferGate, def: core.Defini
     if !editor_still_valid(view) { clear_input(mut view); return }
     let control = def.features[index].control
     let goal = if preset || control is .Freeze(_) { core.Goal.Preset }
-        else if view.editor.text.is_empty() { core.Goal.Current }
+        else if view.editor.number.text.is_empty() { core.Goal.Current }
         else {
             let .Number(n) | .Slider(n) = control else { return }
-            core.Goal.Custom(n.parse_input(view.editor.text)?)
+            core.Goal.Custom(n.parse_input(view.editor.number.text)?)
         }
     let result = view.session.begin_hold(gate, def.features, index, goal, now)
     clear_input(mut view)

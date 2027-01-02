@@ -1,0 +1,179 @@
+namespace gui
+
+@derive(Show)
+pub struct ImeUpdate {
+    pub surface: u32,
+    pub field: u64,
+    pub commit: str = "",
+    pub preedit: str = "",
+    pub before: u32 = 0,
+    pub after: u32 = 0,
+    pub caret_begin: i32 = 0,
+    pub caret_end: i32 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAction { Unhandled, Handled, Copy, Cut, Paste }
+
+@derive(Copy)
+pub struct TextModifiers {
+    pub shift: bool = false,
+    pub ctrl: bool = false,
+}
+
+/// Text positions are UTF-8 byte offsets. Cursor movement uses graphemes.
+pub struct TextEdit {
+    pub text: str = "",
+    pub caret: u64 = 0,
+    pub anchor: u64 = 0,
+    pub preedit: str = "",
+    pub preedit_begin: i32 = 0,
+    pub preedit_end: i32 = 0,
+}
+
+pub fn text_edit(text: str) -> TextEdit {
+    TextEdit { text: text.clone(), caret: text.len(), anchor: text.len() }
+}
+
+priv fn selection(edit: TextEdit) -> (u64, u64) {
+    let caret = std.text.floor_char_boundary(edit.text, std.num.min(edit.caret, edit.text.len()))
+    let anchor = std.text.floor_char_boundary(edit.text, std.num.min(edit.anchor, edit.text.len()))
+    (std.num.min(caret, anchor), std.num.max(caret, anchor))
+}
+
+pub fn TextEdit.selected(edit: TextEdit) -> str {
+    let (first, last) = selection(edit)
+    edit.text[first..last].clone()
+}
+
+pub fn TextEdit.cancel_preedit(mut edit: TextEdit) {
+    edit.preedit = ""
+    edit.preedit_begin = 0
+    edit.preedit_end = 0
+}
+
+pub fn TextEdit.replace_selection(mut edit: TextEdit, inserted: str) {
+    let (first, last) = selection(edit)
+    edit.text = "${edit.text[0..first]}$inserted${edit.text[last..edit.text.len()]}"
+    edit.caret = first + inserted.len()
+    edit.anchor = edit.caret
+    edit.cancel_preedit()
+}
+
+pub fn TextEdit.apply_ime(mut edit: TextEdit, update: ImeUpdate) -> bool {
+    if update.commit.contains("\0") || update.preedit.contains("\0") { return false }
+    let (first, last) = selection(edit)
+    let before = update.before.to_u64()
+    let after = update.after.to_u64()
+    if before > first || after > edit.text.len() - last { return false }
+    if !edit.text.is_char_boundary(first - before) || !edit.text.is_char_boundary(last + after) {
+        return false
+    }
+    edit.caret = std.text.floor_char_boundary(edit.text, std.num.min(edit.caret, edit.text.len()))
+    edit.anchor = std.text.floor_char_boundary(edit.text, std.num.min(edit.anchor, edit.text.len()))
+    if before != 0 || after != 0 {
+        edit.text = "${edit.text[0..first - before]}${edit.text[first..last]}${edit.text[last + after..edit.text.len()]}"
+        edit.caret -= before
+        edit.anchor -= before
+    }
+    if !update.commit.is_empty() { edit.replace_selection(update.commit) }
+    else if !update.preedit.is_empty() && edit.caret != edit.anchor {
+        // The IME replaces a selection with composing text. Its visible
+        // composition stays separate from the edited surrounding text.
+        edit.replace_selection("")
+    }
+    edit.preedit = update.preedit.clone()
+    edit.preedit_begin = update.caret_begin
+    edit.preedit_end = update.caret_end
+    true
+}
+
+pub fn TextEdit.display(edit: TextEdit) -> str {
+    let (first, last) = selection(edit)
+    if !edit.preedit.is_empty() {
+        let composing = if edit.preedit_begin < 0 || edit.preedit_end < 0 {
+            edit.preedit.clone()
+        } else {
+            let at = std.text.floor_char_boundary(edit.preedit,
+                std.num.min(edit.preedit_begin.to_u64(), edit.preedit.len()))
+            let end = std.text.floor_char_boundary(edit.preedit,
+                std.num.min(edit.preedit_end.to_u64(), edit.preedit.len()))
+            let lower = std.num.min(at, end)
+            let upper = std.num.max(at, end)
+            if lower == upper {
+                "${edit.preedit[0..lower]}▏${edit.preedit[upper..edit.preedit.len()]}"
+            } else {
+                "${edit.preedit[0..lower]}〔${edit.preedit[lower..upper]}〕${edit.preedit[upper..edit.preedit.len()]}"
+            }
+        }
+        return "${edit.text[0..first]}【$composing】${edit.text[last..edit.text.len()]}"
+    }
+    if first != last {
+        return "${edit.text[0..first]}〔${edit.text[first..last]}〕${edit.text[last..edit.text.len()]}"
+    }
+    "${edit.text[0..first]}▏${edit.text[first..edit.text.len()]}"
+}
+
+priv fn shift_caret(mut edit: TextEdit, position: u64, extend: bool) {
+    edit.caret = position
+    if !extend { edit.anchor = position }
+}
+
+priv fn printable(sym: u32) -> Option<str> {
+    // XKB reports Latin-1 directly and UCS keysyms as 0x01000000 + codepoint.
+    let scalar = if sym >= 0x01000000 && sym <= 0x0110ffff { sym - 0x01000000 }
+        else if (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff) { sym }
+        else if sym >= 0xffb0 && sym <= 0xffb9 { 0x30 + (sym - 0xffb0) }
+        else if sym == 0xffae { 0x2e }
+        else if sym == 0xffad { 0x2d }
+        else if sym == 0xffab { 0x2b }
+        else { return .None }
+    if scalar < 0x20 || (scalar >= 0x7f && scalar < 0xa0) ||
+        (scalar >= 0xd800 && scalar <= 0xdfff) { return .None }
+    .Some(std.text.from_scalar(scalar))
+}
+
+pub fn TextEdit.key(mut edit: TextEdit, sym: u32, modifiers: TextModifiers) -> TextAction {
+    let shift = modifiers.shift
+    let ctrl = modifiers.ctrl
+    let (first, last) = selection(edit)
+    let at = std.text.floor_char_boundary(edit.text, std.num.min(edit.caret, edit.text.len()))
+    if !edit.preedit.is_empty() {
+        // While composing, neither Enter nor editing arrows can reach an outer action.
+        if sym == 0xff1b { edit.cancel_preedit() }
+        return .Handled
+    }
+    if ctrl {
+        let lower = if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym }
+        match lower {
+            0x61 => { edit.anchor = 0; edit.caret = edit.text.len(); return .Handled },
+            0x63 => return .Copy,
+            0x78 => return .Cut,
+            0x76 => return .Paste,
+            _ => return .Unhandled,
+        }
+    }
+    if sym == 0xff51 {
+        let position = if !shift && first != last { first }
+            else if at == 0 { 0u64 } else { std.text.prev_grapheme(edit.text, at) }
+        shift_caret(mut edit, position, shift)
+    } else if sym == 0xff53 {
+        let position = if !shift && first != last { last } else if at == edit.text.len() { at }
+            else { std.text.next_grapheme(edit.text, at) }
+        shift_caret(mut edit, position, shift)
+    } else if sym == 0xff50 {
+        shift_caret(mut edit, 0, shift)
+    } else if sym == 0xff57 {
+        shift_caret(mut edit, edit.text.len(), shift)
+    } else if sym == 0xff08 {
+        if first == last && at != 0 { edit.anchor = std.text.prev_grapheme(edit.text, at) }
+        edit.replace_selection("")
+    } else if sym == 0xffff {
+        if first == last && at != edit.text.len() { edit.anchor = std.text.next_grapheme(edit.text, at) }
+        edit.replace_selection("")
+    } else {
+        let value = printable(sym) ?? return .Unhandled
+        edit.replace_selection(value)
+    }
+    .Handled
+}

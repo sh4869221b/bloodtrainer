@@ -108,6 +108,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     }
     if view.probe.visible {
         paint_inspector(c, view, width, height)?
+        if !view.ime_available && view.text.slot is .Some(slot) && form_slot_chars(slot) is .Text | .Name {
+            c.fill(22.0, 63.0, width - 44.0, 37.0, 0.12, 0.14, 0.17)
+            watch_cell(c, 28.0, 87.0, width - 56.0, "text-input-v3 非対応のため日本語変換を利用できません", 14.0)?
+        }
         return
     }
     let .Some(def) = definition else {

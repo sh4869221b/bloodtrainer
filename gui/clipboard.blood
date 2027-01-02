@@ -1,0 +1,243 @@
+namespace gui
+
+priv const CLIP_UTF8: str = "text/plain;charset=utf-8"
+priv const CLIP_LIMIT: u64 = 16 * 1024 * 1024
+priv const CLIP_TIMEOUT: u64 = 5000000000
+
+@derive(Show)
+pub struct PasteUpdate {
+    pub surface: u32,
+    pub field: u64,
+    pub text: str = "",
+    pub reason: str = "",
+}
+
+priv struct PasteTransfer {
+    fd: i32,
+    surface: u32,
+    field: u64,
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    deadline: u64,
+}
+
+priv struct CopyTransfer {
+    fd: i32,
+    bytes: Vec<u8>,
+    offset: u64 = 0,
+    deadline: u64,
+}
+
+priv struct Clipboard {
+    global: u32 = 0,
+    manager: u32 = 0,
+    device: u32 = 0,
+    offers: Map<u32, str> = Map.new<u32, str>(),
+    selection: u32 = 0,
+    drag: u32 = 0,
+    sources: Map<u32, str> = Map.new<u32, str>(),
+    paste: Option<PasteTransfer> = .None,
+    sends: Vec<CopyTransfer> = [],
+}
+
+priv fn clipboard_bind(mut wire: Wire, mut globals: Globals, seat: u32) -> Clipboard
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let global = find_global(globals, "wl_data_device_manager", 1) ?? return Clipboard {}
+    let manager = bind_global(mut wire, mut globals, "wl_data_device_manager", 1, false)?
+    let device = object_id(mut wire)?
+    request(wire, manager, 1, [device, seat])?
+    Clipboard { global, manager, device }
+}
+
+priv fn clipboard_copy(mut clipboard: Clipboard, mut wire: Wire, serial: u32, text: str) -> bool
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if clipboard.device == 0 || clipboard.manager == 0 || serial == 0 || text.is_empty() ||
+        text.len() > CLIP_LIMIT || text.contains("\0") || clipboard.sources.len() >= 8 { return false }
+    let id = object_id(mut wire)?
+    request(wire, clipboard.manager, 0, [id])?
+    clipboard.sources.insert(id, text.clone())
+    request_string(wire, id, 0, CLIP_UTF8)?
+    request_string(wire, id, 0, "text/plain")?
+    request_string(wire, id, 0, "UTF8_STRING")?
+    request(wire, clipboard.device, 1, [id, serial])?
+    true
+}
+
+priv fn clipboard_cancel_paste(mut clipboard: Clipboard) needs { Native } {
+    if clipboard.paste is .Some(active) { close_fd(active.fd) }
+    clipboard.paste = .None
+}
+
+priv fn clipboard_close(clipboard: Clipboard) needs { Native } {
+    if clipboard.paste is .Some(active) { close_fd(active.fd) }
+    for sending in clipboard.sends { close_fd(sending.fd) }
+}
+
+priv fn clipboard_paste(mut clipboard: Clipboard, wire: Wire, surface: u32, field: u64) -> bool
+    needs { Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { WindowError } {
+    if clipboard.device == 0 || surface == 0 || field == 0 { return false }
+    clipboard_cancel_paste(mut clipboard)
+    let mime = clipboard.offers.lookup(clipboard.selection) ?? return false
+    if mime.is_empty() { return false }
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    provide { std.sys.ProcSys } { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)? } catch {
+        std.os.Errno { .. } => return false,
+    }
+    defer close_fd(pair.write)
+    let adopted = false
+    defer { if !adopted { close_fd(pair.read) } }
+    std.os.fcntl_nonblocking(pair.read, true) catch { std.os.Errno { .. } => return false }
+    let body = std.bytes.Bytes.new()
+    append_string(mut body, mime)
+    wire_send(wire, clipboard.selection, 1, body, .Some(pair.write))?
+    clipboard.paste = .Some(PasteTransfer {
+        fd: pair.read, surface, field, deadline: std.sys.Clock.now() + CLIP_TIMEOUT,
+    })
+    adopted = true
+    true
+}
+
+priv fn clip_mime_priority(mime: str) -> u8 {
+    if std.text.eq_ignore_ascii_case(mime, CLIP_UTF8) { 3 }
+    else if mime == "UTF8_STRING" { 2 } else if mime == "text/plain" { 1 } else { 0 }
+}
+
+priv fn drop_clip_offer(mut clipboard: Clipboard, wire: Wire, id: u32)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    // wl_data_offer IDs are server allocated and do not consume client IDs.
+    if id != 0 && clipboard.offers.remove(id).is_some() { request(wire, id, 2, [])? }
+}
+
+priv fn copy_event(mut clipboard: Clipboard, mut wire: Wire, event: WireEvent)
+    needs { Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { WindowError } {
+    if event.opcode == 1 {
+        let fd = take_descriptor(mut wire)?
+        let adopted = false
+        defer { if !adopted { close_fd(fd) } }
+        let mime = read_string(event, 0)?
+        if clip_mime_priority(mime) == 0 || clipboard.sends.len() >= 8 { return }
+        let payload = clipboard.sources.lookup(event.object) ?? return
+        std.os.fcntl_nonblocking(fd, true) catch { std.os.Errno { .. } => return }
+        clipboard.sends.push(CopyTransfer { fd, bytes: std.bytes.of_str(payload), deadline: std.sys.Clock.now() + CLIP_TIMEOUT })
+        adopted = true
+    } else if event.opcode == 2 {
+        request(wire, event.object, 1, [])?
+        let _ = clipboard.sources.remove(event.object)
+        retire_id(mut wire, event.object, false)
+    }
+}
+
+priv fn clipboard_event(mut clipboard: Clipboard, mut wire: Wire, event: WireEvent) -> bool
+    needs { Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { WindowError } {
+    if clipboard.device == 0 { return false }
+    if clipboard.sources.contains(event.object) {
+        copy_event(mut clipboard, mut wire, event)?
+        return true
+    }
+    if clipboard.offers.lookup(event.object) is .Some(current) {
+        if event.opcode == 0 {
+            let mime = read_string(event, 0)?
+            if clip_mime_priority(mime) > clip_mime_priority(current) {
+                clipboard.offers.insert(event.object, mime)
+            }
+        }
+        return true
+    }
+    if event.object != clipboard.device { return false }
+    match event.opcode {
+        0 => {
+            let id = arg(event, 0)?
+            if id < 0xff000000 || clipboard.offers.contains(id) {
+                fail WindowError { reason: "Invalid Wayland data offer ID" }
+            }
+            clipboard.offers.insert(id, "")
+        },
+        1 => {
+            // A drag is not a clipboard selection.
+            let id = arg(event, 4)?
+            if clipboard.drag != id { drop_clip_offer(mut clipboard, wire, clipboard.drag)? }
+            clipboard.drag = id
+        },
+        2 | 4 => {
+            drop_clip_offer(mut clipboard, wire, clipboard.drag)?
+            clipboard.drag = 0
+        },
+        5 => {
+            let id = arg(event, 0)?
+            if clipboard.selection != id {
+                drop_clip_offer(mut clipboard, wire, clipboard.selection)?
+                clipboard.selection = id
+            }
+        },
+        _ => (),
+    }
+    true
+}
+
+priv fn paste_failed(transfer: PasteTransfer, reason: str) -> PasteUpdate {
+    PasteUpdate { surface: transfer.surface, field: transfer.field, reason: reason.clone() }
+}
+
+priv fn paste_read(mut transfer: PasteTransfer, now: u64) -> Option<PasteUpdate>
+    needs { std.os.Libc } {
+    if now >= transfer.deadline { return .Some(paste_failed(transfer, "貼り付けの応答がありません")) }
+    let data = Vec.filled<u8>(8192, 0)
+    let got = std.os.Libc.read(transfer.fd, mut data) catch {
+        e => {
+            if e.code == std.os.EINTR || e.code == std.os.EAGAIN { return .None }
+            return .Some(paste_failed(transfer, "貼り付けの読み取りに失敗しました"))
+        },
+    }
+    if got == 0 {
+        let value = std.text.from_utf8_slice(transfer.buffer.view_of()) catch {
+            std.Malformed { .. } => return .Some(paste_failed(transfer, "貼り付ける内容がUTF-8ではありません")),
+        }
+        if value.contains("\0") { return .Some(paste_failed(transfer, "貼り付ける内容にNULが含まれています")) }
+        return .Some(PasteUpdate { surface: transfer.surface, field: transfer.field, text: value })
+    }
+    if transfer.buffer.len() + got.to_u64() > CLIP_LIMIT {
+        return .Some(paste_failed(transfer, "貼り付ける内容が大きすぎます"))
+    }
+    transfer.buffer.push_bytes(data.view_of()[0..got.to_u64()])
+    transfer.deadline = now + CLIP_TIMEOUT
+    .None
+}
+
+priv fn source_write(mut sending: CopyTransfer, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Process } {
+    if now >= sending.deadline { return false }
+    // The peer may close the pipe at any moment. Suppress SIGPIPE only
+    // for the duration of this nonblocking write.
+    let guarded = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => return false }
+    defer std.sys.SigpipeGuard.restore(move guarded)
+    let end = std.num.min(sending.bytes.len(), sending.offset + 8192)
+    let slice = sending.bytes.view_of()[sending.offset..end]
+    let got = std.os.Libc.write(sending.fd, slice) catch {
+        e => return e.code == std.os.EINTR || e.code == std.os.EAGAIN,
+    }
+    if got <= 0 { return false }
+    sending.offset += got.to_u64()
+    sending.deadline = now + CLIP_TIMEOUT
+    sending.offset < sending.bytes.len()
+}
+
+/// Perform bounded nonblocking I/O after Wayland dispatch, even if no
+/// desktop event is pending. Paste results retain the original field token.
+priv fn clipboard_poll(mut clipboard: Clipboard) -> Option<PasteUpdate>
+    needs { Native, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let i = 0u64
+    while i < clipboard.sends.len() {
+        if source_write(mut clipboard.sends[i], now) { i += 1 }
+        else {
+            let sending = clipboard.sends.remove(i) ?? break
+            close_fd(sending.fd)
+        }
+    }
+    let .Some(paste) = std.mem.replace(mut clipboard.paste, .None) else { return .None }
+    if paste_read(mut paste, now) is .Some(result) {
+        close_fd(paste.fd)
+        return .Some(result)
+    }
+    clipboard.paste = .Some(paste)
+    .None
+}

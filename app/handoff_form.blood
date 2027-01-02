@@ -11,6 +11,7 @@ priv struct HandoffForm {
     instance: bool = false,
     focus: HandoffField = .Feature,
     caret: u64 = 5,
+    selected: FormSelection = FormSelection {},
 }
 
 priv fn handoff_form(check: core.ProposalCheck) -> HandoffForm {
@@ -30,11 +31,13 @@ priv fn handoff_key(mut form: HandoffForm, key: u32, shift: bool) {
     if !form.instance && form.focus != .Feature {
         form.focus = .Feature
         form.caret = form.feature_id.len()
+        form.selected = FormSelection {}
     }
     if key == 0xff09 || key == 0xfe20 {
         let fields: Vec<HandoffField> = if form.instance { [.Feature, .Step, .Invalid, .Restore] } else { [.Feature] }
         form.focus = fields[search_index(fields, form.focus, !shift && key != 0xfe20)]
         form.caret = handoff_field_text(form).len()
+        form.selected = FormSelection {}
         return
     }
     if form.instance && (key == 'F' || (key == 'f' && form.focus != .Feature)) {
@@ -46,38 +49,31 @@ priv fn handoff_key(mut form: HandoffForm, key: u32, shift: bool) {
         if key == 0xff51 || key == 0xff53 { form.restore = key == 0xff53 }
         return
     }
-    let text = handoff_field_text(form)
-    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
-    if key == 0xff51 {
-        form.caret = if at == 0 { 0 } else { std.text.prev_grapheme(text, at) }
-        return
+    let editor = handoff_editor(form)
+    if edit_form_key(mut editor, key, gui.TextModifiers { shift }, handoff_alphabet(form.focus)) == .Handled {
+        set_handoff_editor(mut form, editor)
     }
-    if key == 0xff53 {
-        form.caret = if at == text.len() { at } else { std.text.next_grapheme(text, at) }
-        return
+}
+
+priv fn handoff_alphabet(field: HandoffField) -> FormAlphabet {
+    match field {
+        .Step => .Number,
+        .Invalid => .IdentityList,
+        _ => .Ascii,
     }
-    if key == 0xff50 { form.caret = 0; return }
-    if key == 0xff57 { form.caret = text.len(); return }
-    if key == 0xff08 {
-        if at == 0 { return }
-        let previous = std.text.prev_grapheme(text, at)
-        text = "${text[0..previous]}${text[at..text.len()]}"
-        form.caret = previous
-    } else if key == 0xffff {
-        if at == text.len() { return }
-        let after = std.text.next_grapheme(text, at)
-        text = "${text[0..at]}${text[after..text.len()]}"
-        form.caret = at
-    } else {
-        let inserted = if key >= 32 && key <= 126 { std.text.from_scalar(key) }
-            else { numeric_key(key) ?? return }
-        text = "${text[0..at]}$inserted${text[at..text.len()]}"
-        form.caret = at + inserted.len()
-    }
+}
+
+priv fn handoff_editor(form: HandoffForm) -> gui.TextEdit {
+    form_editor(handoff_field_text(form), form.caret, form.selected)
+}
+
+priv fn set_handoff_editor(mut form: HandoffForm, edit: gui.TextEdit) {
+    form.caret = edit.caret
+    form.selected = form_selection(edit)
     match form.focus {
-        .Feature => form.feature_id = text,
-        .Step => form.step = text,
-        .Invalid => form.invalid = text,
+        .Feature => form.feature_id = edit.text.clone(),
+        .Step => form.step = edit.text.clone(),
+        .Invalid => form.invalid = edit.text.clone(),
         .Restore => (),
     }
 }
@@ -121,11 +117,7 @@ priv fn handoff_id_text(game_id: str) -> str {
 
 priv fn handoff_field_display(form: HandoffForm, field: HandoffField, text: str, width: f64) -> str {
     if form.focus != field { return text.clone() }
-    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
-    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
-    let start = std.text.floor_char_boundary(text, if at < chars { 0u64 } else { at + 1 - chars })
-    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), std.num.max(at, start + chars - 1)))
-    "${text[start..at]}▏${text[at..end]}"
+    form_display(text, form.caret, form.selected, width)
 }
 
 priv fn handoff_field(c: gui.Canvas, form: HandoffForm, field: HandoffField, r: gui.Rect,

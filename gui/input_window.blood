@@ -1,0 +1,122 @@
+namespace gui
+
+pub struct TextFocus {
+    pub field: u64,
+    pub edit: TextEdit,
+    pub rect: Rect,
+    pub ime: bool,
+}
+
+@derive(Copy)
+priv struct PhysicalKey {
+    code: u32,
+    key: u32,
+    shift: bool,
+    ctrl: bool,
+}
+
+pub fn Window.keyboard_focused(w: Window) -> bool { w.keyboard_active }
+pub fn Window.keyboard_panel(w: Window) -> bool { w.keyboard_active && w.keyboard_surface == w.panel.id }
+pub fn Window.ime_available(w: Window) -> bool { w.ime.id != 0 }
+pub fn Window.clipboard_available(w: Window) -> bool { w.clipboard.global != 0 }
+pub fn Window.composing(w: Window) -> bool { ime_composing(w.ime) }
+
+priv fn current_text(w: Window, surface: u32, field: u64) -> bool {
+    field != 0 && w.text_field == field && w.text_surface == surface &&
+        w.keyboard_active && w.keyboard_surface == surface && accepts_input(w, surface)
+}
+
+pub fn Window.cancel_text_input(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    // The row list may keep repeating while its selected numeric field changes.
+    if w.text_field != 0 && w.repeat_field == w.text_field { w.key_state.cancel_repeat() }
+    clipboard_cancel_paste(mut w.clipboard)
+    w.text_field = 0
+    w.text_surface = 0
+    ime_blur(mut w.ime, w.wire)?
+}
+
+priv fn reset_keyboard(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    w.keyboard_active = false
+    w.keyboard_surface = 0
+    w.input_serial = 0
+    w.last_key = .None
+    w.key_state.leave()
+    w.repeat_field = 0
+    w.cancel_text_input()?
+}
+
+pub fn Window.text_focus(mut w: Window, panel: bool, focus: Option<TextFocus>)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let surface = if panel { w.panel.id } else { w.main.id }
+    let .Some(target) = focus else { w.cancel_text_input()?; return }
+    if target.field == 0 || !w.keyboard_active || w.keyboard_surface != surface || !accepts_input(w, surface) {
+        w.cancel_text_input()?
+        return
+    }
+    if w.text_surface != surface || w.text_field != target.field {
+        w.cancel_text_input()?
+        w.text_surface = surface
+        w.text_field = target.field
+    }
+    if target.ime {
+        ime_focus(mut w.ime, w.wire, surface, target.field, target.edit.text,
+            target.edit.caret, target.edit.anchor, target.rect)?
+    } else {
+        ime_blur(mut w.ime, w.wire)?
+    }
+}
+
+pub fn Window.copy_text(mut w: Window, text: str) -> bool
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if !w.clipboard_available() || !current_text(w, w.text_surface, w.text_field) { return false }
+    clipboard_copy(mut w.clipboard, mut w.wire, w.input_serial, text)?
+}
+
+pub fn Window.paste_text(mut w: Window, field: u64) -> bool
+    needs { Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { WindowError } {
+    if !w.clipboard_available() || !current_text(w, w.text_surface, field) { return false }
+    clipboard_paste(mut w.clipboard, w.wire, w.text_surface, field)?
+}
+
+pub fn Window.repeat_context(mut w: Window, field: u64) {
+    if field == 0 || field != w.repeat_field { w.key_state.cancel_repeat() }
+    w.repeat_field = field
+}
+
+pub fn Window.arm_repeat(mut w: Window, field: u64, kind: RepeatKind, now: u64) {
+    let .Some(physical) = std.mem.replace(mut w.last_key, .None) else { return }
+    w.repeat_context(field)
+    if field == 0 || !w.keyboard_active || ime_composing(w.ime) { return }
+    w.key_state.arm(physical.code, RepeatedKey { field, key: physical.key, shift: physical.shift, ctrl: physical.ctrl }, kind, now)
+}
+
+priv fn ime_input_event(mut w: Window, event: WireEvent) -> Option<Event> fails { WindowError } {
+    let field = w.ime.field
+    let surface = w.ime.focused
+    if ime_event(mut w.ime, event)? is .Some(update) {
+        if current_text(w, update.surface, update.field) {
+            w.panel_event = update.surface == w.panel.id
+            w.key_state.cancel_repeat()
+            return .Some(.Ime(update))
+        }
+    } else if field != 0 && w.ime.field == 0 && current_text(w, surface, field) {
+        w.panel_event = surface == w.panel.id
+        return .Some(.Ime(ImeUpdate { surface, field }))
+    }
+    .None
+}
+
+priv fn pending_input(mut w: Window) -> Option<Event>
+    needs { Native, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if clipboard_poll(mut w.clipboard) is .Some(update) && current_text(w, update.surface, update.field) {
+        w.panel_event = update.surface == w.panel.id
+        return .Some(.Paste(update))
+    }
+    if w.keyboard_active && !ime_composing(w.ime) && accepts_input(w, w.keyboard_surface) {
+        if w.key_state.repeat(w.repeat_field, std.sys.Clock.now()) is .Some(repeat) {
+            w.panel_event = w.keyboard_surface == w.panel.id
+            return .Some(.Key { key: repeat.key, pressed: true, shift: repeat.shift, ctrl: repeat.ctrl })
+        }
+    }
+    .None
+}

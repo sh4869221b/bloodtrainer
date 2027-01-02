@@ -107,7 +107,7 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
         c.text(30.0, 405.0, label(ui.message, 96), 14.0, 0.76, 0.81, 0.86)?
         return
     }
-    if ui.saving is .Some(point) { paint_save(c, point, ui.message, width)?; return }
+    if ui.saving is .Some(point) { paint_save(c, point, ui.message, width, save_editor(ui, view.text))?; return }
     if ui.trial is .Some(form) { paint_trial(c, form, build, ui.message, width, height)?; return }
     if ui.watching { paint_watches(c, ui.watches, ui.watch_cursor, ui.identity, ui.message, width, height)?; return }
     if ui.bounds is .Some(editor) {

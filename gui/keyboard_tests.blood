@@ -1,0 +1,36 @@
+namespace gui
+
+test "keyboard suppresses enter-held keys and repeated physical presses until release" {
+    let state = KeyboardState {}
+    state.enter([28, 30])
+    assert !state.note(28, true)
+    assert !state.note(28, false)
+    assert state.note(28, true)
+    assert !state.note(28, true)
+    assert state.note(28, false)
+    assert !state.note(28, false)
+    state.leave()
+    state.enter([28])
+    assert !state.note(28, true)
+    assert !state.note(28, false)
+    assert state.note(28, true)
+}
+
+test "repeat clock routes navigation only and never accumulates a backlog or crosses field focus" {
+    let state = KeyboardState {}
+    state.repeat_info(20, 100)
+    assert state.note(1, true)
+    state.arm(1, RepeatedKey { field: 3, key: 0xff0d, shift: false, ctrl: false }, .Row, 100)
+    assert state.repeat(3, 100000001).is_none()
+    assert state.note(1, false)
+    assert state.note(2, true)
+    state.arm(2, RepeatedKey { field: 3, key: 0xff51, shift: true, ctrl: false }, .Caret, 100)
+    assert state.repeat(3, 100000099).is_none()
+    let .Some(first) = state.repeat(3, 100000100) else { assert false; return }
+    assert first.key == 0xff51 && first.shift && first.field == 3
+    assert state.repeat(3, 100000101).is_none()
+    assert state.repeat(3, 1000000000).is_some()
+    assert state.repeat(3, 1000000001).is_none()
+    assert state.repeat(4, 2000000000).is_none()
+    assert state.repeat(3, 2000000000).is_none()
+}

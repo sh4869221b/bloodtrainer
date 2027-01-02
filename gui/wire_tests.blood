@@ -50,7 +50,7 @@ test "Wayland IDs are not reused until delete_id and an active or twice-deleted 
 }
 
 test "losing a keymap cancels focus without disconnecting the seat" {
-    provide { Native, std.os.Libc } {
+    provide { Native, std.Unsafe, std.os.Libc } {
         let descriptor = Native.memfd(c"empty-keymap", 1)?
         let w = Window { wire: Wire { fd: -1, scratch: 0, descriptors: [descriptor] } }
         defer close(move w)

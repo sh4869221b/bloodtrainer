@@ -1,0 +1,66 @@
+namespace gui
+
+priv fn input_words(object: u32, opcode: u32, values: [u32]) -> WireEvent {
+    WireEvent { object, opcode, data: [byte for byte in words(values).view_of()] }
+}
+
+test "keyboard enter blocks keys held on an earlier surface" {
+    provide { Native, std.Unsafe } {
+        let w = Window { wire: Wire { fd: -1, scratch: 0 }, keyboard: 3, main: Surface { id: 8 } }
+        defer close(move w)
+        assert dispatch(mut w, input_words(3, 1, [1, 8, 4, 28]))?.is_none()
+        assert w.keyboard_focused() && !w.keyboard_panel()
+        assert !w.key_state.note(28, true)
+        assert !w.key_state.note(28, false)
+        assert w.key_state.note(28, true)
+        assert dispatch(mut w, input_words(3, 2, [2, 8]))? is .Some(.FocusLost)
+        assert !w.keyboard_focused()
+        assert dispatch(mut w, input_words(3, 1, [3, 8, 4, 28]))?.is_none()
+        assert !w.key_state.note(28, true)
+    }
+}
+
+test "a field or surface change cancels a pending paste and repeat" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let descriptor = Native.memfd(c"abandoned-paste", 1)?
+        let w = Window {
+            wire: Wire { fd: -1, scratch: 0 }, main: Surface { id: 8 }, panel: Surface { id: 9 },
+            keyboard: 3, keyboard_surface: 8, keyboard_active: true, mode: .Control, committed_mode: .Control,
+            text_field: 99, text_surface: 8, repeat_field: 99,
+            clipboard: Clipboard { paste: .Some(PasteTransfer { fd: descriptor, surface: 8, field: 99, deadline: 0 }) },
+        }
+        defer close(move w)
+        w.key_state.repeat_info(10, 0)
+        assert w.key_state.note(105, true)
+        w.last_key = .Some(PhysicalKey { code: 105, key: 0xff51, shift: false, ctrl: false })
+        w.arm_repeat(99, .Caret, 0)
+        assert w.key_state.repeating.is_some()
+        w.text_focus(false, .Some(TextFocus { field: 100, edit: text_edit("other"), rect: Rect { x: 0.0, y: 0.0, width: 80.0, height: 20.0 }, ime: false }))?
+        assert w.text_field == 100 && w.clipboard.paste.is_none() && w.key_state.repeating.is_none()
+        assert (try std.os.Libc.fcntl(descriptor, 1, 0)) is .Err(_)
+        assert dispatch(mut w, input_words(3, 1, [4, 9, 0]))?.is_none()
+        assert w.keyboard_panel() && w.text_field == 0
+        assert !current_text(w, 8, 100)
+        forget_focus(mut w, 9)?
+        assert !w.keyboard_focused()
+    }
+}
+
+test "row movement repeats while focus follows the selected numeric field" {
+    provide { Native, std.Unsafe } {
+        let w = Window {
+            wire: Wire { fd: -1, scratch: 0 }, main: Surface { id: 8 },
+            keyboard: 3, keyboard_surface: 8, keyboard_active: true, text_field: 101, text_surface: 8,
+        }
+        defer close(move w)
+        w.key_state.repeat_info(20, 50)
+        assert w.key_state.note(108, true)
+        w.last_key = .Some(PhysicalKey { code: 108, key: 0xff54, shift: false, ctrl: false })
+        w.arm_repeat(1, .Row, 0)
+        w.text_focus(false, .Some(TextFocus { field: 102, edit: text_edit(""), ime: false,
+            rect: Rect { x: 1.0, y: 1.0, width: 20.0, height: 20.0 } }))?
+        assert w.key_state.repeat(1, 50000000).is_some()
+        w.repeat_context(102)
+        assert w.key_state.repeat(102, 100000000).is_none()
+    }
+}

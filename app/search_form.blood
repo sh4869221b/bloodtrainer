@@ -17,6 +17,7 @@ priv struct SearchForm {
     tolerance: str = "0",
     focus: SearchField = .Kind,
     caret: u64 = 0,
+    selected: FormSelection = FormSelection {},
 }
 
 priv fn type_label(kind: core.ValueType) -> str {
@@ -63,7 +64,11 @@ priv fn effective_search_mode(form: SearchForm) -> SearchMode {
 pub fn SearchForm.refining(mut form: SearchForm, refine: bool) {
     form.refine = refine
     form.mode = effective_search_mode(form)
-    if !search_fields(form).contains(form.focus) { form.focus = .Mode }
+    if !search_fields(form).contains(form.focus) {
+        form.focus = .Mode
+        form.caret = 0
+        form.selected = FormSelection {}
+    }
 }
 
 priv fn search_fields(form: SearchForm) -> Vec<SearchField> {
@@ -126,6 +131,7 @@ priv fn select_search_field(mut form: SearchForm, forward: bool) {
     let fields = search_fields(form)
     form.focus = fields[search_index(fields, form.focus, forward)]
     form.caret = form_text(form).len()
+    form.selected = FormSelection {}
 }
 
 priv fn change_search_choice(mut form: SearchForm, forward: bool, regions: u64) {
@@ -156,21 +162,6 @@ priv fn change_search_choice(mut form: SearchForm, forward: bool, regions: u64) 
     }
 }
 
-priv fn numeric_key(key: u32) -> Option<str> {
-    if key >= '0' && key <= '9' || key is '+' | '-' | '.' | 'e' | 'E' {
-        return .Some(std.text.from_scalar(key))
-    }
-    if key >= 0xffb0 && key <= 0xffb9 {
-        return .Some(std.text.from_scalar('0' + key - 0xffb0))
-    }
-    match key {
-        0xffae => .Some("."),
-        0xffab => .Some("+"),
-        0xffad => .Some("-"),
-        _ => .None,
-    }
-}
-
 /// Return whether this input belongs to the form. Search, cancel, result
 /// navigation, and other shortcuts are handled by its surrounding screen.
 pub fn SearchForm.key(mut form: SearchForm, key: u32, shift: bool, regions: u64) -> bool {
@@ -185,38 +176,26 @@ pub fn SearchForm.key(mut form: SearchForm, key: u32, shift: bool, regions: u64)
         }
         return false
     }
-    let text = form_text(form)
-    let at = std.num.min(form.caret, text.len())
-    if key == 0xff51 {
-        form.caret = if at == 0 { 0 } else { at - 1 }
-        return true
-    }
-    if key == 0xff53 {
-        form.caret = std.num.min(at + 1, text.len())
-        return true
-    }
-    if key == 0xff50 { form.caret = 0; return true }
-    if key == 0xff57 { form.caret = text.len(); return true }
-    if key == 0xff08 {
-        if at == 0 { return true }
-        text = "${text[0..at - 1]}${text[at..text.len()]}"
-        form.caret = at - 1
-    } else if key == 0xffff {
-        if at == text.len() { return true }
-        text = "${text[0..at]}${text[at + 1..text.len()]}"
-        form.caret = at
-    } else {
-        let digit = numeric_key(key) ?? return false
-        text = "${text[0..at]}$digit${text[at..text.len()]}"
-        form.caret = at + 1
-    }
+    let edit = search_editor(form)
+    let result = edit_form_key(mut edit, key, gui.TextModifiers { shift }, .Number)
+    if result != .Handled { return false }
+    set_search_editor(mut form, edit)
+    true
+}
+
+priv fn search_editor(form: SearchForm) -> gui.TextEdit {
+    form_editor(form_text(form), form.caret, form.selected)
+}
+
+priv fn set_search_editor(mut form: SearchForm, edit: gui.TextEdit) {
+    form.caret = edit.caret
+    form.selected = form_selection(edit)
     match form.focus {
-        .Value => form.value = text,
-        .Upper => form.upper = text,
-        .Tolerance => form.tolerance = text,
+        .Value => form.value = edit.text.clone(),
+        .Upper => form.upper = edit.text.clone(),
+        .Tolerance => form.tolerance = edit.text.clone(),
         _ => (),
     }
-    true
 }
 
 priv fn search_form_field(c: gui.Canvas, r: gui.Rect, name: str, value: str, focused: bool, enabled: bool)
@@ -235,13 +214,7 @@ priv fn search_form_field(c: gui.Canvas, r: gui.Rect, name: str, value: str, foc
 
 priv fn field_display(form: SearchForm, field: SearchField, text: str, width: f64) -> str {
     if form.focus != field { return text.clone() }
-    let at = std.num.min(form.caret, text.len())
-    // The editable fields use ASCII. Leave space for the caret and keep the
-    // characters around it visible after a long decimal input.
-    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
-    let start = if at < chars { 0u64 } else { at + 1 - chars }
-    let end = std.num.min(text.len(), start + chars - 1)
-    "${text[start..at]}▏${text[at..end]}"
+    form_display(text, form.caret, form.selected, width)
 }
 
 priv fn paint_search_form(c: gui.Canvas, form: SearchForm, region_label: str, width: f64, y: f64)

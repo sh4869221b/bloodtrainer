@@ -26,10 +26,11 @@ priv fn accepts_input(w: Window, id: u32) -> bool {
         (id == w.panel.id && w.committed_mode == .Control && w.mode == .Control))
 }
 
-priv fn forget_focus(mut w: Window, id: u32) {
-    if w.keyboard_surface == id {
-        w.keyboard_surface = 0
-        w.keyboard_active = false
+priv fn forget_focus(mut w: Window, id: u32) needs { Native, std.Unsafe } fails { WindowError } {
+    if id != 0 && (w.keyboard_surface == id || w.text_surface == id) { reset_keyboard(mut w)? }
+    if id != 0 && w.ime.focused == id {
+        ime_blur(mut w.ime, w.wire)?
+        w.ime.focused = 0
     }
     if w.pointer_surface == id {
         w.pointer_surface = 0
@@ -81,7 +82,7 @@ pub fn Window.dismiss(mut w: Window) needs { Native, std.Unsafe } fails { Window
     }
     if w.panel.visible() {
         let surface = w.panel.id
-        forget_focus(mut w, surface)
+        forget_focus(mut w, surface)?
         unmap(mut w.wire, mut w.panel)?
     }
     w.pending_serial = .None
@@ -110,7 +111,7 @@ pub fn Window.set_panel(mut w: Window, output: u32, mode: PanelMode) -> bool
         if output == w.panel_output && same_size && mode == w.mode { return true }
         if output == w.panel_output && same_size && !(mode == .View && frame_blocked(w.panel)) {
             w.mode = mode
-            if mode == .View { forget_focus(mut w, w.panel.id) }
+            if mode == .View { forget_focus(mut w, w.panel.id)? }
             return true
         }
         w.dismiss()?
