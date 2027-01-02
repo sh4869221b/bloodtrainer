@@ -90,3 +90,63 @@ test "a replacement already visible in an unknown readback requires reconnection
     assert s.items[0].reconnect && !s.acknowledge(0)
     assert s.change(items, 0, .Step(true))? == .Disabled
 }
+
+test "game exit during a claimed transfer leaves the next session free of pending work" {
+    let gate = transfer_gate()
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let first = issue_edit(mut s, items, gate, 200, 12)?
+    assert s.finished_change(gate, items, transfer_counter(first, 100, 200, 13), 14) == .Current
+    assert s.begin_hold(gate, items, 0, .Preset, 15) == .Accepted
+    let op = next_cycle(mut s, gate, 16)?
+    assert gate.claim(op.work, 17)
+    let lost = failed_move(op, ended(), true)
+    assert lost.failure is .Some(e) && e.ended && lost.result.effect == .Unknown
+    assert s.finished_change(gate, items, move lost, 18) == .Current
+    assert s.hold_count() == 0 && s.items[0].origin == .Lost && s.items[0].uncertain
+    s.stop(gate, 19)
+    assert s.attach(sample_selection("5"), items) && s.confirm(.Change)
+    assert accept_samples(mut s, items, balance(20, 300))
+    s.schedule(false, 21)
+    assert s.dispatch(gate, 21).is_none() && s.connection == .Unverified
+    assert s.items[0].origin == .Empty && !s.items[0].uncertain && s.hold_count() == 0
+}
+
+test "a freeze switch needs a separate start after an explicit full transfer" {
+    let item = restorable_counter()
+    item.control = .Freeze(integer_value(.I32, "500")?)
+    let items = [item]
+    for effect in [Effect.Unchanged, Effect.Refused, Effect.Denied, Effect.Mismatch, Effect.Applied] {
+        let s = editable(items)
+        let gate = transfer_gate()
+        let before = if effect == .Unchanged { 500u64 } else { 450u64 }
+        assert accept_samples(mut s, items, balance(12, before))
+        assert s.begin_hold(gate, items, 0, .Preset, 13) == .Disabled
+        assert s.change(items, 0, .Apply)? == .Accepted
+        let .Some(work) = s.dispatch(gate, 14) else { assert false; return }
+        let .Some(op) = s.operation() else { assert false; return }
+        assert work.kind == .Manual && op.order.target.bits == 500
+        s.redisplay()
+        s.schedule(true, 15)
+        assert s.change(items, 0, .Apply)? == .Busy && s.dispatch(gate, 15).is_none()
+        let reply = match effect {
+            .Unchanged => observed_move(op, .Unchanged, balance(16, 500)),
+            .Applied | .Mismatch => {
+                assert gate.claim(work, 16)
+                transfer_counter(op, before, if effect == .Applied { 500 } else { 499 }, 17)
+            },
+            _ => report(op, effect),
+        }
+        assert s.finished_change(gate, items, move reply, 18) == .Current
+        assert s.items[0].last is .Some(result) && result.effect == effect
+        s.schedule(false, 50000020)
+        assert s.hold_count() == 0 && s.dispatch(gate, 50000020).is_none()
+        if effect is .Applied | .Mismatch {
+            assert s.connection == .Writable && s.items[0].origin == .Saved(integer_value(.I32, "450")?)
+            assert s.begin_hold(gate, items, 0, .Preset, 50000021) == .Accepted
+        } else {
+            assert s.connection == (if effect == .Denied { Connection.ReadOnly } else { Connection.Unverified })
+            assert s.items[0].origin == .Empty && s.begin_hold(gate, items, 0, .Preset, 50000021) == .Disabled
+        }
+    }
+}

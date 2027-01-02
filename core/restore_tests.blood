@@ -72,6 +72,16 @@ test "a first current hold targets the displayed 100 and preserves the actual 98
     assert hold.order.target.bits == 100
     assert s.finished_change(gate, items, transfer_counter(hold, 98, 100, 14), 15) == .Current
     assert s.items[0].origin == .Saved(integer_value(.I32, "98")?)
+    s.release(gate, .None, 16)
+    assert s.dispatch(gate, 17).is_none() && s.items[0].current() is .Some(value) && value.bits == 100
+    open_review(mut s, gate, items, .Item(0), 100, 18)?
+    s.restore_selected()
+    s.schedule(true, 21)
+    assert s.dispatch(gate, 21).is_some()
+    let .Some(restore) = s.operation() else { assert false; return }
+    assert restore.order.target.bits == 98 && gate.claim(restore.work, 22)
+    assert s.finished_change(gate, items, transfer_counter(restore, 100, 98, 23), 24) == .Current
+    assert s.items[0].current() is .Some(restored) && restored.bits == 98 && s.hold_count() == 0
 }
 
 test "leaving requires an explicit restore selection and cancellation keeps only manual control" {
@@ -197,4 +207,79 @@ test "normal exit during a release waits for the worker and still offers the ori
     assert s.observed(gate, read.id, items, balance(25, 190), 26)
     assert s.review.phase == .Choosing && s.review.rows[0].original.bits == 100
     assert s.review.rows[0].current.bits == 190 && !s.review.rows[0].selected
+}
+
+test "a partial restore interrupts the selection and never dispatches the second item by itself" {
+    let second = restorable_counter()
+    second.id = "cargo"
+    second.target = "cargo"
+    let items = [restorable_counter(), second]
+    let s = session()
+    let gate = transfer_gate()
+    assert s.attach(sample_selection("4"), items) && s.confirm(.Change)
+    let frame = balance(10, 200)
+    let cargo = Reading {
+        value: .Ok(integer_value(.I32, "6")?),
+        reference: .Some(Reference { site: Site { address: 112, path: [], writable: true }, identity: .None }),
+    }
+    frame.rows.push(cargo)
+    assert accept_samples(mut s, items, frame.clone())
+    s.items[0].access = .Writable
+    s.items[1].access = .Writable
+    s.items[0].origin = .Saved(integer_value(.I32, "100")?)
+    s.items[1].origin = .Saved(integer_value(.I32, "2")?)
+    assert s.begin_review(gate, .Switch, 11)
+    s.schedule(true, 12)
+    let .Some(read) = s.dispatch(gate, 12) else { assert false; return }
+    frame.measured = 13
+    assert s.observed(gate, read.id, items, frame.clone(), 14)
+    s.toggle_restore(0)
+    s.toggle_restore(1)
+    s.restore_selected()
+    s.schedule(true, 15)
+    assert s.dispatch(gate, 15).is_some()
+    let .Some(first) = s.operation() else { assert false; return }
+    assert first.work.item == 0 && gate.claim(first.work, 16)
+    assert s.finished_change(gate, items, report(first, .Partial), 17) == .Current
+    assert s.items[0].origin == .Lost && s.items[0].uncertain && !s.acknowledge(0)
+    assert s.review.phase == .Choosing && !s.review.rows[0].available && !s.review.rows[1].selected
+    s.keep_changes()
+    assert s.review.phase == .Choosing
+    frame.measured = 18
+    frame.rows[0].value = .Ok(integer_value(.I32, "123")?)
+    assert accept_samples(mut s, items, move frame) && s.acknowledge(0)
+    s.schedule(false, 19)
+    assert s.items[0].origin == .Empty && s.dispatch(gate, 19).is_none()
+    s.toggle_restore(1)
+    s.restore_selected()
+    s.schedule(true, 20)
+    let .Some(next) = s.dispatch(gate, 20) else { assert false; return }
+    assert next.item == 1 && next.order is .Some(order) && order.target.bits == 2
+}
+
+test "the same address reused after restore confirmation invalidates the old action and access" {
+    let items = [restorable_counter()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    let edit = issue_edit(mut s, items, gate, 200, 15)?
+    assert s.finished_change(gate, items, transfer_counter(edit, 100, 200, 16), 17) == .Current
+    open_review(mut s, gate, items, .Exit, 200, 18)?
+    s.toggle_restore(0)
+    s.restore_selected()
+    s.schedule(true, 21)
+    assert s.dispatch(gate, 21).is_some()
+    let .Some(restore) = s.operation() else { assert false; return }
+    let replacement = sample_frame(22, 2)
+    replacement.rows[0].value = .Ok(restore.order.from)
+    let stale = before_change(restore.order, items[0].control, restore.access, restore.reference, replacement.rows[0])
+    assert stale == .Some(.Replaced)
+    let reply = observed_move(restore, .Replaced, move replacement)
+    assert s.finished_change(gate, items, move reply, 23) == .Current
+    assert s.review.phase == .Choosing && !s.review.rows[0].available && !s.review.rows[0].selected
+    s.toggle_restore(0)
+    s.restore_selected()
+    assert s.review.phase == .Choosing && !gate.claim(restore.work, 24)
+    s.cancel_review()
+    assert s.connection == .Unverified && s.items[0].origin == .Empty
+    assert !s.begin_review(gate, .Item(0), 25) && s.begin_hold(gate, items, 0, .Current, 26) == .Disabled
 }
