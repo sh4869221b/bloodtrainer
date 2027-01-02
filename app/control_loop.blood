@@ -50,14 +50,21 @@ priv fn overlay_availability(view: Desktop, gate: core.TransferGate) -> OverlayA
     .Ready
 }
 
-priv fn overlay_commands(mut view: Desktop, mut owner: Owner, gate: core.TransferGate)
-    needs { OwnerIO } fails { OwnerError } {
+priv fn overlay_commands(mut view: Desktop, mut owner: Owner, mut window: gui.Window, gate: core.TransferGate)
+    needs { OwnerIO, gui.Native, std.Unsafe } fails { OwnerError, gui.WindowError } {
     let availability = overlay_availability(view, gate)
     for command in owner_overlay_poll(mut owner, availability)? {
         if gate.stopped() { break }
         match command {
             .Toggle => toggle_panel(mut view),
             .Hide => display_panel(mut view, .Hidden),
+        }
+        // A hide followed by another toggle in the same batch retires the
+        // previous role and its deadline before a fresh request is accepted.
+        if view.panel.mode == .Hidden {
+            window.dismiss()?
+            gate.cancel_display(.Panel)
+            view.control.panel_due = 0
         }
     }
 }
@@ -76,14 +83,17 @@ priv fn display_watch(mut view: Desktop, window: gui.Window, gate: core.Transfer
     }
 }
 
-priv fn panel_presented(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
+// The display deadline covers configure through the first buffer commit.
+// Presentation feedback separately gates layout-dependent input. Waiting for
+// that feedback here would stop holds on an obscured but responsive surface.
+priv fn panel_frame_sent(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
     if control.panel_due == 0 { return }
     gate.supervise(core.supervisor_now())
     let _ = gate.finish_display(.Panel, control.panel_due)
     control.panel_due = 0
 }
 
-priv fn main_presented(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
+priv fn main_frame_sent(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
     if control.main_due == 0 { return }
     gate.supervise(core.supervisor_now())
     let _ = gate.finish_display(.Main, control.main_due)

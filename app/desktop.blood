@@ -369,7 +369,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             view.session.redisplay()
             view.redraw = true
         }
-        overlay_commands(mut view, mut owner, engine.gate)?
+        overlay_commands(mut view, mut owner, mut window, engine.gate)?
         display_watch(mut view, window, engine.gate, boot)
         let wait: i32 = if view.probe.waiting { 1 } else if view.session.active.is_some() { 2 }
             else if view.session.hold_count() != 0 { 5 } else { 15 }
@@ -419,7 +419,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         display_watch(mut view, window, engine.gate, core.supervisor_now())
         update_panel(mut view, mut window, engine.gate, definition, now)?
         if view.panel.mode == .Hidden { engine.gate.cancel_display(.Panel); view.control.panel_due = 0 }
-        else if window.panel_submitted() { panel_presented(mut view.control, engine.gate) }
+        else if window.panel_submitted() { panel_frame_sent(mut view.control, engine.gate) }
         if !window.main.visible() { view.redraw = false; continue }
         if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64()) }
         if view.redraw && window.begin()? is .Some(canvas) {
@@ -428,7 +428,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
-            main_presented(mut view.control, engine.gate)
+            main_frame_sent(mut view.control, engine.gate)
             if view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping != .Unconfirmed {
                 history_drawn(mut view.history_list)
             }
