@@ -1,0 +1,215 @@
+namespace bloodtrainer
+
+priv fn manager_area(width: f64, height: f64) -> gui.Rect {
+    let top = if height < 390.0 { 124.0 } else { 188.0 }
+    gui.Rect { x: 28.0, y: top, width: width-56.0, height: std.num.max(0.0, height-top-89.0) }
+}
+
+priv fn panel_area(width: f64, height: f64) -> gui.Rect {
+    gui.Rect { x: 16.0, y: 63.0, width: width-32.0, height: height-173.0 }
+}
+
+priv fn choice_start(choice: Option<u64>) -> u64 {
+    if choice is .Some(i) && i > 0 { i-1 } else { 0 }
+}
+
+priv fn controls_order(view: Desktop, panel: bool, height: f64) -> Vec<u64> {
+    let count = view.session.items.len()
+    let order = if panel { panel_order(view.panel, count) } else { [i for i in 0..count] }
+    let capacity = std.num.max(0.0, (height+2.0)/60.0).to_u64()
+    let cursor = panel_position(order, active_row(view, panel))
+    let first = if cursor < capacity { 0u64 } else { cursor + 1 - capacity }
+    [order[i] for i in first..std.num.min(order.len(), first + capacity)]
+}
+
+priv fn choice_dialog(view: Desktop, panel: bool) -> bool {
+    if panel && view.panel.restoring { return true }
+    view.editor.panel == panel && (view.editor.mode.is_some() || view.editor.expanded)
+}
+
+priv fn dialog_part(mut layout: gui.Layout, index: u64, part: u64, area: gui.Rect,
+    i: u64, count: u64, action: bool = false, enabled: bool = true) {
+    let w = (area.width + 6.0) / count.to_f64()
+    let bounds = gui.Rect { x: area.x + i.to_f64()*w, y: area.y, width: w-6.0, height: area.height }
+    layout.widgets.push(gui.Widget {
+        id: part_id(index, part), bounds, clip: area,
+        role: if action { .Action } else { .Select }, enabled,
+    })
+}
+
+priv fn hold_button(mode: core.FreezeMode) -> u64 {
+    match mode { .Current => PART_CURRENT, .Custom => PART_CUSTOM, .Preset(_) => PART_PRESET }
+}
+
+priv fn dialog_layout(mut layout: gui.Layout, view: Desktop, index: u64, feature: core.Feature,
+    area: gui.Rect, restoring: bool) {
+    let short = area.height < 148.0
+    let button = if short { 23.0 } else { 32.0 }
+    let footer = gui.Rect { y: area.y + area.height - button, height: button, ..area }
+    if restoring {
+        let ready = view.session.review.phase == .Choosing && !selected_restores(view).is_empty()
+        if !ready && view.session.review.phase == .Choosing && !view.session.review.rows.is_empty() &&
+            view.session.review.rows[0].available {
+            dialog_part(mut layout, index, PART_RESELECT, footer, 0, 2)
+        } else { dialog_part(mut layout, index, PART_RETURN, footer, 0, 2, true, ready) }
+        dialog_part(mut layout, index, PART_CANCEL, footer, 1, 2, false, view.session.review.phase != .Applying)
+        return
+    }
+    if view.editor.mode is .Some(selected) {
+        let modes = hold_options(feature.control)
+        let bounds = gui.Rect { y: area.y + if short { 21.0 } else { 49.0 }, height: button, ..area }
+        for i in 0..modes.len() { dialog_part(mut layout, index, hold_button(modes[i]), bounds, i, modes.len()) }
+        let count = if selected == .Current { 3u64 } else { 2u64 }
+        if count == 3 { dialog_part(mut layout, index, PART_RETAKE, footer, 2, count) }
+        dialog_part(mut layout, index, PART_CONFIRM, footer, 0, count, true, hold_target(view, feature.control, index).is_some())
+        dialog_part(mut layout, index, PART_CANCEL, footer, 1, count)
+    } else if feature.control is .Select(options) {
+        let first = choice_start(view.editor.choice)
+        let top = if short { 0.0 } else { 35.0 }
+        let pitch = std.num.min(34.0, (area.height-top-button-3.0) / 2.0)
+        let visible = std.num.min(10u64, ((area.height-top-button-3.0) / pitch).to_u64())
+        for slot in 0..std.num.min(visible, options.len()-first) {
+            let bounds = gui.Rect { y: area.y + top + slot.to_f64()*pitch, height: pitch-2.0, ..area }
+            dialog_part(mut layout, index, PART_PICK + slot, bounds, 0, 1)
+        }
+        dialog_part(mut layout, index, PART_CONFIRM, footer, 0, 2, true, view.editor.choice.is_some())
+        dialog_part(mut layout, index, PART_CANCEL, footer, 1, 2)
+    }
+}
+
+priv fn controls_layout(mut layout: gui.Layout, view: Desktop, features: [core.Feature], panel: bool, area: gui.Rect) {
+    let cursor = active_row(view, panel)
+    if cursor >= features.len() || area.height < 58.0 { return }
+    if choice_dialog(view, panel) {
+        dialog_layout(mut layout, view, cursor, features[cursor], area, panel && view.panel.restoring)
+        return
+    }
+    let order = controls_order(view, panel, area.height)
+    for position in 0..order.len() {
+        let index = order[position]
+        let bounds = gui.Rect { y: area.y + 60.0 * position.to_f64(), height: 58.0, ..area }
+        if panel && view.panel.mode == .View {
+            layout.widgets.push(widget(FEATURE_ROW + 2*index, bounds, .Select))
+            continue
+        }
+        let editing = view.editor.panel == panel && cursor == index && view.editor.editing
+        controls_row(mut layout, index, bounds, features[index], view.session.items[index], editing)
+    }
+}
+
+priv fn paint_dialog_button(c: gui.Canvas, input: gui.Input, index: u64, part: u64, label: str, selected: bool = false)
+    needs { gui.Native } fails { gui.WindowError } {
+    let .Some(button) = input.widget(part_id(index, part)) else { return }
+    paint_control_part(c, button, label, selected)?
+}
+
+priv fn paint_dialog(c: gui.Canvas, input: gui.Input, view: Desktop, feature: core.Feature,
+    index: u64, area: gui.Rect, restoring: bool) needs { gui.Native } fails { gui.WindowError } {
+    let wide = area.height >= 148.0
+    let row = view.session.items[index]
+    let actual = measured_text(row, feature, false)
+    let left = area.x + 6.0
+    let w = area.width - 12.0
+    c.fill(area.x, area.y, area.width, area.height, 0.10, 0.12, 0.15)
+    if restoring {
+        let detail = if view.session.review.phase == .Applying { "復元を確認中" }
+            else if view.session.review.phase != .Choosing { "現在値を再確認しています" }
+            else if row.origin is .Saved(old) { "現在 $actual    →    復元先 ${control_value_text(feature, old)}" }
+            else { "復元できる値がありません" }
+        watch_cell(c, left, area.y+17.0, w, feature.name, 14.0)?
+        watch_cell(c, left, area.y+39.0, w, detail, 13.0)?
+        if wide { watch_cell(c, left, area.y+65.0, w, view.session.review.message, 12.0)? }
+        paint_dialog_button(c, input, index, PART_RETURN, "Enter   元の値に戻す")?
+        paint_dialog_button(c, input, index, PART_RESELECT, "Space   再選択")?
+    } else if view.editor.mode is .Some(mode) {
+        let value = if mode == .Custom { visible_form_edit(view.editor.number, w*0.45).display() }
+            else if hold_target(view, feature.control, index) is .Some(v) { control_value_text(feature, v) }
+            else { "取得不可" }
+        let line = "実測 $actual   →   目標 $value"
+        if wide {
+            watch_cell(c, left, area.y+18.0, w, feature.name, 15.0)?
+            watch_cell(c, left, area.y+39.0, w, line, 14.0)?
+        } else { watch_cell(c, left, area.y+15.0, w, line, 12.0)? }
+        paint_dialog_button(c, input, index, PART_CURRENT, "C  現在値", mode == .Current)?
+        paint_dialog_button(c, input, index, PART_CUSTOM, "D  指定値", mode == .Custom)?
+        paint_dialog_button(c, input, index, PART_PRESET, "P  定義値", mode is .Preset(_))?
+        paint_dialog_button(c, input, index, PART_RETAKE, "T  取り直す")?
+        if wide {
+            let hint = match mode {
+                .Current => "選択した時点の目標を保持します。T で取り直します。",
+                .Custom => "固定する値を入力してください。",
+                .Preset(_) => "定義に指定された目標を使用します。",
+            }
+            watch_cell(c, left, area.y+103.0, w, hint, 12.0)?
+        }
+        let name = if view.editor.changing { "目標変更" } else { "固定開始" }
+        paint_dialog_button(c, input, index, PART_CONFIRM, "Enter  $name")?
+    } else if feature.control is .Select(options) {
+        if wide { watch_cell(c, left, area.y+22.0, w, "${feature.name}    実測 $actual", 14.0)? }
+        let first = choice_start(view.editor.choice)
+        for slot in 0..std.num.min(10u64, options.len()-first) {
+            let i = first + slot
+            let selected = view.editor.choice == .Some(i)
+            let option = options[i]
+            let mark = if selected { "●" } else { "○" }
+            paint_dialog_button(c, input, index, PART_PICK + slot,
+                "$mark    ${option.name}     ${option.value.display()}", selected)?
+        }
+        paint_dialog_button(c, input, index, PART_CONFIRM, "Enter  選択を確定")?
+    }
+    paint_dialog_button(c, input, index, PART_CANCEL, "Esc  取消")?
+}
+
+priv fn paint_features(c: gui.Canvas, input: gui.Input, view: Desktop, def: core.Definition,
+    panel: bool, area: gui.Rect) needs { gui.Native } fails { gui.WindowError } {
+    let cursor = active_row(view, panel)
+    if cursor >= def.features.len() || area.height < 58.0 { return }
+    if choice_dialog(view, panel) {
+        paint_dialog(c, input, view, def.features[cursor], cursor, area, panel && view.panel.restoring)?
+        return
+    }
+    let order = controls_order(view, panel, area.height)
+    if order.is_empty() {
+        watch_cell(c, area.x, area.y+30.0, area.width, "ライブラリから表示項目を選択してください", 13.0)?
+        return
+    }
+    for index in order {
+        let row = view.session.items[index]
+        let feature = def.features[index]
+        let selected = index == cursor
+        let editing = selected && view.editor.panel == panel
+        let entry: Option<str> = if editing && view.editor.editing { .Some(visible_form_edit(view.editor.number, 140.0).display()) }
+            else { .None }
+        let candidate: Option<core.Scalar> = if editing { view.editor.slider } else { .None }
+        if panel && view.panel.mode == .View {
+            let .Some(item) = input.widget(FEATURE_ROW + 2*index) else { continue }
+            let r = item.bounds
+            c.fill(r.x, r.y, r.width, r.height, 0.11, 0.13, 0.16)
+            watch_cell(c, r.x+10.0, r.y+22.0, r.width*0.55, feature.name, 15.0)?
+            watch_cell(c, r.x+10.0, r.y+44.0, r.width-20.0, control_status_text(feature, row), 12.0)?
+            watch_cell(c, r.x+r.width*0.58, r.y+25.0, r.width*0.42-8.0, measured_text(row, feature, false), 16.0)?
+        } else {
+            paint_controls_row(c, input, index, feature, row, selected, entry, candidate, view.session.requested(index))?
+        }
+    }
+}
+
+priv fn feature_detail(view: Desktop, def: core.Definition, panel: bool) -> str {
+    let index = active_row(view, panel)
+    if index >= view.session.items.len() || index >= def.features.len() { return "" }
+    let row = view.session.items[index]
+    let feature = def.features[index]
+    if view.proposal is .Some(proposal) && proposal.press.panel == panel {
+        return "Enter 確認   ${def.trainer.name}   ${feature.name} → ${control_value_text(feature, proposal.requested)}"
+    }
+    if !view.message.is_empty() { return view.message.clone() }
+    if panel && view.panel.restoring {
+        return if view.session.review.message.is_empty() { "実測値と復元先を確認してください" }
+            else { view.session.review.message.clone() }
+    }
+    if view.editor.panel == panel && candidate_open(view.editor) { return instruction(view, def, panel) }
+    if row.cannot_restore(feature) { return "この値は元に戻せません" }
+    if row.last is .Some(result) { return outcome(result) }
+    if feature.description is .Some(text) { return text.clone() }
+    instruction(view, def, panel)
+}

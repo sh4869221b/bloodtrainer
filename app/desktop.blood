@@ -17,6 +17,8 @@ priv struct Desktop {
     confirmation: Confirmation = .Idle,
     session: core.Session = core.session(),
     editor: Editor = Editor {},
+    control_press: Option<ControlPress> = .None,
+    proposal: Option<Proposal> = .None,
     message: str = "",
     detail: str = "",
     candidates: Vec<core.RunningGame> = [],
@@ -103,10 +105,11 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
                 let work_id = report.work.id
                 let effect = report.result.effect
                 let done = view.session.finished_change(engine.gate, def.features, move report, now)
+                if !editor_still_valid(view) { clear_input(mut view) }
                 history_completed(mut view.history, view.data_home, work_id, effect, done)
                 if done != .Obsolete && !view.paused {
                     if failure is .Some(reason) { halt(mut view, engine.gate, now, reason) }
-                    else if index == view.cursor { view.message = "" }
+                    else if index == view.cursor || index == view.panel.cursor { view.message = "" }
                 }
                 view.redraw = true
             },
@@ -202,10 +205,6 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
         start_review(mut view, gate, .Switch, now)
         return
     }
-    if key == 'r' && view.session.consent.is_some() {
-        start_review(mut view, gate, .Item(view.cursor), now)
-        return
-    }
     if key == 'r' && !view.pending && view.session.selected.is_none() && view.session.stopping == .Ready {
         if !allow_reconnect(view, gate) { return }
         view.paused = false
@@ -219,17 +218,8 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
         return
     }
     if view.session.consent.is_some() {
-        if key == 'f' || key == 'p' ||
-            ((key == 0xff0d || key == 0xff8d) && def.features[view.cursor].control is .Freeze(_) &&
-            view.session.items[view.cursor].access == .Writable) {
-            hold_action(mut view, gate, def, key == 'p', now) catch { e => view.message = e.message }
-            view.redraw = true
-            return
-        }
-        if key == 0xff52 && view.cursor > 0 { clear_input(mut view); view.cursor -= 1 }
-        else if key == 0xff54 && view.cursor + 1 < view.session.items.len() { clear_input(mut view); view.cursor += 1 }
-        else if key == 'm' { view.session.items[view.cursor].watch = !view.session.items[view.cursor].watch }
-        else { input_change(mut view, def, key) }
+        if key == 'm' { view.session.items[view.cursor].watch = !view.session.items[view.cursor].watch }
+        else { control_key(mut view, gate, def, false, key, false, now) }
         view.redraw = true
         return
     }
@@ -262,7 +252,8 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
     }
     if browser_input(mut view, mut window, engine.gate, input, now)? { return }
     if manager_text(mut view, mut window, definition, input)? { return }
-    button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
+    if input is .Key { key, ctrl: true, .. } && key != 0xffc9 { return }
+    button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now, definition)
     if !(view.browser.action is .None) {
         let action = std.mem.replace(mut view.browser.action, .None)
         browser_action(mut view, mut window, engine.gate, action, now)?
@@ -324,7 +315,8 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
             std.os.exit(1)
         } else if key == 0xff1b {
             if view.session.review.phase != .Idle { review_key(mut view, key) }
-            else if view.editor.basis.is_none() { exiting = true } else { clear_input(mut view) }
+            else if view.proposal.is_some() || candidate_open(view.editor) { clear_input(mut view) }
+            else { exiting = true }
         } else if view.previous_exit {
             if key == 'a' {
                 view.redraw = true
@@ -335,6 +327,10 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
                 view.previous_exit = false
             }
         } else if !view.closing && definition is .Some(def) {
+            if view.proposal is .Some(proposed) && !proposed.press.panel && key != 'u' {
+                let _ = accept_proposal(mut view, engine.gate, def, false, key, now)
+                return
+            }
             reset_pointer(mut view)
             if (key == 0xff09 || key == 0xfe20) && !view.has_next && view.session.consent.is_some() &&
                 view.session.review.phase == .Idle {
@@ -429,7 +425,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 let _ = engine.gate.request_stop(.InputLost)
                 halt(mut view, engine.gate, now, stop_detail(.InputLost))
             } else if window.panel_event {
-                panel_input(mut view, window, engine.gate, input, now)
+                if definition is .Some(def) { panel_input(mut view, mut window, engine.gate, def, input, now)? }
             } else {
                 manager_event(mut view, mut window, engine, definition, input, now, data)?
             }
@@ -469,7 +465,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         else if window.panel_submitted() { panel_frame_sent(mut view.control, engine.gate) }
         sync_input(mut view, mut window, definition)?
         if !window.main.visible() { view.redraw = false; continue }
-        if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64()) }
+        if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64(), definition) }
         if view.redraw && window.begin()? is .Some(canvas) {
             paint_desktop(canvas, view, definition, window.main.width.to_f64(), window.main.height.to_f64()) catch { e => {
                 window.cancel(move canvas)
@@ -484,7 +480,9 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 trial_drawn(mut view.probe)
                 if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
             }
-            if view.confirmation == .Pending { view.pointer.confirmation_drawn() }
+            if view.confirmation == .Pending || (view.proposal is .Some(p) && !p.press.panel) {
+                view.pointer.confirmation_drawn()
+            }
             view.redraw = false
         }
     }

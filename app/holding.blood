@@ -1,52 +1,53 @@
 namespace bloodtrainer
 
-priv fn hold_action(mut view: Desktop, gate: core.TransferGate, def: core.Definition, preset: bool, now: u64)
-    fails { core.InvalidNumber } {
-    let index = view.cursor
+priv fn hold_options(control: core.Control) -> Vec<core.FreezeMode> {
+    if control is .Number(n) | .Slider(n) { return n.freeze_modes.clone() }
+    []
+}
+
+priv fn hold_draft(mut view: Desktop, def: core.Definition, panel: bool, desired: Option<core.FreezeMode>, retake: bool) {
+    let index = active_row(view, panel)
     let row = view.session.items[index]
-    let unverified = row.access == .Unverified
-    if row.hold.is_some() && view.editor.number.text.is_empty() && !preset {
-        view.session.release(gate, .Some(index), now)
-        clear_input(mut view)
-        view.message = if view.session.stopping == .Ready { "固定を解除しました" } else { "固定を解除中" }
+    let choices = hold_options(def.features[index].control)
+    if choices.is_empty() || row.access != .Writable || row.current().is_none() || row.uncertain {
+        view.message = "先に単独の変更と現在値を確認してください"
         return
     }
-    if !editor_still_valid(view) { clear_input(mut view); return }
-    let control = def.features[index].control
-    let goal = if preset || control is .Freeze(_) { core.Goal.Preset }
-        else if view.editor.number.text.is_empty() { core.Goal.Current }
-        else {
-            let .Number(n) | .Slider(n) = control else { return }
-            core.Goal.Custom(n.parse_input(view.editor.number.text)?)
-        }
-    let result = view.session.begin_hold(gate, def.features, index, goal, now)
+    let mode = desired ?? choices[0]
+    if !choices.contains(mode) { view.message = "この固定方法は使用できません"; return }
+    if view.editor.mode == .Some(mode) && !retake { return }
+    let prior = if view.editor.editing && mode == .Custom { view.editor.number.clone() } else { gui.TextEdit {} }
+    let editing = mode == .Custom
+    let changing = row.hold.is_some()
+    let basis = row.reading.clone()
     clear_input(mut view)
-    view.message = match result {
-        .Accepted => "",
-        .Busy => "変更処理が完了してから操作してください",
-        .Stopped => "停止中です",
-        .Disabled => if unverified { "先に一回変更して、変更できることを確認してください" }
-            else { "この項目では指定した固定方法を使えません" },
+    if mode == .Current && view.session.capture_hold_current(def.features, index).is_none() {
+        view.message = "現在値を固定目標として取得できません"
+        return
+    }
+    view.editor = Editor { panel, mode: .Some(mode), changing, basis, editing, number: prior }
+}
+
+priv fn hold_target(view: Desktop, control: core.Control, index: u64) -> Option<core.Scalar> {
+    let mode = view.editor.mode?
+    match mode {
+        .Current => view.session.selected_hold_current(index),
+        .Preset(value) => .Some(value),
+        .Custom => {
+            let .Number(n) | .Slider(n) = control else { return .None }
+            (try n.parse_input(view.editor.number.text)).ok()
+        },
     }
 }
 
-priv fn hold_label(hold: core.Hold) -> str {
-    let status = match hold.state {
-        .Starting => "開始中",
-        .Running => "固定中",
-        .Adjusting => "調整中",
-    }
-    "$status   ${hold.target.display()}"
+priv fn hold_command(view: Desktop, control: core.Control, index: u64) -> Option<core.Action> {
+    let mode = view.editor.mode?
+    let target = hold_target(view, control, index)?
+    .Some(.Hold(match mode { .Current => .Current, .Custom => .Custom(target), .Preset(_) => .Preset }))
 }
 
-priv fn hold_hint(n: core.NumberControl, held: bool) -> str {
-    let text: str = if held { "F  解除" } else { "" }
-    for mode in n.freeze_modes {
-        match mode {
-            .Current => if !held { text.push("   F  現在値固定") },
-            .Custom => text.push(if held { "    数値 → F  目標変更" } else { "    数値 → F  指定固定" }),
-            .Preset(value) => text.push("    P  ${value.display()}に固定"),
-        }
-    }
-    text
+priv fn release_one(mut view: Desktop, gate: core.TransferGate, index: u64, now: u64) {
+    view.session.release(gate, .Some(index), now)
+    clear_input(mut view)
+    view.message = if view.session.stopping == .Ready { "固定を解除しました" } else { "固定を解除中" }
 }

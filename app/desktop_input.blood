@@ -11,12 +11,21 @@ priv fn editor_visible(view: Desktop) -> bool {
         view.session.stopping == .Ready && view.session.review.phase == .Idle
 }
 
-priv fn number_available(view: Desktop, definition: Option<core.Definition>) -> bool {
-    if !editor_visible(view) || view.browser.list.visible || view.probe.visible || view.session.consent != .Some(.Change) ||
-        view.cursor >= view.session.items.len() { return false }
+priv fn number_available(view: Desktop, definition: Option<core.Definition>, panel: bool = false) -> bool {
     let .Some(def) = definition else { return false }
-    let row = view.session.items[view.cursor]
-    (def.features[view.cursor].control is .Number(_) | .Slider(_)) &&
+    number_allowed(view, def, panel)
+}
+
+priv fn number_allowed(view: Desktop, def: core.Definition, panel: bool) -> bool {
+    let index = active_row(view, panel)
+    if view.session.consent != .Some(.Change) || view.session.review.phase != .Idle ||
+        view.session.stopping != .Ready || view.proposal.is_some() || index >= view.session.items.len() { return false }
+    if panel {
+        if view.panel.mode != .Control || !panel_order(view.panel, view.session.items.len()).contains(index) { return false }
+    } else if !editor_visible(view) || view.browser.list.visible || view.probe.visible { return false }
+    if view.editor.mode.is_some() && view.editor.mode != .Some(.Custom) { return false }
+    let row = view.session.items[index]
+    (def.features[index].control is .Number(_) | .Slider(_)) &&
         (row.access is .Unverified | .Writable) && !row.uncertain && row.current().is_some()
 }
 
@@ -28,6 +37,11 @@ priv fn number_focus(editor: Editor, index: u64) -> gui.TextFocus {
 }
 
 priv fn input_context(view: Desktop, panel: bool) -> (u64, gui.RepeatKind) {
+    if view.editor.panel == panel {
+        let id = NUMBER_FIELD + active_row(view, panel)
+        if view.editor.editing { return (id, .Caret) }
+        if view.editor.expanded || view.editor.slider.is_some() { return (id, .Candidate) }
+    }
     if panel {
         if view.panel.mode == .Control { return (PANEL_ROWS, .Row) }
         return (0, .None)
@@ -42,8 +56,6 @@ priv fn input_context(view: Desktop, panel: bool) -> (u64, gui.RepeatKind) {
         if view.text.slot.is_some() { return (view.text.id, .Caret) }
         return (INSPECT_ROWS, .Row)
     }
-    if view.editor.editing { return (NUMBER_FIELD + view.cursor, .Caret) }
-    if view.editor.choice.is_some() { return (NUMBER_FIELD + view.cursor, .Candidate) }
     (MANAGER_ROWS, .Row)
 }
 
@@ -63,10 +75,12 @@ priv fn sync_input(mut view: Desktop, mut window: gui.Window, definition: Option
         }
     } else {
         if view.text.slot.is_some() { form_cancel(mut view.probe, mut view.text) }
-        if manager && number_available(view, definition) { focus = .Some(number_focus(view.editor, view.cursor)) }
+        if (manager || panel) && number_available(view, definition, panel) {
+            focus = .Some(number_focus(view.editor, active_row(view, panel)))
+        }
     }
     if !manager || !library_searching(view.browser.list) { browser_cancel(mut view.browser) }
-    window.text_focus(false, focus)?
+    window.text_focus(panel, focus)?
     let (field, _) = input_context(view, panel)
     window.repeat_context(if window.keyboard_focused() { field } else { 0 })
     if view.ime_available != window.ime_available() {
@@ -123,19 +137,22 @@ priv fn number_paste(mut editor: Editor, text: str) -> bool {
     true
 }
 
-priv fn edit_number_key(mut view: Desktop, mut window: gui.Window, key: u32, modifiers: gui.TextModifiers)
+priv fn edit_number_key(mut view: Desktop, mut window: gui.Window, key: u32, modifiers: gui.TextModifiers, panel: bool = false)
     -> bool needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
+    let index = active_row(view, panel)
+    if view.editor.panel != panel { clear_input(mut view); view.editor.panel = panel }
     let action = number_key(mut view.editor, key, modifiers)
     if action == .Unhandled { return false }
     if view.editor.editing {
-        view.editor.basis = view.session.items[view.cursor].reading.clone()
+        view.editor.basis = view.session.items[index].reading.clone()
+        view.editor.slider = .None
         view.message = ""
     }
     if action is .Copy | .Cut {
         if copy_selection(mut window, view.editor.number)? {
             if action == .Cut { view.editor.number.replace_selection("") }
         } else if !view.editor.number.selected().is_empty() { view.message = "コピーを利用できません" }
-    } else if action == .Paste && !window.paste_text(NUMBER_FIELD + view.cursor)? {
+    } else if action == .Paste && !window.paste_text(NUMBER_FIELD + index)? {
         view.editor.paste_basis = .None
         view.message = "貼り付けできるテキストがありません"
     }

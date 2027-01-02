@@ -10,7 +10,10 @@ priv struct Panel {
     cursor: u64 = 0,
     pointer: gui.Input = gui.input(),
     redraw: bool = false,
-    note: str = "",
+    restoring: bool = false,
+    return_key: u32 = 0,
+    cancel_restore: bool = false,
+    restore_value: Option<(u64, core.Scalar, core.Scalar)> = .None,
 }
 
 priv fn panel_order(panel: Panel, count: u64) -> Vec<u64> {
@@ -34,6 +37,7 @@ priv fn toggle_shown(mut panel: Panel, count: u64, index: u64) {
 
 priv fn panel_mode(mut panel: Panel, mode: gui.PanelMode) {
     panel.pointer.cancel()
+    panel.return_key = 0
     panel.mode = mode
     panel.redraw = mode != .Hidden
 }
@@ -67,6 +71,10 @@ priv fn choose_output(mut panel: Panel, outputs: [gui.Output], advance: bool) {
 }
 
 priv fn display_panel(mut view: Desktop, mode: gui.PanelMode) {
+    if mode != .Control {
+        if view.editor.panel { clear_input(mut view) }
+        cancel_panel_review(mut view)
+    }
     if mode == .Hidden {
         panel_mode(mut view.panel, .Hidden)
     } else if !panel_allowed(view) {
@@ -88,6 +96,8 @@ priv fn toggle_panel(mut view: Desktop) {
 }
 
 priv fn panel_failure(mut view: Desktop, window: gui.Window, gate: core.TransferGate, now: u64, reason: str) {
+    if view.editor.panel { clear_input(mut view) }
+    cancel_panel_review(mut view)
     panel_mode(mut view.panel, .Hidden)
     if window.manager_usable() {
         view.message = reason.clone()
@@ -109,59 +119,89 @@ priv fn output_changed(mut view: Desktop, window: gui.Window, gate: core.Transfe
     view.redraw = true
 }
 
-priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGate, input: gui.Event, now: u64) {
-    if input is .FocusLost || input is .PointerLeft {
+priv fn panel_input(mut view: Desktop, mut window: gui.Window, gate: core.TransferGate,
+    def: core.Definition, input: gui.Event, now: u64)
+    needs { gui.Native, std.Unsafe, std.os.Libc, std.sys.Clock } fails { gui.WindowError } {
+    if input is .FocusLost {
         view.panel.pointer.cancel()
+        view.panel.return_key = 0
+        if view.editor.panel { clear_input(mut view) }
+        cancel_panel_review(mut view)
         view.panel.redraw = true
         return
     }
+    if input is .PointerLeft { view.panel.pointer.pointer_leave(); cancel_drag(mut view, true); return }
     if input is .LayoutDiscarded { .. } { view.panel.redraw = true; return }
     if view.panel.mode != .Control { return }
-    let action: Option<u64> = .None
-    let order = panel_order(view.panel, view.session.items.len())
-    let count = order.len()
-    if input is .Button { x, y, button, pressed } && button == 0x110 {
-        let shown = window.panel_visibility(view.panel.pointer.revision())
-        if pressed { view.panel.pointer.press(x, y, shown); return }
-        if view.panel.pointer.release(x, y, shown) is .Some(click) {
-            match click {
-                .Activate(id) | .Select(id) => action = .Some(id),
-                .Confirm(_) => (),
-            }
+    // XWayland may synthesize a press for keys still down when a game
+    // regains focus. Return focus only after the closing key is released.
+    if input is .Key { key, pressed: false, .. } {
+        if view.panel.return_key != 0 && key == view.panel.return_key {
+            display_panel(mut view, if key == 0xff1b { .Hidden } else { .View })
         }
-    }
-    let key = if input is .Key { key: symbol, pressed: true, .. } { symbol } else { 0u32 }
-    if key == 0xffc9 || action == .Some(STOP_BUTTON) {
-        halt(mut view, gate, now, "全停止しました")
         return
     }
-    if key == 0xff1b || action == .Some(PANEL_CLOSE) { display_panel(mut view, .Hidden); return }
-    if key == 'v' || action == .Some(PANEL_VIEW) { display_panel(mut view, .View); return }
+    let action: Option<u64> = .None
+    if input is .Pointer { x, .. } { slider_motion(mut view, def, true, x); return }
+    if input is .Button { x, y, button, pressed } && button == 0x110 {
+        let shown = window.panel_visibility(view.panel.pointer.revision())
+        if pressed {
+            view.panel.pointer.press(x, y, shown)
+            press_control(mut view, def, true, x)
+            return
+        }
+        let .Some(click) = view.panel.pointer.release(x, y, shown) else { cancel_drag(mut view, true); return }
+        let id = match click { .Activate(value) | .Select(value) | .Confirm(value) => value }
+        if id >= PART_BASE { click_control(mut view, gate, def, true, click, x, now); return }
+        if id >= FEATURE_ROW {
+            let index = (id - FEATURE_ROW) / 2
+            if index < view.session.items.len() { select_control(mut view, true, index) }
+            return
+        }
+        action = .Some(id)
+    }
+    let key = if input is .Key { key: symbol, pressed: true, .. } { symbol } else { 0u32 }
+    if key == 0xffc9 || action == .Some(STOP_BUTTON) { halt(mut view, gate, now, "全停止しました"); return }
+    if action == .Some(PANEL_CLOSE) { display_panel(mut view, .Hidden); return }
+    let modified = input is .Key { ctrl: true, .. }
+    if action == .Some(PANEL_VIEW) { display_panel(mut view, .View); return }
+    if key == 'v' && !modified { view.panel.return_key = key; return }
     if key == 'u' || action == .Some(RELEASE_BUTTON) {
         release_all(mut view, gate, now)
-        view.redraw = true
+        clear_input(mut view)
+        view.message = "全固定を解除しました"
+        return
     }
-    if action is .Some(id) && id >= FEATURE_ROW && order.contains(id - FEATURE_ROW) {
-        view.panel.cursor = id - FEATURE_ROW
+    if number_allowed(view, def, true) {
+        if input is .Paste(update) && update.field == NUMBER_FIELD + view.panel.cursor {
+            if !update.reason.is_empty() { view.message = update.reason.clone() }
+            else if !number_paste(mut view.editor, update.text) { view.message = "貼り付ける数値を確認してください" }
+            view.redraw = true
+            return
+        }
+        if input is .Key { pressed: true, shift, ctrl, .. } &&
+            edit_number_key(mut view, mut window, key, gui.TextModifiers { shift, ctrl }, true)? { return }
     }
-    let position = panel_position(order, view.panel.cursor)
-    if (key == 0xff09 || key == 0xfe20) && count != 0 {
-        let back = key == 0xfe20 || input is .Key { shift: true, .. }
-        view.panel.cursor = order[(position + if back { count - 1 } else { 1 }) % count]
+    if key == 0xff1b && !candidate_open(view.editor) && !view.panel.restoring && view.proposal.is_none() {
+        view.panel.return_key = key
+        return
     }
-    if (key == 0xff52 || (input is .Scroll(delta) && delta < 0)) && position != 0 {
-        view.panel.cursor = order[position - 1]
+    if input is .Scroll(delta) {
+        control_key(mut view, gate, def, true, if delta < 0 { 0xff52 } else { 0xff54 }, false, now)
+    } else if key != 0 && !modified {
+        control_key(mut view, gate, def, true, key, input is .Key { shift: true, .. }, now)
     }
-    if (key == 0xff54 || (input is .Scroll(delta) && delta > 0)) && position + 1 < count {
-        view.panel.cursor = order[position + 1]
-    }
-    if key != 0 || action.is_some() || input is .Scroll(_) { view.panel.redraw = true }
 }
 
 priv fn update_panel(mut view: Desktop, mut window: gui.Window, gate: core.TransferGate,
     definition: Option<core.Definition>, now: u64) needs { gui.Native, std.Unsafe } fails { gui.WindowError } {
-    if view.session.consent.is_none() || view.session.review.phase != .Idle || view.closing {
-        panel_mode(mut view.panel, .Hidden)
+    if view.panel.cancel_restore && view.session.review.phase == .Choosing { view.session.cancel_review() }
+    if view.session.review.phase == .Idle {
+        view.panel.restoring = false
+        view.panel.cancel_restore = false
+    }
+    if view.session.consent.is_none() || (view.session.review.phase != .Idle && !view.panel.restoring) || view.closing {
+        if view.panel.mode != .Hidden { display_panel(mut view, .Hidden) }
     }
     if window.mode != view.panel.mode || (window.panel.visible() && view.panel.redraw) {
         if !window.set_panel(view.panel.output, view.panel.mode)? {
@@ -174,8 +214,13 @@ priv fn update_panel(mut view: Desktop, mut window: gui.Window, gate: core.Trans
     let .Some(def) = definition else { return }
     let width = window.panel.width.to_f64()
     let height = window.panel.height.to_f64()
-    let layout = panel_layout(view.panel, def.features.len(), width, height)
-    let _ = view.panel.pointer.update(layout)
+    let layout = panel_layout(view, def.features, width, height)
+    let captured = selected_restores(view)
+    let current: Option<(u64, core.Scalar, core.Scalar)> = if captured.is_empty() { .None } else { .Some(captured[0]) }
+    if view.panel.pointer.update_actions(layout, current != view.panel.restore_value) {
+        invalidate_controls(mut view, true)
+        view.panel.restore_value = current
+    }
     let .Some(canvas) = window.begin_panel()? else { return }
     paint_panel(canvas, view, def, width, height, window.panel_focused()) catch { e => {
         window.cancel(move canvas)
@@ -184,5 +229,6 @@ priv fn update_panel(mut view: Desktop, mut window: gui.Window, gate: core.Trans
         return
     } }
     window.present_panel(move canvas, view.panel.pointer.revision())?
+    if view.proposal is .Some(pending) && pending.press.panel { view.panel.pointer.confirmation_drawn() }
     view.panel.redraw = false
 }

@@ -3,21 +3,10 @@ namespace bloodtrainer
 priv const PANEL_CLOSE: u64 = 4
 priv const PANEL_VIEW: u64 = 5
 
-priv fn panel_rows(cursor: u64, count: u64, height: f64) -> (u64, u64) {
-    let visible = std.num.max(1.0, (height - 186.0) / 49.0).to_u64()
-    let first = if cursor < visible { 0u64 } else { cursor - visible + 1 }
-    (first, std.num.min(first + visible, count))
-}
-
-priv fn panel_layout(panel: Panel, count: u64, width: f64, height: f64) -> gui.Layout {
+priv fn panel_layout(view: Desktop, features: [core.Feature], width: f64, height: f64) -> gui.Layout {
     let layout = gui.Layout {}
-    let order = panel_order(panel, count)
-    let (first, last) = panel_rows(panel_position(order, panel.cursor), order.len(), height)
-    for i in first..last {
-        let row = gui.Rect { x: 16.0, y: 68.0 + (i - first).to_f64()*49.0, width: width - 32.0, height: 47.0 }
-        layout.widgets.push(widget(FEATURE_ROW + order[i], row, .Select))
-    }
-    if panel.mode == .Control {
+    controls_layout(mut layout, view, features, true, panel_area(width, height))
+    if view.panel.mode == .Control {
         let half = (width - 40.0) / 2.0
         for i in 0u64..4 {
             let id = [RELEASE_BUTTON, STOP_BUTTON, PANEL_VIEW, PANEL_CLOSE][i]
@@ -47,66 +36,16 @@ priv fn paint_panel(c: gui.Canvas, view: Desktop, def: core.Definition, width: f
     watch_cell(c, 19.0, 27.0, width - 142.0, def.trainer.name, 17.0)?
     let status = if p.mode == .View { "閲覧" } else if focused { "操作中" } else { "クリックで操作" }
     c.text(width - 116.0, 27.0, status, 12.0, 0.54, 0.87, 0.80)?
-    watch_cell(c, 19.0, 47.0, width - 38.0, "${connection_name(view.session.connection)}     固定 ${view.session.hold_count()} 件", 12.0)?
-    let order = panel_order(p, def.features.len())
-    let position = panel_position(order, p.cursor)
-    let (first, last) = panel_rows(position, order.len(), height)
-    if order.is_empty() { watch_cell(c, 18.0, 95.0, width - 36.0, "表示する項目をライブラリで選択してください", 13.0)? }
-    for slot in first..last {
-        let i = order[slot]
-        let .Some(item) = p.pointer.widget(FEATURE_ROW + i) else { continue }
-        let r = item.bounds
-        if i == p.cursor && p.mode == .Control {
-            c.fill(r.x, r.y, r.width, r.height, 0.17, 0.20, 0.24)
-            c.fill(r.x, r.y, 3.0, r.height, 0.98, 0.35, 0.29)
-        } else { c.fill(r.x, r.y, r.width, r.height, 0.11, 0.13, 0.16) }
-        let feature = def.features[i]
-        let live = view.session.items[i]
-        watch_cell(c, r.x + 12.0, r.y + 20.0, r.width * 0.55, feature.name, 14.0)?
-        watch_cell(c, width * 0.60, r.y + 22.0, width * 0.40 - 22.0, measured_text(live, feature, true), 16.0)?
-        let extra = if live.hold is .Some(hold) { hold_label(hold) }
-            else if live.reading is .Some(reading) && !reading.reason.is_empty() { reading.reason.clone() }
-            else { connection_name(live.access) }
-        watch_cell(c, r.x + 12.0, r.y + 39.0, r.width - 20.0, extra, 11.0)?
-    }
+    let checked = if view.session.time.len() >= 19 { view.session.time[11..19].clone() } else { "未確認" }
+    watch_cell(c, 19.0, 47.0, width - 38.0, "${connection_name(view.session.connection)}     固定 ${view.session.hold_count()} 件     観測 $checked", 12.0)?
+    paint_features(c, p.pointer, view, def, true, panel_area(width, height))?
     if p.mode == .View {
         watch_cell(c, 18.0, height - 31.0, width - 36.0, "入力はゲームへ    F2 または呼び出しキーで操作に戻る", 12.0)?
         return
     }
-    let count = order.len()
-    let current = if count == 0 { 0u64 } else { position + 1 }
-    watch_cell(c, 17.0, height - 98.0, width - 34.0, "$current / $count     ↑ ↓ 選択   ${p.note}", 12.0)?
+    watch_cell(c, 17.0, height - 95.0, width - 34.0, feature_detail(view, def, true), 12.0)?
     panel_button(c, p.pointer, RELEASE_BUTTON, "U    全固定解除")?
     panel_button(c, p.pointer, STOP_BUTTON, "F12   全停止")?
     panel_button(c, p.pointer, PANEL_VIEW, "V    値だけ表示")?
     panel_button(c, p.pointer, PANEL_CLOSE, "Esc   閉じる")?
-}
-
-test "a short panel scrolls only its middle rows and keeps the safety controls in place" {
-    let panel = Panel { mode: .Control }
-    let first = panel_layout(panel, 100, 330.0, 246.0)
-    panel.cursor = 99
-    let last = panel_layout(panel, 100, 330.0, 246.0)
-    assert first.widget(FEATURE_ROW).is_some() && last.widget(FEATURE_ROW).is_none()
-    assert last.widget(FEATURE_ROW + 99).is_some()
-    for id in [STOP_BUTTON, RELEASE_BUTTON, PANEL_VIEW, PANEL_CLOSE] {
-        let .Some(button) = first.widget(id) else { assert false; return }
-        let x = button.bounds.x + button.bounds.width - 1.0
-        let y = button.bounds.y + button.bounds.height - 1.0
-        assert x < 326.0 && y < 242.0
-        assert last.hit(x,y) is .Some(hit) && hit.id == id
-    }
-    panel.mode = .View
-    assert panel_layout(panel, 100, 330.0, 246.0).widget(STOP_BUTTON).is_none()
-}
-
-test "panel visibility uses definition indices and leaves the hidden rows out of the hit regions" {
-    let panel = Panel { mode: .Control }
-    toggle_shown(mut panel, 4, 0)
-    toggle_shown(mut panel, 4, 2)
-    let layout = panel_layout(panel, 4, 464.0, 510.0)
-    assert panel.cursor == 1
-    assert layout.widget(FEATURE_ROW).is_none() && layout.widget(FEATURE_ROW+2).is_none()
-    assert layout.widget(FEATURE_ROW+1).is_some() && layout.widget(FEATURE_ROW+3).is_some()
-    assert layout.widget(RELEASE_BUTTON).is_some() && layout.widget(STOP_BUTTON).is_some()
 }

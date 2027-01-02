@@ -23,7 +23,7 @@ pub struct ChangeResult {
     pub reason: str = "",
 }
 
-priv fn desired(control: Control, action: Action, from: Scalar, access: Connection)
+pub fn desired(control: Control, action: Action, from: Scalar, access: Connection)
     -> Scalar fails { InvalidNumber } {
     let invalid = InvalidNumber { message: "この項目では選択した操作を実行できません" }
     match control {

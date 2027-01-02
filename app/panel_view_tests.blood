@@ -1,0 +1,32 @@
+namespace bloodtrainer
+
+test "a short panel scrolls only its middle rows and keeps the safety controls in place" {
+    let features = [core.history_test_features()[0].clone() for _ in 0..100]
+    let view = Desktop { panel: Panel { mode: .Control }, session: core.history_test_session(features) }
+    let first = panel_layout(view, features, 330.0, 246.0)
+    view.panel.cursor = 99
+    let last = panel_layout(view, features, 330.0, 246.0)
+    assert first.widget(FEATURE_ROW).is_some() && last.widget(FEATURE_ROW).is_none()
+    assert last.widget(FEATURE_ROW + 2*99).is_some()
+    for id in [STOP_BUTTON, RELEASE_BUTTON, PANEL_VIEW, PANEL_CLOSE] {
+        let .Some(button) = first.widget(id) else { assert false; return }
+        let x = button.bounds.x + button.bounds.width - 1.0
+        let y = button.bounds.y + button.bounds.height - 1.0
+        assert x < 326.0 && y < 242.0
+        assert last.hit(x,y) is .Some(hit) && hit.id == id
+    }
+    view.panel.mode = .View
+    assert panel_layout(view, features, 330.0, 246.0).widget(STOP_BUTTON).is_none()
+}
+
+test "panel visibility uses definition indices and leaves the hidden rows out of the hit regions" {
+    let features = [core.history_test_features()[0].clone() for _ in 0..4]
+    let view = Desktop { panel: Panel { mode: .Control }, session: core.history_test_session(features) }
+    toggle_shown(mut view.panel, 4, 0)
+    toggle_shown(mut view.panel, 4, 2)
+    let layout = panel_layout(view, features, 464.0, 510.0)
+    assert view.panel.cursor == 1
+    assert layout.widget(FEATURE_ROW).is_none() && layout.widget(FEATURE_ROW+4).is_none()
+    assert layout.widget(FEATURE_ROW+2).is_some() && layout.widget(FEATURE_ROW+6).is_some()
+    assert layout.widget(RELEASE_BUTTON).is_some() && layout.widget(STOP_BUTTON).is_some()
+}

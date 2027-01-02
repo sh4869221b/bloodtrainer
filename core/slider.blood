@@ -1,0 +1,120 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum SliderOutside { Within, Below, Above }
+
+@derive(Copy)
+pub struct SliderPosition {
+    pub relative: f64,
+    pub outside: SliderOutside,
+}
+
+// Multiply a binary64 fraction by the final candidate index without first
+// rounding that index to f64. The product has at most 117 significant bits.
+priv fn slider_index(last: u64, relative: f64) -> u64 {
+    if relative <= 0.0 { return 0 }
+    if relative >= 1.0 { return last }
+    let bits = std.f64.to_bits(relative)
+    let shift = 1075 - ((bits >> 52) & 0x7ff)
+    if shift > 117 { return 0 }
+    let significand = (bits & 0xfffffffffffff) | (1u64 << 52)
+    let mask = 0xffffffffu64
+    let lo = last & mask
+    let hi = last >> 32
+    let mul_lo = significand & mask
+    let mul_hi = significand >> 32
+    let base = lo * mul_lo
+    let middle = hi * mul_lo + (base >> 32)
+    let carry = lo * mul_hi + (middle & mask)
+    let upper = hi * mul_hi + (middle >> 32) + (carry >> 32)
+    let lower = ((carry & mask) << 32) | (base & mask)
+    // For an exact half step, choose the higher candidate.
+    if shift < 64 {
+        let index = (upper << (64 - shift)) | (lower >> shift)
+        return index + ((lower >> (shift - 1)) & 1)
+    }
+    if shift == 64 { return upper + (lower >> 63) }
+    (upper >> (shift - 64)) + ((upper >> (shift - 65)) & 1)
+}
+
+/// Resolve a track position to one exact input candidate. Finite positions
+/// beyond the ends select the nearest end, and nonfinite positions are invalid.
+pub fn NumberControl.slider_candidate(n: NumberControl, relative: f64) -> Option<Scalar> {
+    if !std.f64.is_finite(relative) { return .None }
+    .Some(n.at(slider_index(n.last, relative)) ?? return .None)
+}
+
+/// Map an observation to a track position without changing its actual value.
+/// An off-step observation within the input limits is displayed where it lies.
+pub fn NumberControl.slider_position(n: NumberControl, value: Scalar) -> Option<SliderPosition> {
+    let min = n.limits.min
+    let max = n.limits.max
+    if !valid_scalar(min.kind, value) { return .None }
+    if number_less(value, min) { return .Some(SliderPosition { relative: 0.0, outside: .Below }) }
+    if number_less(max, value) { return .Some(SliderPosition { relative: 1.0, outside: .Above }) }
+    let position = if min.number_equal(max) { 0.0 }
+    else if min.kind.floating() {
+        let a = min.as_float()
+        let b = max.as_float()
+        let observed = value.as_float()
+        let span = b - a
+        // The span of finite f64 endpoints may itself exceed the f64 range.
+        if std.f64.is_finite(span) { (observed - a) / span }
+        else { (observed * 0.5 - a * 0.5) / (b * 0.5 - a * 0.5) }
+    } else {
+        let a = min.integer_rank()
+        (value.integer_rank() - a).to_f64() / (max.integer_rank() - a).to_f64()
+    }
+    .Some(SliderPosition { relative: position, outside: .Within })
+}
+
+test "slider candidates stay on exact steps and observations mark both out-of-range ends" {
+    let n = NumberControl {
+        limits: Limits { min: integer_value(.I32, "0")?, max: integer_value(.I32, "10")? },
+        step: integer_value(.I32, "2")?, last: 5,
+    }
+    assert n.slider_candidate(0.0) == .Some(n.at(0)?)
+    assert n.slider_candidate(0.5) == .Some(n.at(3)?)
+    assert n.slider_candidate(1.0) == .Some(n.at(5)?)
+    assert n.slider_candidate(-0.1) == .Some(n.at(0)?) && n.slider_candidate(1.1) == .Some(n.at(5)?)
+    assert n.slider_candidate(std.f64.from_bits(0x7ff8000000000000)).is_none()
+    let middle = n.slider_position(integer_value(.I32, "3")?).get()?
+    assert middle.relative == 0.3 && middle.outside == .Within
+    let below = n.slider_position(integer_value(.I32, "-1")?).get()?
+    assert below.relative == 0.0 && below.outside == .Below
+    let above = n.slider_position(integer_value(.I32, "11")?).get()?
+    assert above.relative == 1.0 && above.outside == .Above
+    assert n.slider_position(integer_value(.U32, "3")?).is_none()
+}
+
+test "slider uses exact candidates even when the final index cannot be represented in f64" {
+    let n = NumberControl {
+        limits: Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "18446744073709551615")? },
+        step: integer_value(.U64, "1")?, last: std.u64.MAX,
+    }
+    assert n.slider_candidate(0.5) == .Some(n.at(1u64 << 63)?)
+    assert n.slider_candidate(0.75) == .Some(n.at(13835058055282163711u64)?)
+    assert n.slider_candidate(std.f64.from_bits(0x3fefffffffffffff)) == .Some(n.at(18446744073709549567u64)?)
+    assert n.slider_candidate(std.f64.from_bits(0x3bf0000000000000)) == .Some(n.at(1)?) // 2^-64
+    assert n.slider_candidate(std.f64.from_bits(0x3be0000000000000)) == .Some(n.at(0)?) // 2^-65, just below half a step
+    assert n.slider_candidate(1.0) == .Some(n.at(std.u64.MAX)?)
+    assert n.slider_position(n.at(std.u64.MAX)?).get()?.relative == 1.0
+}
+
+test "slider preserves decimal candidates and handles a finite observation across a wide floating range" {
+    let grid = core.decimal.grid("0.5", "3.0", "0.5", true)?
+    let n = NumberControl {
+        limits: Limits { min: Scalar { kind: .F32, bits: grid.at(0)? }, max: Scalar { kind: .F32, bits: grid.at(5)? } },
+        step: Scalar { kind: .F32, bits: core.decimal.bits("0.5", true)? }, last: grid.last, grid: .Some(grid),
+    }
+    assert n.slider_candidate(0.39) == .Some(n.parse_input("1.5")?)
+    assert n.slider_position(n.parse_input("1.5")?).get()?.relative == 0.4
+    assert n.slider_position(Scalar { kind: .F32, bits: 0x7f800000 }).is_none()
+    let wide_grid = core.decimal.grid("-1e308", "1e308", "1e308", false)?
+    let wide = NumberControl {
+        limits: Limits { min: Scalar { kind: .F64, bits: std.f64.to_bits(-1.0e308) },
+            max: Scalar { kind: .F64, bits: std.f64.to_bits(1.0e308) } },
+        step: Scalar { kind: .F64, bits: std.f64.to_bits(1.0e308) }, last: wide_grid.last, grid: .Some(wide_grid),
+    }
+    assert wide.slider_position(Scalar { kind: .F64, bits: 0 }).get()?.relative == 0.5
+}

@@ -1,5 +1,15 @@
 namespace core
 
+pub fn Session.requested(s: Session, index: u64) -> Option<Scalar> {
+    if s.active is .Some(work) && work.item == index && work.kind == .Manual && work.order is .Some(order) {
+        return .Some(order.target)
+    }
+    for work in s.pending {
+        if work.item == index && work.kind == .Manual && work.order is .Some(order) { return .Some(order.target) }
+    }
+    .None
+}
+
 pub fn Session.change(mut s: Session, features: [Feature], index: u64, action: Action)
     -> Admission fails { InvalidNumber } {
     if s.review.phase != .Idle || action is .Hold(_) | .Restore { return .Disabled }
@@ -35,6 +45,7 @@ pub fn Session.operation(s: Session) -> Option<Operation> {
 
 priv fn block_unknown(mut s: Session, i: u64, effect: Effect) {
     s.items[i].uncertain = true
+    s.items[i].hold_choice = .None
     // A late reply can prove transfer capability, but it cannot refresh the
     // current value or authorize any action before the user checks it.
     s.items[i].writable_on_ack = match effect {

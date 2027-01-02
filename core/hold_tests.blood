@@ -38,6 +38,63 @@ test "hold goals keep the selected value while a fresh observation may have chan
     assert before_change(check.order, items[0].control, check.access, check.reference, sample_frame(18, 1).rows[0]) == .Some(.Unchanged)
 }
 
+test "selecting current hold retains the observation until explicit retake or confirmation" {
+    let feature = restorable_counter()
+    if feature.control is .Number(n) {
+        let control = n.clone()
+        control.step = integer_value(.I32, "2")?
+        control.last = 500
+        feature.control = .Number(control)
+    }
+    let items = [feature]
+    let s = editable(items)
+    let gate = transfer_gate()
+    assert accept_samples(mut s, items, balance(11, 101))
+    s.items[0].access = .Writable
+    // The current mode also accepts an observed value between input steps.
+    let chosen = s.capture_hold_current(items, 0).get()?
+    assert chosen.bits == 101
+    assert accept_samples(mut s, items, balance(12, 100))
+    assert s.capture_hold_current(items, 0).get()?.bits == 100
+    assert accept_samples(mut s, items, balance(13, 99))
+    assert s.selected_hold_current(0).get()?.bits == 100
+    assert s.items[0].current().get()?.bits == 99 && s.hold_count() == 0
+    assert s.begin_selected_hold(gate, items, 0, 14) == .Accepted
+    assert s.selected_hold_current(0).is_none()
+    let op = next_cycle(mut s, gate, 15)?
+    assert op.order.action == .Hold(.Current) && op.order.target.bits == 100 && op.order.from.bits == 99
+    assert s.finished_change(gate, items, transfer_counter(op, 98, 100, 16), 17) == .Current
+    assert s.items[0].origin == .Saved(integer_value(.I32, "98")?)
+    assert s.items[0].hold is .Some(h) && h.target.bits == 100 && h.state == .Running
+    assert s.capture_hold_current(items, 0).get()?.bits == 100
+    s.release(gate, .Some(0), 18)
+    assert s.begin_selected_hold(gate, items, 0, 19) == .Disabled
+}
+
+test "a current hold draft cannot survive reference invalidation or another session" {
+    let items = [hold_item()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    s.items[0].access = .Writable
+    assert s.capture_hold_current(items, 0).get()?.bits == 500
+    assert accept_samples(mut s, items, sample_frame(11, 2))
+    assert s.selected_hold_current(0).is_none()
+    assert accept_samples(mut s, items, sample_frame(12, 1))
+    // Even re-observing the original reference and regaining capability
+    // cannot revive the draft that was invalidated at replacement.
+    s.items[0].access = .Writable
+    assert s.begin_selected_hold(gate, items, 0, 13) == .Disabled
+    assert s.capture_hold_current(items, 0).is_some()
+    s.clear_hold_current(0)
+    assert s.begin_selected_hold(gate, items, 0, 14) == .Disabled
+    assert s.capture_hold_current(items, 0).is_some()
+    s.stop(gate, 15)
+    assert s.attach(sample_selection("4"), items) && s.confirm(.Change)
+    assert accept_samples(mut s, items, sample_frame(16, 1))
+    s.items[0].access = .Writable
+    assert s.begin_selected_hold(gate, items, 0, 17) == .Disabled
+}
+
 test "only three consecutive complete mismatches stop a hold and a partial transfer stops immediately" {
     let items = [hold_item()]
     let s = editable(items)
@@ -89,4 +146,10 @@ test "release overrides a pending retarget and no late response restarts the old
     assert s.finished_change(gate, items, move late, 1000000200) == .Expired
     assert s.hold_count() == 0 && s.items[0].uncertain
     assert s.items[0].current() is .Some(v) && v.bits == 500
+}
+
+pub fn control_test_reading(bits: u64, identity: u64) -> Reading {
+    let reading = sample_frame(1, identity).rows[0].clone()
+    reading.value = .Ok(Scalar { kind: .I32, bits })
+    reading
 }

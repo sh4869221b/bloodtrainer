@@ -1,0 +1,134 @@
+namespace bloodtrainer
+
+priv fn candidate_open(editor: Editor) -> bool {
+    editor.editing || editor.expanded || editor.mode.is_some() || editor.slider.is_some()
+}
+
+priv fn move_control_row(mut view: Desktop, panel: bool, backward: bool, wrap: bool) {
+    let count = view.session.items.len()
+    let order = if panel { panel_order(view.panel, count) } else { [i for i in 0..count] }
+    if order.is_empty() { return }
+    let position = panel_position(order, active_row(view, panel))
+    let next = if backward {
+        if position == 0 { if wrap { order.len() - 1 } else { 0u64 } } else { position - 1 }
+    } else if position + 1 < order.len() { position + 1 }
+    else if wrap { 0u64 } else { position }
+    select_control(mut view, panel, order[next])
+}
+
+priv fn change_goal_mode(mut view: Desktop, def: core.Definition, panel: bool, key: u32) {
+    let modes = hold_options(def.features[active_row(view, panel)].control)
+    for mode in modes {
+        if (key == 'c' || key == 't') && mode == .Current || key == 'd' && mode == .Custom ||
+            key == 'p' && mode is .Preset(_) {
+            hold_draft(mut view, def, panel, .Some(mode), key == 't')
+            return
+        }
+    }
+}
+
+priv fn control_key(mut view: Desktop, gate: core.TransferGate, def: core.Definition,
+    panel: bool, key: u32, shift: bool, now: u64) {
+    let index = active_row(view, panel)
+    if index >= view.session.items.len() || (panel && !panel_order(view.panel, view.session.items.len()).contains(index)) {
+        return
+    }
+    select_control(mut view, panel, index)
+    if accept_proposal(mut view, gate, def, panel, key, now) { return }
+    if view.session.review.phase != .Idle {
+        if panel && view.panel.restoring {
+            if key == 0xff1b { cancel_panel_review(mut view) }
+            else { review_key(mut view, key) }
+        }
+        return
+    }
+    let item = def.features[index]
+    let row = view.session.items[index]
+    let enter = key == 0xff0d || key == 0xff8d
+    let vertical = key == 0xff52 || key == 0xff54
+    let horizontal = key == 0xff51 || key == 0xff53
+    let forward = key == 0xff53 || key == 0xff54
+    if key == 0xff1b {
+        if candidate_open(view.editor) { clear_input(mut view) }
+        else if panel { display_panel(mut view, .Hidden) }
+        return
+    }
+    if key == 0xff09 || key == 0xfe20 {
+        clear_input(mut view)
+        move_control_row(mut view, panel, shift || key == 0xfe20, true)
+        return
+    }
+    if !editor_still_valid(view) { clear_input(mut view); return }
+    if view.editor.mode.is_some() {
+        if enter {
+            let command = accept_candidate(view, item.control, index) catch { e => { view.message = e.message; return } }
+            execute_control(mut view, gate, def, index, command, now)
+        } else { change_goal_mode(mut view, def, panel, key) }
+        return
+    }
+    if vertical && !view.editor.expanded && view.editor.slider.is_none() {
+        if !view.editor.editing { move_control_row(mut view, panel, !forward, false) }
+        return
+    }
+    if key == 'a' && row.uncertain {
+        if view.session.acknowledge(index) { clear_input(mut view); view.message = "結果を確認しました" }
+        return
+    }
+    if row.hold.is_some() && (key == 'f' && !view.editor.editing ||
+        (enter || key == 0x20) && item.control is .Freeze(_)) {
+        release_one(mut view, gate, index, now)
+        return
+    }
+    if view.session.stopping != .Ready || row.uncertain ||
+        !(row.access is .Writable | .Unverified) || row.current().is_none() { return }
+    if key == 'r' { begin_restore(mut view, gate, panel, index, now); return }
+    if key == 'f' || key == 'g' || key == 'p' {
+        if item.control is .Freeze(_) {
+            if row.hold.is_none() && row.access == .Writable {
+                execute_control(mut view, gate, def, index, .Hold(.Preset), now)
+            } else if row.access == .Unverified { view.message = "先に Enter で一度だけ適用してください" }
+        } else if key == 'p' { change_goal_mode(mut view, def, panel, key) }
+        else {
+            let initial: Option<core.FreezeMode> = if view.editor.editing { .Some(.Custom) } else { .None }
+            hold_draft(mut view, def, panel, initial, false)
+        }
+        return
+    }
+    if row.hold.is_some() { return }
+    if enter && candidate_open(view.editor) {
+        let command = accept_candidate(view, item.control, index) catch { e => { view.message = e.message; return } }
+        execute_control(mut view, gate, def, index, command, now)
+        return
+    }
+    match item.control {
+        .Number(number) => {
+            if enter { begin_number(mut view, panel, index, number) }
+            if horizontal && !view.editor.editing {
+                execute_control(mut view, gate, def, index, .Step(forward), now)
+            }
+        },
+        .Slider(number) => {
+            if enter { begin_number(mut view, panel, index, number) }
+            else if (horizontal || vertical) && !view.editor.editing {
+                let value = view.editor.slider ?? row.current() ?? return
+                if number.adjacent(value, forward) is .Some(target) {
+                    view.editor.slider = .Some(target)
+                    view.editor.basis = row.reading.clone()
+                }
+            }
+        },
+        .Select(options) => {
+            if horizontal || vertical || enter {
+                view.editor.expanded = true
+                view.editor.basis = row.reading.clone()
+                if !enter { view.editor.choice = .Some(choose(options, view.editor.choice, forward)) }
+            }
+        },
+        .Button(_) | .Freeze(_) | .Toggle { .. } => {
+            if (enter || key == 0x20) && applicable(item.control, row) is .Some(action) {
+                execute_control(mut view, gate, def, index, action, now)
+            }
+        },
+        .Display => (),
+    }
+}
