@@ -95,7 +95,14 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
                 library = core.discover(home, data)
                 Update.Detected(detect(home, library, def, choice))
             },
-            .Change(op) => Update.Changed(core.execute_change(library, def, op, engine.gate)),
+            .Change(op) => {
+                let report = core.execute_change(library, def, op, engine.gate)
+                if std.mem.replace(mut research, .None) is .Some(active) {
+                    active.record_change(op, report.result.effect)
+                    research = .Some(active)
+                }
+                Update.Changed(report)
+            },
             .Observe { work, selection } => {
                 let result = try core.observe_game(library, def, selection)
                 Update.Observed { id: work.id, result }

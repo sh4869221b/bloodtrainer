@@ -21,13 +21,14 @@ priv fn paint_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
     needs { gui.Native } fails { gui.WindowError } {
     let page = ui.page
     let first_scan = page.finished.is_empty()
-    let column = 0.32 * width
+    let column = 0.25 * width
     c.fill(28.0, 322.0, width - 56.0, 29.0, 0.135, 0.15, 0.185)
     c.text(40.0, 342.0, if first_scan { "候補位置" } else { "候補位置   ${type_label(page.kind)}" },
         13.0, 0.70, 0.76, 0.84)?
     c.text(column, 342.0, "前回", 13.0, 0.70, 0.76, 0.84)?
-    c.text(0.54 * width, 342.0, "今回", 13.0, 0.70, 0.76, 0.84)?
-    c.text(0.76 * width, 342.0, "差分", 13.0, 0.70, 0.76, 0.84)?
+    c.text(0.43 * width, 342.0, "今回", 13.0, 0.70, 0.76, 0.84)?
+    c.text(0.61 * width, 342.0, "差分", 13.0, 0.70, 0.76, 0.84)?
+    c.text(0.79 * width, 342.0, "比較区間", 13.0, 0.70, 0.76, 0.84)?
     let (first, end) = inspector_rows(ui, height)
     for i in first..end {
         let hit = page.hits[i]
@@ -39,9 +40,9 @@ priv fn paint_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
         }
         let before = if hit.previous == .Missing { "—" } else { observation_text(hit.previous) }
         let delta = if hit.previous == .Missing { "—" } else { delta_text(hit.previous, hit.current) }
-        let values = [location(hit.address), before, observation_text(hit.current), delta]
-        let xs: Vec<f64> = [40.0, column, 0.54 * width, 0.76 * width, width - 29.0]
-        for j in 0u64..4 {
+        let values = [location(hit.address), before, observation_text(hit.current), delta, impact_text(page.impacts[i])]
+        let xs: Vec<f64> = [40.0, column, 0.43 * width, 0.61 * width, 0.79 * width, width - 29.0]
+        for j in 0u64..5 {
             c.clip(gui.Rect { x: xs[j], y, width: xs[j+1] - xs[j] - 4.0, height: 30.0 })
             c.text(xs[j], y + 21.0, values[j], 13.0, if j == 2 { 0.55 } else { 0.84 }, 0.90, 0.91)?
             c.unclip()
@@ -56,6 +57,7 @@ priv fn paint_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
 priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
     needs { gui.Native } fails { gui.WindowError } {
     let ui = view.probe
+    if ui.browsing { paint_archive(c, ui.archive, width, height)?; return }
     c.text(28.0, 96.0, "Inspector", 23.0, 0.98, 0.98, 1.0)?
     let .Some(target) = ui.subject else {
         let text = if !ui.choices.is_empty() { "同じゲームの候補が複数あります" }
@@ -93,6 +95,8 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
         c.text(30.0, 405.0, label(ui.message, 96), 14.0, 0.76, 0.81, 0.86)?
         return
     }
+    if ui.saving is .Some(point) { paint_save(c, point, ui.message, width)?; return }
+    if ui.watching { paint_watches(c, ui.watches, ui.watch_cursor, ui.message, width, height)?; return }
     if ui.bounds is .Some(editor) {
         paint_area(c, editor, ui.message, width)?
         return
@@ -121,9 +125,11 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
                 12.0, 0.71, 0.78, 0.85)?
         }
     }
-    c.text(28.0, 310.0, "候補  ${p.count}      欠測  ${p.missing}      非有限  ${p.nonfinite}", 15.0, 0.52, 0.88, 0.78)?
+    let space = core.search_space(layout, ui.form.r#region, ui.span, ui.form.kind, ui.form.unaligned) ?? return
+    let held = view.session.holds_in(space.ranges)
+    c.text(28.0, 310.0, "候補  ${p.count}      欠測  ${p.missing}      非有限  ${p.nonfinite}      範囲内の固定  $held 件", 15.0, 0.52, 0.88, 0.78)?
     paint_candidates(c, ui, width, height)?
     c.text(28.0, height - 40.0, label(ui.message, 128), 14.0, 0.99, 0.76, 0.56)?
     let back = if ui.standalone.is_some() { "" } else { "     I  管理画面" }
-    c.text(28.0, height - 15.0, "↑ ↓  候補選択    PgUp / PgDn  ページ移動$back", 13.0, 0.75, 0.80, 0.86)?
+    c.text(28.0, height - 15.0, "↑ ↓  選択    PgUp / PgDn  移動    M  監視に追加    W  監視一覧    F6  保存一覧$back", 13.0, 0.75, 0.80, 0.86)?
 }

@@ -1,0 +1,86 @@
+namespace bloodtrainer
+
+priv fn archive_context(project: str) -> core.ObservationContext {
+    core.ObservationContext {
+        project: project.clone(), game_id: "local:harbor-relay", game_name: "Harbor Relay", build: "1.0.0.0",
+    }
+}
+
+priv fn archive_point(number: u64) -> core.ObservationPoint {
+    core.ObservationPoint { item: "所持金", kind: .U64, time: "2027-01-01T12:30:00Z",
+        value: .Ok(core.Scalar { kind: .U64, bits: number }) }
+}
+
+test "archive compares saved observations within their original session and retains selection on reload" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-archive")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("project")?
+        let source = core.observation_source(archive_context(project))
+        let later = core.observation_source(archive_context(project))
+        let before = core.save_observation(data, mut source, archive_point(1000))?
+        let after = core.save_observation(data, mut source, archive_point(900))?
+        let different = core.save_observation(data, mut later, archive_point(700))?
+        let state = Archive {}
+        open_archive(mut state, data, project)
+        assert !state.load_error && archive_selected(state) is .Some(row) && row.id == before.id
+        assert !archive_key(mut state, data, project, 'c') && state.basis == .Some(before.id)
+        assert !archive_key(mut state, data, project, 0xff54)
+        assert archive_selected(state) is .Some(row) && row.id == after.id
+        assert archive_compare_text(state, after).contains("-100")
+        assert !archive_key(mut state, data, project, 0xff54)
+        assert archive_compare_text(state, different).contains("同じ元セッション")
+        assert core.delete_saved_observation(data, project, before.id)?
+        assert !archive_key(mut state, data, project, 'r')
+        assert state.basis.is_none() && archive_selected(state) is .Some(row) && row.id == different.id
+        assert archive_key(mut state, data, project, 0xff1b)
+    }
+}
+
+test "archive deletion requires confirmation and continues to target the same saved observation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-archive-delete")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("project")?
+        let source = core.observation_source(archive_context(project))
+        let first = core.save_observation(data, mut source, archive_point(1000))?
+        let second = core.save_observation(data, mut source, archive_point(900))?
+        let state = Archive {}
+        open_archive(mut state, data, project)
+        assert !archive_key(mut state, data, project, 'd') && state.deleting == .Some(first.id)
+        assert !archive_key(mut state, data, project, 'd')
+        assert core.saved_observations(data, project)?.len() == 2
+        assert !archive_key(mut state, data, project, 0xff1b) && state.deleting.is_none()
+        assert core.saved_observations(data, project)?.len() == 2
+        assert !archive_key(mut state, data, project, 'd')
+        assert !archive_key(mut state, data, project, 0xff54)
+        assert archive_selected(state) is .Some(row) && row.id == first.id
+        assert !archive_key(mut state, data, project, 0xff0d) && state.deleting.is_none()
+        let remaining = core.saved_observations(data, project)?
+        assert remaining.len() == 1 && remaining[0].id == second.id
+        assert archive_selected(state) is .Some(row) && row.id == second.id
+        // A second Enter after the confirmed removal cannot delete the next row.
+        assert !archive_key(mut state, data, project, 0xff0d)
+        assert core.saved_observations(data, project)?.len() == 1
+    }
+}
+
+test "archive distinguishes empty and unavailable storage without creating a database" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-archive-empty")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("project")?
+        let state = Archive {}
+        open_archive(mut state, data, project)
+        assert state.rows.is_empty() && !state.load_error
+        assert !std.sys.Fs.exists(data)?
+        open_archive(mut state, data, "relative")
+        assert state.load_error && state.rows.is_empty() && !state.notice.is_empty()
+        assert !std.sys.Fs.exists(data)?
+        assert !archive_key(mut state, data, "relative", 'd') && state.deleting.is_none()
+        assert archive_key(mut state, data, "relative", 0xff1b)
+    }
+}

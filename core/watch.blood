@@ -1,0 +1,175 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Impact { Clear, Changed, Uncertain }
+
+@derive(Copy)
+pub struct SamplePoint {
+    pub value: Observation,
+    pub impact: Impact,
+}
+
+pub struct Watch {
+    pub address: u64,
+    pub kind: ValueType,
+    pub previous: Observation = .Missing,
+    pub current: Observation = .Missing,
+    pub time: str = "",
+    pub history: Vec<SamplePoint> = [],
+    pub impact: Impact = .Clear,
+    pub expired: bool = false,
+    priv pending: Impact = .Clear,
+}
+
+pub struct WatchList {
+    pub rows: Vec<Watch> = [],
+    pub paused: bool = false,
+}
+
+@derive(Copy)
+pub enum WatchAction { Add(u64), Pause, Clear(u64), Remove(u64), Refresh }
+
+// Keep the live history and interval markings within the inspection reserve.
+// Repeated writes by a hold do not accumulate one record per cycle.
+priv const WATCH_LIMIT: u64 = 128
+priv const HISTORY_LIMIT: u64 = 120
+priv const MARK_LIMIT: u64 = 4096
+
+priv struct Marks {
+    entries: Vec<(ScanRange, Impact)> = [],
+    overflow: bool = false,
+}
+
+priv fn merge_impact(before: Impact, after: Impact) -> Impact {
+    if before == .Changed || after == .Changed { .Changed }
+    else if before == .Uncertain || after == .Uncertain { .Uncertain }
+    else { .Clear }
+}
+
+priv fn mark_range(mut marks: Marks, range: ScanRange, impact: Impact) {
+    for i in 0..marks.entries.len() {
+        if marks.entries[i].0 == range {
+            marks.entries[i] = (range, merge_impact(marks.entries[i].1, impact))
+            return
+        }
+    }
+    if marks.entries.len() < MARK_LIMIT { marks.entries.push((range, impact)) }
+    else { marks.overflow = true }
+}
+
+priv fn marked(marks: Marks, address: u64, kind: ValueType) -> Impact {
+    let result = if marks.overflow { Impact.Uncertain } else { Impact.Clear }
+    for (range, impact) in marks.entries {
+        if intersects(range.start, range.length, address, kind.width()) {
+            result = merge_impact(result, impact)
+        }
+    }
+    result
+}
+
+pub fn Session.holds_in(s: Session, ranges: [ScanRange]) -> u64 {
+    let count = 0u64
+    for row in s.items {
+        let .Some(hold) = row.hold else { continue }
+        let .Some(reading) = row.reading else { continue }
+        let .Some(reference) = reading.reference else { continue }
+        for range in ranges {
+            if intersects(range.start, range.length, reference.site.address, hold.target.kind.width()) {
+                count += 1
+                break
+            }
+        }
+    }
+    count
+}
+
+priv fn mark_change(mut job: Inspection, range: ScanRange, effect: Impact) {
+    mark_range(mut job.since, range, effect)
+    if job.request.is_some() { mark_range(mut job.during, range, effect) }
+    for i in 0..job.watches.rows.len() {
+        let row = job.watches.rows[i]
+        if !row.expired && intersects(row.address, row.kind.width(), range.start, range.length) {
+            job.watches.rows[i].pending = merge_impact(row.pending, effect)
+        }
+    }
+}
+
+pub fn Inspection.record_change(mut job: Inspection, op: Operation, effect: Effect) {
+    let impact: Impact = match effect {
+        .Applied | .Mismatch => Impact.Changed,
+        .Unchanged if op.work.kind == .Freeze => .Changed,
+        .Partial | .Unknown => .Uncertain,
+        _ => return,
+    }
+    mark_change(mut job, ScanRange { start: op.reference.site.address, length: op.order.target.kind.width() }, impact)
+}
+
+priv fn append_sample(mut row: Watch, value: Observation, move time: str) {
+    row.previous = row.current
+    row.current = value
+    row.time = time
+    row.impact = row.pending
+    row.pending = .Clear
+    if row.history.len() >= HISTORY_LIMIT { let _ = row.history.try_remove(0) }
+    row.history.push(SamplePoint { value, impact: row.impact })
+}
+
+priv fn read_watches(mut job: Inspection, library: Library)
+    needs { std.sys.Fs, std.sys.Clock } fails { GameError } {
+    let regions = checked_regions(job.layout, library)?
+    let fd = game_file(job.layout.target.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    for i in 0..job.watches.rows.len() {
+        let row = job.watches.rows[i]
+        if row.expired { continue }
+        let address = row.address
+        let kind = row.kind
+        let valid = if area_for(job.layout, address, kind.width()) is .Some(area) {
+            area_live(area, regions, fd)
+        } else { false }
+        let value = if valid { read_value(fd, address, kind) } else { Observation.Missing }
+        if !valid { job.watches.rows[i].expired = true }
+        append_sample(mut job.watches.rows[i], value, std.time.format_rfc3339(std.sys.Clock.wall()))
+    }
+    if !same_game(job.layout.target.game) { fail ended() }
+}
+
+pub fn Inspection.watch(mut job: Inspection, library: Library, action: WatchAction)
+    -> WatchList needs { std.sys.Fs, std.sys.Clock } fails { InvalidNumber, GameError } {
+    let missing = InvalidNumber { message: "監視する候補を選択してください" }
+    match action {
+        .Add(rank) => {
+            let page = job.page(rank, 1)
+            if page.hits.is_empty() { fail missing }
+            let hit = page.hits[0]
+            for row in job.watches.rows {
+                if row.address == hit.address && row.kind == page.kind {
+                    fail InvalidNumber { message: "既に監視一覧にあります" }
+                }
+            }
+            if job.watches.rows.len() == WATCH_LIMIT { fail InvalidNumber { message: "監視は同時に128件までです" } }
+            let row = Watch {
+                address: hit.address, kind: page.kind, previous: hit.previous, current: hit.current,
+                time: page.finished.clone(), impact: page.impacts[0],
+                history: [SamplePoint { value: hit.current, impact: page.impacts[0] }],
+                pending: marked(job.since, hit.address, page.kind),
+            }
+            job.watches.rows.push(row)
+        },
+        .Pause => job.watches.paused = !job.watches.paused,
+        .Clear(index) => {
+            if index >= job.watches.rows.len() { fail missing }
+            job.watches.rows[index].history.clear()
+            job.watches.rows[index].previous = .Missing
+            job.watches.rows[index].impact = .Clear
+        },
+        .Remove(index) => {
+            let _ = job.watches.rows.remove(index) ?? fail missing
+        },
+        .Refresh => {
+            if !job.watches.paused && !job.watches.rows.is_empty() { read_watches(mut job, library)? }
+            else { job.check(library)? }
+        },
+    }
+    job.watches.clone()
+}

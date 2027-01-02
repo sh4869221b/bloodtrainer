@@ -205,16 +205,17 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
 }
 
 priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.Definition>, data: str,
-    has_next: bool, standalone: Option<core.GameTarget>) -> bool
+    has_next: bool, move probe: Inspector) -> bool
     needs { DesktopIO, std.os.Libc } fails { gui.WindowError, OwnerError } {
     let window = gui.open()?
     defer gui.close(move window)
-    let view = Desktop { has_next, probe: Inspector { visible: standalone.is_some(), standalone: standalone.clone() } }
+    let view = Desktop { has_next, probe }
     view.previous_exit = core.has_unconfirmed_exit(data) catch { e =>
         fail OwnerError { message: "Could not read the previous session status: $e" }
     }
     defer view.session.stop(engine.gate, std.sys.Clock.now())
     defer { let _ = engine.gate.search.fetch_add(1u64, .AcqRel) }
+    if view.probe.archive_only { show_archive(mut view.probe, data) }
     if definition.is_some() { view.session.connection = .Waiting }
     loop {
         if owner_poll(mut owner)? {
@@ -228,13 +229,18 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         let now = std.sys.Clock.now()
         if event is .Some(input) {
             if input is .Resize { view.redraw = true }
-            if input is .FocusLost { clear_input(mut view); reset_pointer(mut view) }
+            if input is .FocusLost {
+                clear_input(mut view)
+                reset_pointer(mut view)
+                view.probe.saving = .None
+            }
             button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
             let exiting = input is .Close
             if input is .Key { key, pressed, shift, .. } && pressed {
-                if view.probe.visible && !view.previous_exit && !view.closing &&
-                    (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none()) {
-                    inspector_key(mut view, engine, key, shift, now)
+                if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
+                    (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
+                    view.probe.browsing || view.probe.saving.is_some() || view.probe.watching) {
+                    inspector_key(mut view, engine, key, shift, now, data)
                 } else if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
                     confirm_click(mut view)
                 } else if view.confirmation != .Idle && key == 0xff1b {
@@ -285,8 +291,20 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
     }
 }
 
-priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, gui.WindowError, OwnerError } {
-    let standalone = inspect_argument(args)?
+priv fn desktop(command: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, gui.WindowError, OwnerError } {
+    let args = command.clone()
+    let project = ""
+    if args.len() >= 2 && args[args.len() - 2] == "--project" {
+        let path = args.pop() ?? return error(false, 2, "arguments", USAGE)?
+        let _ = args.pop() ?? return error(false, 2, "arguments", USAGE)?
+        project = std.sys.Fs.resolve(path)?
+        if std.sys.Fs.stat(project)?.kind != .Dir {
+            return error(false, 2, path, "expected a project directory")?
+        }
+    }
+    let archive_only = !project.is_empty() && args.len() == 1 && args[0] == "inspect"
+    let standalone: Option<core.GameTarget> = if archive_only { .None } else { inspect_argument(args)? }
+    if archive_only { args.clear() }
     if standalone.is_none() && args.len() % 2 != 0 { return error(false, 2, "arguments", USAGE)? }
     let count = if standalone.is_some() { 0u64 } else { args.len() / 2 }
     for i in 0..count {
@@ -322,7 +340,11 @@ priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os
             let worker = fork { engine_worker(d, home, data, definition) }
             defer std.tasks.Task.join_ok(move worker)
             defer d.requests.close()
-            desktop_loop(mut owner, d, definition, data, definitions.len() > 1, standalone)?
+            let probe = Inspector {
+                visible: standalone.is_some() || archive_only, standalone: standalone.clone(),
+                project: project.clone(), archive_only,
+            }
+            desktop_loop(mut owner, d, definition, data, definitions.len() > 1, move probe)?
         }
         if !next { return 0 }
         index = (index + 1) % definitions.len()

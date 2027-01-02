@@ -11,6 +11,7 @@ pub struct SearchRequest {
 
 pub struct SearchPage {
     pub hits: Vec<ScanHit> = [],
+    pub impacts: Vec<Impact> = [],
     pub first: u64 = 0,
     pub progress: ScanProgress = ScanProgress {},
     pub started: str = "",
@@ -24,6 +25,10 @@ pub struct SearchPage {
 
 pub struct Inspection {
     pub layout: InspectLayout,
+    priv watches: WatchList = WatchList {},
+    priv since: Marks = Marks {},
+    priv during: Marks = Marks {},
+    priv completed: Marks = Marks {},
     priv scan: Scan = Scan {},
     priv result: SearchPage = SearchPage {},
     priv request: Option<SearchRequest> = .None,
@@ -40,7 +45,7 @@ pub fn Inspection.check(job: Inspection, library: Library) needs { std.sys.Fs } 
     let _ = checked_regions(job.layout, library)?
 }
 
-priv fn search_space(layout: InspectLayout, area: u64, span: Option<ScanRange>, kind: ValueType, unaligned: bool)
+pub fn search_space(layout: InspectLayout, area: u64, span: Option<ScanRange>, kind: ValueType, unaligned: bool)
     -> ScanSpace fails { InvalidNumber } {
     let space = layout.space(area, kind, unaligned)?
     if span is .Some(slice) {
@@ -66,6 +71,7 @@ pub fn Inspection.begin(mut job: Inspection, move request: SearchRequest)
     needs { std.sys.Clock } fails { InvalidNumber } {
     let space = search_space(job.layout, request.area, request.span, request.kind, request.unaligned)?
     job.scan.begin(space, request.filter, request.refine, INSPECTION_RESERVE)?
+    job.during = Marks {}
     job.start_ns = std.sys.Clock.now()
     job.started = std.time.format_rfc3339(std.sys.Clock.wall())
     job.request = .Some(request)
@@ -80,6 +86,7 @@ pub fn Inspection.page(job: Inspection, offset: u64, limit: u64) -> SearchPage {
     let result = job.result.clone()
     result.first = std.num.min(offset, job.scan.count())
     result.hits = job.scan.page(result.first, limit)
+    result.impacts = [marked(job.completed, hit.address, result.kind) for hit in result.hits]
     result
 }
 
@@ -143,7 +150,10 @@ pub fn Inspection.step(mut job: Inspection, library: Library, cancel: std.sync.A
     let area = request.area
     let kind = request.kind
     let unaligned = request.unaligned
+    let refine = request.refine
     job.scan.commit()?
+    job.completed = if refine { std.mem.replace(mut job.since, Marks {}) } else { job.during.clone() }
+    job.since = std.mem.replace(mut job.during, Marks {})
     job.result = SearchPage {
         progress: job.scan.progress(), memory: job.scan.memory(), kind, area, unaligned,
         started: job.started.clone(), finished: std.time.format_rfc3339(std.sys.Clock.wall()),

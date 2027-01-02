@@ -1,0 +1,210 @@
+namespace core
+
+@derive(Eq)
+pub struct ObservationContext {
+    pub project: str,
+    pub game_id: str,
+    pub game_name: str,
+    pub build: str,
+}
+
+/// Create a new source for each live investigation. Its persistent number is
+/// assigned only when the author explicitly saves an observation.
+pub struct ObservationSource {
+    priv context: ObservationContext,
+    priv session: Option<i64> = .None,
+}
+
+pub fn observation_source(context: ObservationContext) -> ObservationSource {
+    ObservationSource { context: context.clone() }
+}
+
+pub struct ObservationPoint {
+    pub item: str,
+    pub kind: ValueType,
+    pub time: str,
+    pub value: Observation,
+}
+
+/// Read-only observation data. There is no runtime address, process identity
+/// or memory buffer through which it could be reapplied to a new connection.
+pub struct SavedObservation {
+    pub id: i64,
+    pub source_session: i64,
+    pub context: ObservationContext,
+    pub point: ObservationPoint,
+    pub shared: bool,
+}
+
+@derive(Show)
+pub struct ObservationStoreError { pub message: str }
+
+priv const OBSERVATIONS_TABLE: str = "CREATE TABLE IF NOT EXISTS saved_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_session INTEGER CHECK(source_session > 0),
+    project TEXT NOT NULL,
+    game_id TEXT NOT NULL,
+    game_name TEXT NOT NULL,
+    build TEXT NOT NULL,
+    item TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    observation TEXT NOT NULL,
+    shared INTEGER NOT NULL DEFAULT 0 CHECK(shared IN (0, 1))
+)"
+
+priv fn required_observation_text(text: str) -> bool {
+    !text.is_empty() && !text.contains("\0")
+}
+
+priv fn validate_observation_project(project: str) fails { ObservationStoreError } {
+    if !absolute_path(project) {
+        fail ObservationStoreError { message: "観測を保存したプロジェクトの絶対パスを指定してください" }
+    }
+}
+
+priv fn observation_kind_text(kind: ValueType) -> str {
+    match kind {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .F32 => "f32",
+        .F64 => "f64",
+    }
+}
+
+priv fn observation_point_json(point: ObservationPoint) -> str fails { ObservationStoreError } {
+    if !required_observation_text(point.item) || !required_observation_text(point.time) {
+        fail ObservationStoreError { message: "観測の項目名と取得時刻を指定してください" }
+    }
+    let valid = match point.value {
+        .Ok(value) => valid_scalar(point.kind, value),
+        .Missing => true,
+        .Nonfinite(_) => point.kind.floating(),
+    }
+    if !valid { fail ObservationStoreError { message: "観測値と型が一致しません" } }
+    let value = point.value.to_json() catch { e => fail ObservationStoreError { message: e.message } }
+    value.encode()
+}
+
+/// Accept one explicitly selected observation and commit it atomically.
+/// The first row's SQLite identity also identifies this original session.
+pub fn save_observation(data_home: str, mut source: ObservationSource, point: ObservationPoint)
+    -> SavedObservation needs { std.sys.Fs } fails { ObservationStoreError } {
+    let context = source.context
+    validate_observation_project(context.project)?
+    if !required_observation_text(context.game_id) || !required_observation_text(context.game_name) ||
+        !required_observation_text(context.build) {
+        fail ObservationStoreError { message: "ゲームと実行ビルドを指定してください" }
+    }
+    let json = observation_point_json(point)?
+    let session_arg = if source.session is .Some(id) { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+    let args = [
+        session_arg,
+        bsqlite.OwnedVal.text(context.project),
+        bsqlite.OwnedVal.text(context.game_id),
+        bsqlite.OwnedVal.text(context.game_name),
+        bsqlite.OwnedVal.text(context.build),
+        bsqlite.OwnedVal.text(point.item),
+        bsqlite.OwnedVal.text(observation_kind_text(point.kind)),
+        bsqlite.OwnedVal.text(point.time),
+        bsqlite.OwnedVal.text(json),
+    ]
+    let id = try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+            // Any first writer preserves the local library's empty-table contract.
+            let _ = tx.exec(LOCAL_TABLE_SQL)?
+            let _ = tx.exec(OBSERVATIONS_TABLE)?
+            let _ = tx.exec_params("INSERT INTO saved_observations (source_session, project, game_id, game_name, build, item,
+                kind, acquired_at, observation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", args)?
+            tx.last_insert_rowid()
+        })?
+    } catch { e => fail ObservationStoreError { message: bsqlite.error_text(e) } }
+    let session = source.session ?? id
+    let saved = SavedObservation { id, source_session: session, context: context.clone(), point: point.clone(), shared: false }
+    source.session = .Some(session)
+    saved
+}
+
+priv fn observations_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'saved_observations'")?
+    !rows.rows.is_empty()
+}
+
+priv fn saved_observation(row: bsqlite.OutRow, project: str) -> Option<SavedObservation> {
+    let id = row.vals[0].as_i64()?
+    let source_session = row.vals[1].as_i64()?
+    let game_id = row.vals[2].as_str()?
+    let game_name = row.vals[3].as_str()?
+    let build = row.vals[4].as_str()?
+    let item = row.vals[5].as_str()?
+    let kind = target_kind(row.vals[6].as_str()?, "kind") ?? return .None
+    let time = row.vals[7].as_str()?
+    let json = std.json.Value.parse(row.vals[8].as_str()?) ?? return .None
+    let value = observation_from_json(kind, json) ?? return .None
+    let shared = row.vals[9].as_i64()?
+    if id <= 0 || source_session <= 0 || !(shared == 0 || shared == 1) { return .None }
+    .Some(SavedObservation {
+        id, source_session,
+        context: ObservationContext { project: project.clone(), game_id, game_name, build },
+        point: ObservationPoint { item, kind, time, value },
+        shared: shared == 1,
+    })
+}
+
+/// Browsing a project never initializes a database or writes observations.
+pub fn saved_observations(data_home: str, project: str) -> Vec<SavedObservation>
+    needs { std.sys.Fs } fails { ObservationStoreError } {
+    validate_observation_project(project)?
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => fail ObservationStoreError { message: e.kind.message() } }
+    if !exists { return [] }
+    let rows = try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        if !observations_present(mut db)? { return [] }
+        db.query_params("SELECT id, coalesce(source_session, id), game_id, game_name, build, item,
+            kind, acquired_at, observation, shared FROM saved_observations WHERE project = ? ORDER BY id",
+            [bsqlite.OwnedVal.text(project)])?
+    } catch { e => fail ObservationStoreError { message: bsqlite.error_text(e) } }
+    let saved: Vec<SavedObservation> = []
+    for row in rows.rows {
+        saved.push(saved_observation(row, project) ?? fail ObservationStoreError { message: "保存した観測の形式が正しくありません" })
+    }
+    saved
+}
+
+pub fn compare_saved(previous: SavedObservation, current: SavedObservation) -> Difference
+    fails { ObservationStoreError } {
+    if previous.source_session != current.source_session || previous.context != current.context {
+        fail ObservationStoreError { message: "同じ元セッションの観測だけを比較できます" }
+    }
+    if previous.point.kind != current.point.kind {
+        fail ObservationStoreError { message: "異なる型の観測は比較できません" }
+    }
+    difference(previous.point.value, current.point.value) catch { e => fail ObservationStoreError { message: e.message } }
+}
+
+/// Sharing is a property of the saved record, so deleting that record revokes
+/// its visibility as well as the observation. AUTOINCREMENT avoids ID reuse.
+pub fn delete_saved_observation(data_home: str, project: str, id: i64) -> bool
+    needs { std.sys.Fs } fails { ObservationStoreError } {
+    validate_observation_project(project)?
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => fail ObservationStoreError { message: e.kind.message() } }
+    if !exists { return false }
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        if !observations_present(mut db)? { return false }
+        db.exec_params("DELETE FROM saved_observations WHERE project = ? AND id = ?",
+            [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.Int(id)])? != 0
+    } catch { e => fail ObservationStoreError { message: bsqlite.error_text(e) } }
+}
