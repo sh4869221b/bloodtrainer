@@ -1,0 +1,261 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum DraftState { Applied, ExternalChanges, Pending }
+
+pub struct DraftRevision {
+    pub project_id: i64,
+    pub project: str,
+    pub revision: i64,
+    pub files: Vec<DraftFile>,
+    pub state: DraftState,
+    pub message: str = "",
+}
+
+priv const DRAFT_TABLES: str = "CREATE TABLE IF NOT EXISTS draft_projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL,
+    pending INTEGER NOT NULL CHECK(pending IN (0,1))
+); CREATE TABLE IF NOT EXISTS draft_revisions (
+    project_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    files TEXT NOT NULL,
+    PRIMARY KEY(project_id,revision)
+)"
+
+priv fn draft_database_present(data_home: str) -> bool needs { std.sys.Fs } fails { DraftError } {
+    std.sys.Fs.exists(database_path(data_home)) catch { e => fail draft_io(e) }
+}
+
+priv fn drafts_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='draft_projects'")?
+    !rows.rows.is_empty()
+}
+
+priv fn draft_row(row: bsqlite.OutRow) -> DraftRevision fails { DraftError } {
+    let invalid = DraftError { message: "確定した下書きの保存内容を読み込めません" }
+    let project_id = row.vals[0].as_i64() ?? fail invalid
+    let project = row.vals[1].as_str() ?? fail invalid
+    let revision = row.vals[2].as_i64() ?? fail invalid
+    let pending = row.vals[3].as_i64() ?? fail invalid
+    let text = row.vals[4].as_str() ?? fail invalid
+    let files = std.json.decode<Vec<DraftFile>>(text) catch { _ => fail invalid }
+    validate_draft_files(files)?
+    if project_id <= 0 || revision <= 0 || !(pending == 0 || pending == 1) { fail invalid }
+    DraftRevision { project_id, project, revision, files, state: if pending == 1 { .Pending } else { .Applied } }
+}
+
+priv fn draft_at(mut db: bsqlite.Database, project: str)
+    -> Option<DraftRevision> needs { std.sys.Fs } fails { bsqlite.Error, DraftError } {
+    if !drafts_present(mut db)? { return .None }
+    let rows = db.query_params("SELECT p.id,p.project,p.revision,p.pending,r.files FROM draft_projects p
+        JOIN draft_revisions r ON r.project_id=p.id AND r.revision=p.revision WHERE p.project=?",
+        [bsqlite.OwnedVal.text(project)])?
+    if rows.rows.is_empty() { return .None }
+    .Some(draft_row(rows.rows[0])?)
+}
+
+priv fn require_draft_base(mut db: bsqlite.Database, base: DraftRevision)
+    -> DraftRevision needs { std.sys.Fs } fails { bsqlite.Error, DraftError } {
+    let latest = draft_at(mut db, base.project)? ?? fail DraftError { message: "プロジェクトの登録が見つかりません" }
+    if latest.project_id != base.project_id || latest.revision != base.revision {
+        fail DraftError { message: "確定リビジョンが変わりました。再読込してください" }
+    }
+    latest
+}
+
+priv fn set_draft_pending(mut db: bsqlite.Database, project_id: i64, pending: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE draft_projects SET pending=? WHERE id=?",
+        [bsqlite.OwnedVal.bool(pending), bsqlite.OwnedVal.Int(project_id)])?
+}
+
+/// A revision is immutable. The head update and complete file contents share
+/// the same transaction, leaving previous test results attached to their version.
+priv fn commit_draft_revision(mut db: bsqlite.Database, latest: DraftRevision, files: [DraftFile], pending: bool)
+    -> DraftRevision needs { std.sys.Fs } fails { bsqlite.Error, DraftError } {
+    if latest.revision == std.i64.MAX { fail DraftError { message: "リビジョン番号の上限に達しました" } }
+    let revision = latest.revision + 1
+    let snapshot = [file.clone() for file in files]
+    let _ = db.exec_params("INSERT INTO draft_revisions VALUES (?,?,?)",
+        [bsqlite.OwnedVal.Int(latest.project_id), bsqlite.OwnedVal.Int(revision),
+         bsqlite.OwnedVal.text(std.json.encode(snapshot))])?
+    let _ = db.exec_params("UPDATE draft_projects SET revision=?, pending=? WHERE id=?",
+        [bsqlite.OwnedVal.Int(revision), bsqlite.OwnedVal.bool(pending), bsqlite.OwnedVal.Int(latest.project_id)])?
+    DraftRevision { project_id: latest.project_id, project: latest.project.clone(), revision,
+        files: snapshot, state: if pending { .Pending } else { .Applied } }
+}
+
+priv fn inspect_draft(move revision: DraftRevision) -> DraftRevision needs { std.sys.Fs } {
+    if revision.state == .Pending {
+        revision.message = "保存済み・ファイル未反映。差分を確認して復旧してください"
+        return revision
+    }
+    confirm_draft_files(revision.project, revision.files) catch { e => {
+        revision.state = .ExternalChanges
+        revision.message = e.message
+    }
+    }
+    revision
+}
+
+pub fn current_draft(data_home: str, project: str) -> Option<DraftRevision>
+    needs { std.sys.Fs } fails { DraftError } {
+    let path = canonical_draft_path(project)?
+    if !draft_database_present(data_home)? { return .None }
+    let saved = try {
+        let db = bsqlite.Database.open(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        draft_at(mut db, path)?
+    } catch {
+        DraftError { message } => fail DraftError { message },
+        e => fail DraftError { message: bsqlite.error_text(e) },
+    }
+    if saved is .Some(revision) { .Some(inspect_draft(move revision)) } else { .None }
+}
+
+/// Initial registration commits the confirmed disk files, including incomplete
+/// text. It does not write working files or create an unapproved new project.
+pub fn register_draft(data_home: str, project: str, approved: [DraftFile]) -> DraftRevision
+    needs { std.sys.Fs } fails { DraftError } {
+    require_draft_project(project)?
+    let path = canonical_draft_path(project)?
+    validate_draft_files(approved)?
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRevision {
+            confirm_draft_files(path, approved)?
+            let _ = tx.exec(LOCAL_TABLE_SQL)?
+            let _ = tx.exec(DRAFT_TABLES)?
+            if draft_at(mut tx, path)?.is_some() { fail DraftError { message: "プロジェクトは登録済みです" } }
+            let _ = tx.exec_params("INSERT INTO draft_projects (project,revision,pending) VALUES (?,1,0)",
+                [bsqlite.OwnedVal.text(path)])?
+            let project_id = tx.last_insert_rowid()
+            let files = [file.clone() for file in approved]
+            let _ = tx.exec_params("INSERT INTO draft_revisions VALUES (?,1,?)",
+                [bsqlite.OwnedVal.Int(project_id), bsqlite.OwnedVal.text(std.json.encode(files))])?
+            confirm_draft_files(path, approved)?
+            DraftRevision { project_id, project: path.clone(), revision: 1, files, state: .Applied }
+        })?
+    } catch {
+        DraftError { message } => fail DraftError { message },
+        e => fail DraftError { message: bsqlite.error_text(e) },
+    }
+}
+
+/// The revision is already durable. Hold the database's write lock throughout
+/// projection so another GUI/CLI/MCP request cannot replace it during recovery.
+/// A crash or projection failure leaves the previously committed pending state.
+priv fn reflect_draft(data_home: str, committed: DraftRevision, before: [DraftFile])
+    -> DraftRevision needs { std.sys.Fs } {
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRevision {
+            let latest = require_draft_base(mut tx, committed)?
+            if latest.state != .Pending { fail DraftError { message: "別の操作が復旧を完了しました。再読込してください" } }
+            write_draft_files(latest.project, before, latest.files)?
+            set_draft_pending(mut tx, latest.project_id, false)?
+            latest.state = .Applied
+            latest
+        })?
+    } catch {
+        DraftError { message } => {
+            let failed = committed.clone()
+            failed.message = message
+            failed
+        },
+        e => {
+            let failed = committed.clone()
+            failed.message = bsqlite.error_text(e)
+            failed
+        },
+    }
+}
+
+priv struct DraftCommit { before: Vec<DraftFile>, saved: DraftRevision }
+
+pub fn save_draft(data_home: str, base: DraftRevision, proposal: [DraftFile]) -> DraftRevision
+    needs { std.sys.Fs } fails { DraftError } {
+    validate_draft_files(proposal)?
+    let committed = try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftCommit {
+            let latest = require_draft_base(mut tx, base)?
+            if latest.state == .Pending { fail DraftError { message: "ファイル未反映の確定版を復旧してください" } }
+            confirm_draft_files(latest.project, latest.files)?
+            let saved = if same_draft_files(latest.files, proposal) { latest.clone() }
+                else { commit_draft_revision(mut tx, latest, proposal, true)? }
+            DraftCommit { before: latest.files.clone(), saved }
+        })?
+    } catch {
+        DraftError { message } => fail DraftError { message },
+        e => fail DraftError { message: bsqlite.error_text(e) },
+    }
+    if committed.saved.state == .Applied { committed.saved.clone() }
+    else { reflect_draft(data_home, committed.saved, committed.before) }
+}
+
+/// Recover the worktree only after the caller confirms the current external
+/// file contents. The saved revision and its existing results are retained.
+pub fn restore_draft(data_home: str, base: DraftRevision, approved: [DraftFile]) -> DraftRevision
+    needs { std.sys.Fs } fails { DraftError } {
+    validate_draft_files(approved)?
+    let committed = try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRevision {
+            let latest = require_draft_base(mut tx, base)?
+            confirm_draft_files(latest.project, approved)?
+            let pending = !same_draft_files(latest.files, approved)
+            set_draft_pending(mut tx, latest.project_id, pending)?
+            latest.state = if pending { .Pending } else { .Applied }
+            latest
+        })?
+    } catch {
+        DraftError { message } => fail DraftError { message },
+        e => fail DraftError { message: bsqlite.error_text(e) },
+    }
+    if committed.state == .Applied { committed.clone() }
+    else { reflect_draft(data_home, committed, approved) }
+}
+
+/// Re-associate matching content or adopt the author's confirmed external edits.
+pub fn relocate_draft(data_home: str, base: DraftRevision, destination: str, approved: [DraftFile])
+    -> DraftRevision needs { std.sys.Fs } fails { DraftError } {
+    require_draft_project(destination)?
+    let path = canonical_draft_path(destination)?
+    validate_draft_files(approved)?
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> DraftRevision {
+            let latest = require_draft_base(mut tx, base)?
+            confirm_draft_files(path, approved)?
+            if path != latest.project {
+                if draft_at(mut tx, path)?.is_some() { fail DraftError { message: "移転先のプロジェクトは登録済みです" } }
+                let _ = tx.exec_params("UPDATE draft_projects SET project=? WHERE id=?",
+                    [bsqlite.OwnedVal.text(path), bsqlite.OwnedVal.Int(latest.project_id)])?
+                latest.project = path.clone()
+            }
+            let saved = if same_draft_files(latest.files, approved) {
+                set_draft_pending(mut tx, latest.project_id, false)?
+                latest.state = .Applied
+                latest
+            } else { commit_draft_revision(mut tx, latest, approved, false)? }
+            confirm_draft_files(path, approved)?
+            saved
+        })?
+    } catch {
+        DraftError { message } => fail DraftError { message },
+        e => fail DraftError { message: bsqlite.error_text(e) },
+    }
+}
+
+pub fn import_draft(data_home: str, base: DraftRevision, approved: [DraftFile]) -> DraftRevision
+    needs { std.sys.Fs } fails { DraftError } {
+    relocate_draft(data_home, base, base.project, approved)?
+}
