@@ -7,7 +7,7 @@ pub enum Connection { NotRunning, Waiting, ReadOnly, Unverified, Writable, Unava
 pub enum Stopping { Ready, Draining, Unconfirmed }
 
 @derive(Copy, Eq, Show)
-pub enum WorkKind { Manual, Freeze, Observe, Search }
+pub enum WorkKind { Manual, Freeze, Observe, Search, Trial }
 
 @derive(Copy, Eq, Show)
 pub enum Admission { Accepted, Busy, Stopped, Disabled }
@@ -101,7 +101,7 @@ pub fn Session.attach(mut s: Session, move selection: Selection, features: [Feat
 priv fn changes(kind: WorkKind) -> bool { kind is .Manual | .Freeze }
 
 priv fn priority(kind: WorkKind) -> u8 {
-    match kind { .Manual => 0, .Freeze => 1, .Observe => 2, .Search => 3 }
+    match kind { .Manual | .Trial => 0, .Freeze => 1, .Observe => 2, .Search => 3 }
 }
 
 priv fn collides(work: Work, item: u64, kind: WorkKind) -> bool {
@@ -109,10 +109,23 @@ priv fn collides(work: Work, item: u64, kind: WorkKind) -> bool {
 }
 
 pub fn Session.submit(mut s: Session, item: u64, kind: WorkKind) -> Admission {
+    if kind == .Trial { return .Disabled }
     if s.review.phase != .Idle && (kind == .Manual || kind == .Search || (kind == .Freeze && !(s.review.destination is .Item(_)))) {
         return .Stopped
     }
     queue_work(mut s, item, kind)
+}
+
+/// Only the definition-free Inspector can claim this worker. A trial never
+/// shares a definition's permissions, pending queue or active holds.
+pub fn Session.begin_trial(mut s: Session, gate: TransferGate, item: u64, now: u64) -> Option<Work> {
+    if s.selected.is_some() || s.consent.is_some() || s.active.is_some() || s.stopping != .Ready ||
+        s.review.phase != .Idle || !s.pending.is_empty() { return .None }
+    let work = Work { id: s.next, item, kind: .Trial, started: now }
+    s.next += 1
+    gate.allowed.store(work.id, .Release)
+    s.active = .Some(work.clone())
+    .Some(work)
 }
 
 priv fn queue_work(mut s: Session, item: u64, kind: WorkKind) -> Admission {

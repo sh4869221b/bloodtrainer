@@ -64,6 +64,7 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
     if before != view.session.stopping { view.redraw = true }
     if engine.replies.try_recv() is .Ok(reply) {
         match reply {
+            .Trial { id, reply } => trial_done(mut view, engine.gate, id, move reply, now),
             .Inspected { result, ticket } => inspected(mut view, engine.gate, move result, ticket, now),
             .Detected(report) => if definition is .Some(def) { receive(mut view, engine.gate, def, move report, now) },
             .Changed(report) => {
@@ -233,6 +234,11 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 clear_input(mut view)
                 reset_pointer(mut view)
                 view.probe.saving = .None
+                if view.probe.trial.is_some() {
+                    view.probe.trial = .None
+                    view.probe.message = "フォーカス移動のため確認を取り消しました"
+                    view.redraw = true
+                }
             }
             button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
             let exiting = input is .Close
@@ -285,6 +291,9 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
+            if view.probe.visible && !view.previous_exit && view.session.stopping == .Ready {
+                trial_drawn(mut view.probe)
+            }
             if view.confirmation == .Pending { view.pointer.confirmation_drawn() }
             view.redraw = false
         }

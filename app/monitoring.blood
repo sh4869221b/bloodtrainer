@@ -23,6 +23,10 @@ priv fn watch_key(mut ui: Inspector, key: u32) {
     if key == 0xff54 && ui.watch_cursor + 1 < count { ui.watch_cursor += 1 }
     let index = ui.watch_cursor
     ui.message = ""
+    if key == 'j' || key == 't' || key == 'r' {
+        choose_trial(mut ui, key) catch { e => ui.message = e.message }
+        return
+    }
     if key == 'p' { ui.next = .Some(.Monitor(.Pause)) }
     if key == 'h' { ui.next = .Some(.Monitor(.Clear(index))) }
     if key == 0xffff { ui.next = .Some(.Monitor(.Remove(index))) }

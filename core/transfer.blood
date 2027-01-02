@@ -46,6 +46,22 @@ priv fn transfer_effect(count: u64, width: u64) -> Option<Effect> {
     .Some(.Partial)
 }
 
+priv fn transfer_once(fd: std.os.Fd, gate: TransferGate, work: Work, address: u64, requested: Scalar)
+    -> Option<ChangeResult> needs { std.sys.Clock, std.os.Libc } {
+    let bytes = requested.encode_le()
+    if !gate.claim(work, std.sys.Clock.now()) {
+        return .Some(ChangeResult { effect: .Cancelled, requested })
+    }
+    // ReadWriteNoFollow did not open with O_APPEND. Fs.write_at completes
+    // short writes, which would start another transfer on a changing game.
+    let count = fd.pwrite_non_append(bytes, address) catch { e => {
+        let refused = e.code == std.os.EPERM || e.code == std.os.EACCES
+        return .Some(ChangeResult { effect: if refused { .Denied } else { .Unknown }, requested, reason: e.message() })
+    } }
+    let effect = transfer_effect(count, bytes.len())?
+    .Some(ChangeResult { effect, requested })
+}
+
 /// Only an admitted GUI operation for the selected game can reach this worker.
 /// A partial transfer is final: never issue a second write for the remaining bytes.
 pub fn execute_change(library: Library, def: Definition, op: Operation, gate: TransferGate)
@@ -81,19 +97,10 @@ pub fn execute_change(library: Library, def: Definition, op: Operation, gate: Tr
     if op.capture && feature.restore is .Some(bounds) && bounds.contains(op.order.from) && !bounds.contains(prior) {
         return observed_move(op, .RestoreWarning, move frame)
     }
-    let bytes = op.order.target.encode_le()
-    if !gate.claim(op.work, std.sys.Clock.now()) { return report(op, .Cancelled) }
-    // ReadWriteNoFollow did not open with O_APPEND. The higher-level
-    // Fs.write_at completes short writes, which is unsafe for a changing game.
-    let count = fd.pwrite_non_append(bytes, op.reference.site.address) catch { e => {
-        if !same_game(game) { return failed_move(op, ended(), true) }
-        let refused = e.code == std.os.EPERM || e.code == std.os.EACCES
-        let reply = report(op, if refused { .Denied } else { .Unknown })
-        reply.result.reason = e.message()
-        return reply
-    } }
-    let incomplete = transfer_effect(count, bytes.len())
-    if incomplete is .Some(effect) { return report(op, effect) }
+    if transfer_once(fd, gate, op.work, op.reference.site.address, op.order.target) is .Some(result) {
+        if result.effect != .Cancelled && !same_game(game) { return failed_move(op, ended(), true) }
+        return TransferReport { work: op.work.clone(), result }
+    }
     let after = snapshot(fd, game, build, def.features) catch { e => return failed_move(op, move e, true) }
     let effect = after_change(op.order, old, after.rows[item])
     let reply = observed_move(op, effect, move after)

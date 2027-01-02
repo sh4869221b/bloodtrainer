@@ -1,0 +1,220 @@
+namespace core
+
+priv fn trial_inspection() -> Inspection {
+    let map = memory_layout()
+    let image = data_area(map.regions[1], 0x1010, 0x1040, true, true)
+    let linked = data_area(map.regions[2], 0x2000, 0x2010, false, true)
+    linked.link = .Some((0x1018, 0x2004))
+    let read_only = data_area(map.regions[3], 0x2020, 0x2030, true, false)
+    let target = InspectTarget {
+        game: sample_selection("4").game,
+        fields: BuildFields { executable: "Game.exe", local_id: .Some("game"), builds: [] },
+        name: "Game", build: .Some("1"),
+    }
+    let job = inspection(InspectLayout { target, base: 0x1000, areas: [image, linked, read_only] })
+    job.watches.rows = [
+        Watch { address: 0x2004, kind: .I32, current: .Ok(Scalar { kind: .I32, bits: 1000 }) },
+        Watch { address: 0x1010, kind: .U32, current: .Ok(Scalar { kind: .U32, bits: 7 }) },
+    ]
+    job
+}
+
+priv fn cash_trial() -> TrialChoice {
+    TrialChoice {
+        index: 0, address: 0x2004, kind: .I32,
+        observed: Scalar { kind: .I32, bits: 1000 },
+        requested: Scalar { kind: .I32, bits: 900 },
+        bounds: Limits { min: Scalar { kind: .I32, bits: 0 }, max: Scalar { kind: .I32, bits: 5000 } },
+        allow_restore: true, identity: .Some(1), identity_address: .Some(0x1010),
+        expected_identity: .Some(Scalar { kind: .U32, bits: 7 }),
+    }
+}
+
+test "Inspector trial rejects an unchecked build, a stale confirmation and unusable write or identity ranges" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+        let job = trial_inspection()
+        let choice = cash_trial()
+        assert validated_trial(job, choice)?.range.start == 0x2000
+        let s = session()
+        let gate = transfer_gate()
+        let .Some(work) = s.begin_trial(gate, choice.index, 0) else { assert false; return }
+        job.layout.target.build = .None
+        let invalid = try {
+            let _ = job.trial(Library {}, choice, gate, work)?
+            false
+        } catch { InvalidNumber { .. } => true, _ => ? }
+        assert invalid
+        job.layout.target.build = .Some("1")
+        job.watches.rows[0].current = .Ok(integer_value(.I32, "950")?)
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[0].current = .Ok(choice.observed)
+        job.watches.rows[0].address = 0x2008
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[0].address = choice.address
+        assert (try validated_trial(job, TrialChoice { identity: .None, identity_address: .None,
+            expected_identity: .None, ..choice })) is .Err(_)
+        job.watches.rows[1].current = .Missing
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[1].current = .Ok(integer_value(.U32, "8")?)
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[1].current = .Ok(integer_value(.U32, "7")?)
+        job.watches.rows[1].address = 0x1014
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[1].address = choice.address + 1
+        assert (try validated_trial(job, choice)) is .Err(_)
+        job.watches.rows[1].address = 0x1010
+        let narrow = Limits { min: integer_value(.I32, "0")?, max: integer_value(.I32, "900")? }
+        assert (try validated_trial(job, TrialChoice { bounds: narrow, ..choice })) is .Err(_)
+        job.watches.rows[0].address = 0x2024
+        let read_only = TrialChoice { address: 0x2024, ..choice }
+        assert (try validated_trial(job, read_only)) is .Err(_)
+        job.watches.rows[0].address = 0x1018
+        let pointer = TrialChoice { address: 0x1018, ..choice }
+        assert (try validated_trial(job, pointer)) is .Err(_)
+        job.watches.rows[0].address = choice.address
+        // The validated choice still cannot reach a write when its game has exited.
+        let ended = try {
+            let _ = job.trial(Library {}, choice, gate, work)?
+            false
+        } catch { GameError { ended, .. } => ended, _ => ? }
+        assert ended
+        assert gate.claim(work, 1)
+    }
+}
+
+test "a trial reads the actual value and discards an identity or data allocation that changed after confirmation" {
+    provide { std.sys.MemFs } {
+        let job = trial_inspection()
+        let choice = cash_trial()
+        let area = validated_trial(job, choice)?
+        let map = memory_layout()
+        proc_stat("/proc/self", 1, 20)?
+        proc_stat("/proc/51", 1, 4)?
+        std.sys.Fs.symlink("/tools/Proton/files/bin/wine64", "/proc/51/exe")?
+        let bytes = std.bytes.Bytes.zeroed(0x2030)
+        bytes.put_u32_le(0x1010, 7)
+        bytes.put_u64_le(0x1018, 0x2004)
+        bytes.put_u32_le(0x2004, 1000)
+        std.sys.Fs.write("/mem", std.bytes.Bytes.into_vec(move bytes))?
+        let fd = std.sys.Fs.open("/mem", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert trial_value(job, choice, area, map.regions, fd) == .Ok(choice.observed)
+        let _ = std.sys.Fs.write_at(fd, 0x2004, integer_value(.I32, "950")?.encode_le())?
+        assert trial_value(job, choice, area, map.regions, fd) == .Ok(integer_value(.I32, "950")?)
+        let _ = std.sys.Fs.write_at(fd, 0x1010, integer_value(.U32, "8")?.encode_le())?
+        assert trial_value(job, choice, area, map.regions, fd) == .Missing
+        let _ = std.sys.Fs.write_at(fd, 0x1010, integer_value(.U32, "7")?.encode_le())?
+        let _ = std.sys.Fs.write_at(fd, 0x1018, integer_value(.U64, "8200")?.encode_le())?
+        assert trial_value(job, choice, area, map.regions, fd) == .Missing
+    }
+}
+
+test "single trial edits keep only their first permissible origin and identity loss permanently invalidates it" {
+    let job = trial_inspection()
+    let first = cash_trial()
+    // A full transfer can fail to remain at its requested value.
+    let result = ChangeResult { effect: .Mismatch, requested: first.requested, observed: .Ok(integer_value(.I32, "850")?) }
+    remember_trial(mut job, first, result)
+    append_sample(mut job.watches.rows[0], result.observed, "after first")
+    assert job.watches.rows[0].impact == .Changed
+    let original = job.watches.restore_choice(0)?
+    assert original.requested == first.observed && original.restoring
+    assert validated_trial(job, original)?.range.start == 0x2000
+
+    let second = TrialChoice { observed: integer_value(.I32, "850")?,
+        requested: integer_value(.I32, "750")?, ..first }
+    assert validated_trial(job, second)?.range.start == 0x2000
+    let applied = ChangeResult { effect: .Applied, requested: second.requested, observed: .Ok(second.requested) }
+    remember_trial(mut job, second, applied)
+    append_sample(mut job.watches.rows[0], applied.observed, "after second")
+    let restore = job.watches.restore_choice(0)?
+    assert restore.requested == first.observed
+    assert (try validated_trial(job, TrialChoice { requested: second.observed, ..restore })) is .Err(_)
+    let id = TrialChoice {
+        index: 1, address: 0x1010, kind: .U32,
+        observed: integer_value(.U32, "7")?, requested: integer_value(.U32, "8")?,
+        bounds: Limits { min: integer_value(.U32, "0")?, max: integer_value(.U32, "20")? },
+        allow_restore: false,
+    }
+    assert (try validated_trial(job, id)) is .Err(_)
+    let alias = TrialChoice { index: 2, address: first.address + 1, kind: .U8,
+        observed: integer_value(.U8, "2")?, requested: integer_value(.U8, "5")?,
+        bounds: Limits { min: integer_value(.U8, "0")?, max: integer_value(.U8, "10")? },
+        allow_restore: false,
+    }
+    job.watches.rows.push(Watch { address: alias.address, kind: alias.kind, current: .Ok(alias.observed) })
+    assert (try validated_trial(job, alias)) is .Err(_)
+    remember_trial(mut job, restore,
+        ChangeResult { effect: .Applied, requested: restore.requested, observed: .Ok(restore.requested) })
+    assert (try job.watches.restore_choice(0)) is .Err(_)
+
+    job.watches.rows[0].current = .Ok(first.observed)
+    remember_trial(mut job, first, ChangeResult { effect: .Applied, requested: first.requested, observed: .Ok(first.requested) })
+    append_sample(mut job.watches.rows[0], .Ok(first.requested), "new edit")
+    let before_loss = job.watches.restore_choice(0)?
+    job.watches.rows[1].current = .Missing
+    expire_origins(mut job.watches)
+    job.watches.rows[1].current = .Ok(integer_value(.U32, "7")?)
+    assert (try job.watches.restore_choice(0)) is .Err(_)
+    assert (try validated_trial(job, before_loss)) is .Err(_)
+
+    job.watches.rows[0].current = .Ok(first.observed)
+    let no_restore = TrialChoice {
+        allow_restore: false, identity: .None, identity_address: .None, expected_identity: .None, ..first,
+    }
+    remember_trial(mut job, no_restore,
+        ChangeResult { effect: .Applied, requested: first.requested, observed: .Ok(first.requested) })
+    append_sample(mut job.watches.rows[0], .Ok(first.requested), "without restore")
+    let next_with_restore = TrialChoice { observed: first.requested, requested: first.observed, ..first }
+    assert (try validated_trial(job, next_with_restore)) is .Err(_)
+
+    for effect in [Effect.Partial, .Unknown, .Replaced, .Denied] {
+        let another = trial_inspection()
+        remember_trial(mut another, first,
+            ChangeResult { effect: .Applied, requested: first.requested, observed: .Ok(first.requested) })
+        append_sample(mut another.watches.rows[0], .Ok(first.requested), "confirmed transfer")
+        assert another.watches.rows[0].origin.is_some()
+        remember_trial(mut another, next_with_restore, ChangeResult { effect, requested: next_with_restore.requested })
+        assert another.watches.rows[0].origin.is_none()
+        assert (try another.watches.restore_choice(0)) is .Err(_)
+        if effect is .Partial | .Unknown {
+            assert another.watches.rows[0].pending == .Uncertain
+        }
+    }
+}
+
+test "an Inspector trial has one transfer permit, conflicts with a definition and is cancelled by all-stop" {
+    // Use a local test file for the real transfer primitive, without touching
+    // any game process. The first write comes from a single Session admission.
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-trial-gate")?
+        defer std.r#test.TempDir.close(move temp)?
+        let file = temp.join("value")?
+        let start = integer_value(.I32, "1000")?
+        let requested = integer_value(.I32, "900")?
+        std.sys.Fs.write(file, start.encode_le())?
+        let fd = std.sys.Fs.open(file, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let s = session()
+        let gate = transfer_gate()
+        let .Some(work) = s.begin_trial(gate, 0, std.sys.Clock.now()) else { assert false; return }
+        assert s.submit(0, .Trial) == .Disabled
+        assert s.begin_trial(gate, 1, std.sys.Clock.now()).is_none()
+        assert !s.attach(sample_selection("4"), [example_item("cash", .I32)])
+        assert transfer_once(fd, gate, work, 0, requested).is_none()
+        assert read_value(fd, 0, .I32) == .Ok(requested)
+        let second = integer_value(.I32, "800")?
+        assert transfer_once(fd, gate, work, 0, second) is .Some(failed) && failed.effect == .Cancelled
+        assert read_value(fd, 0, .I32) == .Ok(requested)
+        assert s.complete(gate, work.id, std.sys.Clock.now()) == .Current
+
+        let .Some(next) = s.begin_trial(gate, 0, std.sys.Clock.now()) else { assert false; return }
+        s.stop(gate, std.sys.Clock.now())
+        assert transfer_once(fd, gate, next, 0, second) is .Some(failed) && failed.effect == .Cancelled
+        assert read_value(fd, 0, .I32) == .Ok(requested)
+        assert s.begin_trial(gate, 0, std.sys.Clock.now()).is_none()
+        assert s.complete(gate, next.id, std.sys.Clock.now()) == .Cancelled
+        assert s.attach(sample_selection("5"), [example_item("cash", .I32)])
+        assert s.begin_trial(gate, 0, std.sys.Clock.now()).is_none()
+    }
+}

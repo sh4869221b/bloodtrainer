@@ -129,7 +129,7 @@ priv fn paint_watch_graph(c: gui.Canvas, watch: core.Watch, x: f64, y: f64, widt
     }
 }
 
-priv fn paint_watches(c: gui.Canvas, watches: core.WatchList, cursor: u64, message: str, width: f64, height: f64)
+priv fn paint_watches(c: gui.Canvas, watches: core.WatchList, cursor: u64, identity: Option<u64>, message: str, width: f64, height: f64)
     needs { gui.Native } fails { gui.WindowError } {
     c.text(30.0, 153.0, "監視一覧", 20.0, 0.95, 0.97, 0.99)?
     let status = if watches.paused { "一時停止中" } else { "監視中" }
@@ -165,7 +165,8 @@ priv fn paint_watches(c: gui.Canvas, watches: core.WatchList, cursor: u64, messa
             watch_cell(c, columns[4], y + 20.0, widths[4], delta_text(watch.previous, watch.current))?
             let time = if watch.time.is_empty() { "未取得" } else { watch.time.clone() }
             watch_cell(c, left, y + 37.0, row_width * 0.60 - 8.0, "取得  $time", 11.0)?
-            let suffix = if watch.expired { "   失効" } else { "" }
+            let suffix = if watch.expired { "   失効" } else if identity == .Some(i) { "   識別用" }
+                else if watch.origin.is_some() { "   復元元あり" } else { "" }
             watch_cell(c, left + row_width * 0.60, y + 37.0, row_width * 0.40,
                 "${impact_text(watch.impact)}$suffix", 11.0)?
             c.fill(28.0, y + 46.0, width - 56.0, 1.0, 0.18, 0.21, 0.25)
@@ -181,7 +182,7 @@ priv fn paint_watches(c: gui.Canvas, watches: core.WatchList, cursor: u64, messa
     watch_cell(c, 30.0, height - 25.0, width - 60.0,
         "↑ ↓  項目選択    W  検索へ    P  停止・再開    H  履歴消去    Delete  監視解除", 12.0)?
     watch_cell(c, 30.0, height - 8.0, width - 60.0,
-        "S  保存    F6  保存一覧", 12.0)?
+        "S  保存    F6  保存一覧    J  識別用に指定・解除    T  一件を試験変更    R  復元", 12.0)?
 }
 
 test "watch graph normalizes extreme finite values and nearby large integers safely" {

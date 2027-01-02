@@ -1,0 +1,244 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum TrialField { Value, Min, Max, Restore }
+
+@derive(Copy)
+priv struct TrialIdentity {
+    index: u64,
+    address: u64,
+    value: core.Scalar,
+}
+
+priv struct TrialForm {
+    index: u64,
+    address: u64,
+    kind: core.ValueType,
+    observed: core.Scalar,
+    identity: Option<TrialIdentity> = .None,
+    value: str = "",
+    min: str = "",
+    max: str = "",
+    allow_restore: bool = false,
+    focus: TrialField = .Value,
+    caret: u64 = 0,
+    confirmation: Option<core.TrialChoice> = .None,
+    confirmation_drawn: bool = false,
+    submitted: bool = false,
+}
+
+priv fn trial_form(list: core.WatchList, index: u64, identity: Option<u64>)
+    -> TrialForm fails { core.InvalidNumber } {
+    if index >= list.rows.len() {
+        fail core.InvalidNumber { message: "試験変更する監視項目を選択してください" }
+    }
+    let watch = list.rows[index]
+    let observed = if !watch.expired && watch.current is .Ok(value) { value }
+        else { fail core.InvalidNumber { message: "現在値を取得できる監視項目を選択してください" } }
+    let source: Option<TrialIdentity> = if identity is .Some(i) {
+        if i >= list.rows.len() || i == index {
+            fail core.InvalidNumber { message: "独立した識別用整数の監視項目を選択してください" }
+        }
+        let candidate = list.rows[i]
+        let overlaps = if candidate.address <= watch.address {
+            watch.address - candidate.address < candidate.kind.width()
+        } else { candidate.address - watch.address < watch.kind.width() }
+        if overlaps || candidate.expired || candidate.kind.floating() {
+            fail core.InvalidNumber { message: "有効な独立した識別用整数を確認できません" }
+        }
+        let .Ok(value) = candidate.current else {
+            fail core.InvalidNumber { message: "識別用整数の現在値を取得できません" }
+        }
+        .Some(TrialIdentity { index: i, address: candidate.address, value })
+    } else { .None }
+    TrialForm { index, address: watch.address, kind: watch.kind, observed, identity: source }
+}
+
+priv fn trial_choice(form: TrialForm) -> core.TrialChoice fails { core.InvalidNumber } {
+    let requested = core.scan_number(form.kind, form.value)?
+    let min = core.scan_number(form.kind, form.min)?
+    let max = core.scan_number(form.kind, form.max)?
+    let bounds = core.Limits { min, max }
+    if !bounds.contains(min) {
+        fail core.InvalidNumber { message: "許可範囲の下限が上限を超えています" }
+    }
+    if !bounds.contains(requested) {
+        fail core.InvalidNumber { message: "試験値が指定した許可範囲を超えています" }
+    }
+    if form.allow_restore {
+        if form.identity.is_none() {
+            fail core.InvalidNumber { message: "復元には有効な識別用整数が必要です" }
+        }
+        if !bounds.contains(form.observed) {
+            fail core.InvalidNumber { message: "元の値が範囲外です。復元を許可するには範囲を確認してください" }
+        }
+    }
+    core.TrialChoice {
+        index: form.index, address: form.address, kind: form.kind, observed: form.observed,
+        requested, bounds, allow_restore: form.allow_restore,
+        identity: if form.identity is .Some(source) { .Some(source.index) } else { .None },
+        identity_address: if form.identity is .Some(source) { .Some(source.address) } else { .None },
+        expected_identity: if form.identity is .Some(source) { .Some(source.value) } else { .None },
+    }
+}
+
+priv fn trial_text(form: TrialForm) -> str {
+    match form.focus {
+        .Value => form.value.clone(),
+        .Min => form.min.clone(),
+        .Max => form.max.clone(),
+        .Restore => "",
+    }
+}
+
+priv fn trial_focus(mut form: TrialForm, forward: bool) {
+    let fields: Vec<TrialField> = if form.identity.is_some() { [.Value, .Min, .Max, .Restore] }
+        else { [.Value, .Min, .Max] }
+    form.focus = fields[search_index(fields, form.focus, forward)]
+    form.caret = trial_text(form).len()
+}
+
+priv fn set_trial_restore(mut form: TrialForm, enabled: bool) fails { core.InvalidNumber } {
+    if enabled && form.identity.is_none() {
+        fail core.InvalidNumber { message: "復元には監視一覧で指定した識別用整数が必要です" }
+    }
+    form.allow_restore = enabled
+}
+
+priv fn trial_input(mut form: TrialForm, key: u32, shift: bool) -> Option<core.TrialChoice>
+    fails { core.InvalidNumber } {
+    if form.submitted { return .None }
+    if form.confirmation.is_some() {
+        if (key == 'y' || key == 'Y') && form.confirmation_drawn {
+            // The confirmed choice is consumed exactly once. Holding Enter
+            // or Y cannot emit a second trial request.
+            form.submitted = true
+            return std.mem.replace(mut form.confirmation, .None)
+        }
+        return .None
+    }
+    if key == 0xff0d || key == 0xff8d {
+        form.confirmation = .Some(trial_choice(form)?)
+        form.confirmation_drawn = false
+        return .None
+    }
+    if key == 0xff09 || key == 0xfe20 {
+        trial_focus(mut form, !shift && key != 0xfe20)
+        return .None
+    }
+    if key == 'r' || key == 'R' {
+        set_trial_restore(mut form, !form.allow_restore)?
+        return .None
+    }
+    if form.focus == .Restore {
+        if key == 0xff51 || key == 0xff53 { set_trial_restore(mut form, key == 0xff53)? }
+        return .None
+    }
+    let text = trial_text(form)
+    let at = std.num.min(form.caret, text.len())
+    if key == 0xff51 {
+        form.caret = if at == 0 { 0 } else { at - 1 }
+        return .None
+    }
+    if key == 0xff53 {
+        form.caret = std.num.min(at + 1, text.len())
+        return .None
+    }
+    if key == 0xff50 { form.caret = 0; return .None }
+    if key == 0xff57 { form.caret = text.len(); return .None }
+    if key == 0xff08 {
+        if at == 0 { return .None }
+        text = "${text[0..at - 1]}${text[at..text.len()]}"
+        form.caret = at - 1
+    } else if key == 0xffff {
+        if at == text.len() { return .None }
+        text = "${text[0..at]}${text[at + 1..text.len()]}"
+        form.caret = at
+    } else {
+        let digit = numeric_key(key) ?? return .None
+        text = "${text[0..at]}$digit${text[at..text.len()]}"
+        form.caret = at + 1
+    }
+    match form.focus {
+        .Value => form.value = text,
+        .Min => form.min = text,
+        .Max => form.max = text,
+        .Restore => (),
+    }
+    .None
+}
+
+priv fn trial_field_display(form: TrialForm, field: TrialField, text: str, width: f64) -> str {
+    if form.focus != field { return text.clone() }
+    let at = std.num.min(form.caret, text.len())
+    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
+    let start = if at < chars { 0u64 } else { at + 1 - chars }
+    let end = std.num.min(text.len(), start + chars - 1)
+    "${text[start..at]}▏${text[at..end]}"
+}
+
+priv fn trial_identity_text(form: TrialForm) -> str {
+    if form.identity is .Some(source) {
+        "識別用整数  ${location(source.address)}    ${type_label(source.value.kind)}    ${observation_text(.Ok(source.value))}"
+    } else { "識別用整数  未指定" }
+}
+
+priv fn paint_trial_message(c: gui.Canvas, message: str, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    if !message.is_empty() {
+        watch_cell(c, 30.0, height - 31.0, width - 60.0, message, 13.0)?
+    }
+}
+
+priv fn paint_trial(c: gui.Canvas, form: TrialForm, build: str, message: str, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let title = if form.confirmation is .Some(request) && request.restoring { "元の値への復元を確認" }
+        else if form.confirmation.is_some() { "試験変更の確認" } else { "一候補の試験変更" }
+    c.text(30.0, 157.0, title, 20.0, 0.96, 0.97, 0.99)?
+    let compact = height < 420.0
+    let line = if compact { 19.0 } else { 25.0 }
+    let y = 181.0
+    let display_build = if build.is_empty() { "未確認" } else { build.clone() }
+    watch_cell(c, 30.0, y, width - 60.0,
+        "位置  ${location(form.address)}    型  ${type_label(form.kind)}    ビルド  $display_build", 14.0)?
+    if form.confirmation is .Some(choice) {
+        let inset = if compact { 0.0 } else { 10.0 }
+        let start = y + line + inset
+        if !compact { c.fill(28.0, start - 22.0, width - 56.0, 4.0 * line + 13.0, 0.18, 0.20, 0.25) }
+        watch_cell(c, 40.0, start, width - 80.0,
+            "変更前  ${observation_text(.Ok(choice.observed))}     →     試験値  ${observation_text(.Ok(choice.requested))}", 15.0)?
+        watch_cell(c, 40.0, start + line, width - 80.0,
+            "許可範囲  ${observation_text(.Ok(choice.bounds.min))} 〜 ${observation_text(.Ok(choice.bounds.max))}", 14.0)?
+        watch_cell(c, 40.0, start + 2.0 * line, width - 80.0, trial_identity_text(form), 13.0)?
+        let restore = if choice.restoring { "復元後はこの復元元を破棄します" }
+            else if choice.allow_restore { "復元  同じ識別値・参照先かつ範囲内の場合に選択可" }
+            else { "復元  許可しない" }
+        watch_cell(c, 40.0, start + 3.0 * line, width - 80.0, restore, 13.0)?
+        c.text(30.0, start + 4.0 * line + 5.0, "試験変更は1回です。ゲームのセーブに残る場合があります。", 13.0, 1.0, 0.76, 0.62)?
+        paint_trial_message(c, message, width, height)?
+        c.text(30.0, height - 9.0, "Y  内容を承認して実行     Esc  取消     F12  全停止", 13.0, 0.96, 0.80, 0.68)?
+        return
+    }
+    watch_cell(c, 30.0, y + line, width - 60.0, "変更前の実測値  ${observation_text(.Ok(form.observed))}", 15.0)?
+    let field_y = y + line + (if compact { 7.0 } else { 14.0 })
+    let cell = (width - 56.0 - 16.0) / 3.0
+    let fields: Vec<TrialField> = [.Value, .Min, .Max]
+    let names: Vec<str> = ["試験値", "許可下限", "許可上限"]
+    let values = [form.value.clone(), form.min.clone(), form.max.clone()]
+    for i in 0u64..3 {
+        let field = fields[i]
+        search_form_field(c, gui.Rect { x: 28.0 + i.to_f64() * (cell + 8.0), y: field_y, width: cell, height: 36.0 },
+            names[i], trial_field_display(form, field, values[i], cell), form.focus == field, true)?
+    }
+    let restore_y = field_y + 41.0
+    let restore = if form.allow_restore { "許可" } else if form.identity.is_some() { "許可しない" } else { "識別未指定" }
+    if form.focus == .Restore { c.fill(28.0, restore_y - 1.0, 3.0, 34.0, 1.0, 0.36, 0.32) }
+    watch_cell(c, 36.0, restore_y + 14.0, width - 72.0, "復元  $restore", 14.0)?
+    if !compact {
+        watch_cell(c, 36.0, restore_y + 38.0, width - 72.0, trial_identity_text(form), 13.0)?
+        c.text(30.0, restore_y + 61.0, "同じ識別値・参照先で、元の値が許可範囲内の場合だけ復元を選べます。", 13.0, 0.68, 0.76, 0.84)?
+        c.text(30.0, restore_y + 86.0, "ゲームのセーブに残る可能性があります。オフラインで使用してください。", 13.0, 1.0, 0.76, 0.62)?
+    }
+    paint_trial_message(c, message, width, height)?
+    c.text(30.0, height - 9.0, "Tab 欄移動   R 復元可否   Enter 確認   Esc 取消   F12 全停止", 12.0, 0.76, 0.82, 0.89)?
+}

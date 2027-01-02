@@ -178,7 +178,7 @@ static void instruments(const Harbor *h)
     for (int i = 0; i < 4; ++i)
         box(columns[i], 84, 1, 38, 0x3e526a);
     text(49, 81, SMALL, MUTED, "WALLET");
-    text(48, 99, NUMBER, GOLD, "%d", g->money);
+    text(48, 99, NUMBER, GOLD, "%d", h->displayed_money);
     text(223, 81, SMALL, MUTED, "CARGO");
     text(222, 99, NUMBER, PAPER, "%d", g->courier->cargo);
     text(351, 81, SMALL, MUTED, "STAMINA");
