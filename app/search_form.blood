@@ -1,0 +1,286 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum SearchMode { Unknown, Exact, Between, Same, Changed, Increased, Decreased, Delta }
+
+@derive(Copy, Eq)
+priv enum SearchField { Kind, Alignment, Region, Mode, Value, Upper, Tolerance }
+
+priv struct SearchForm {
+    kind: core.ValueType = .I32,
+    unaligned: bool = false,
+    refine: bool = false,
+    r#region: u64 = 0,
+    mode: SearchMode = .Unknown,
+    value: str = "",
+    upper: str = "",
+    tolerance: str = "0",
+    focus: SearchField = .Kind,
+    caret: u64 = 0,
+}
+
+priv fn type_label(kind: core.ValueType) -> str {
+    match kind {
+        .I8 => "i8",
+        .I16 => "i16",
+        .I32 => "i32",
+        .I64 => "i64",
+        .U8 => "u8",
+        .U16 => "u16",
+        .U32 => "u32",
+        .U64 => "u64",
+        .F32 => "f32",
+        .F64 => "f64",
+    }
+}
+
+priv fn search_mode_label(mode: SearchMode) -> str {
+    match mode {
+        .Unknown => "未知値",
+        .Exact => "指定値",
+        .Between => "範囲",
+        .Same => "一致（変化なし）",
+        .Changed => "不一致（変化あり）",
+        .Increased => "増加",
+        .Decreased => "減少",
+        .Delta => "指定差分",
+    }
+}
+
+priv fn search_modes(refine: bool) -> Vec<SearchMode> {
+    if refine { [.Exact, .Between, .Same, .Changed, .Increased, .Decreased, .Delta] }
+    else { [.Unknown, .Exact, .Between] }
+}
+
+// A fresh baseline cannot compare against previous candidates. After an
+// unknown-value search, changing values is a useful first refinement.
+priv fn effective_search_mode(form: SearchForm) -> SearchMode {
+    if form.refine && form.mode == .Unknown { return .Changed }
+    if !form.refine && !(form.mode is .Unknown | .Exact | .Between) { return .Unknown }
+    form.mode
+}
+
+pub fn SearchForm.refining(mut form: SearchForm, refine: bool) {
+    form.refine = refine
+    form.mode = effective_search_mode(form)
+    if !search_fields(form).contains(form.focus) { form.focus = .Mode }
+}
+
+priv fn search_fields(form: SearchForm) -> Vec<SearchField> {
+    let fields: Vec<SearchField> = [.Kind, .Alignment, .Region, .Mode]
+    let mode = effective_search_mode(form)
+    if mode is .Exact | .Between | .Delta { fields.push(.Value) }
+    if mode == .Between { fields.push(.Upper) }
+    if form.kind.floating() && mode != .Unknown { fields.push(.Tolerance) }
+    fields
+}
+
+pub fn SearchForm.filter(form: SearchForm) -> core.ScanFilter fails { core.InvalidNumber } {
+    let mode = effective_search_mode(form)
+    let comparison: core.ScanMode = match mode {
+        .Unknown => core.ScanMode.Unknown,
+        .Exact => .Exact(core.scan_number(form.kind, form.value)?),
+        .Between => {
+            let min = core.scan_number(form.kind, form.value)?
+            let max = core.scan_number(form.kind, form.upper)?
+            let inverted = if form.kind.floating() { min.as_float() > max.as_float() }
+                else { min.integer_rank() > max.integer_rank() }
+            if inverted { fail core.InvalidNumber { message: "検索範囲の下限が上限を超えています" } }
+            .Between(core.Limits { min, max })
+        },
+        .Same => .Same,
+        .Changed => .Changed,
+        .Increased => .Increased,
+        .Decreased => .Decreased,
+        .Delta => core.scan_delta(form.kind, form.value)?,
+    }
+    let tolerance = if form.kind.floating() && mode != .Unknown {
+        let value = core.scan_number(.F64, form.tolerance)?.as_float()
+        if !value.is_finite() || value < 0.0 {
+            fail core.InvalidNumber { message: "許容差には有限の非負値を指定してください" }
+        }
+        value
+    } else { 0.0 }
+    core.ScanFilter { mode: comparison, tolerance }
+}
+
+priv fn search_index<T: std.Eq>(items: [T], item: T, forward: bool) -> u64 {
+    for i in 0..items.len() {
+        if items[i] == item {
+            return if forward { (i + 1) % items.len() } else { (i + items.len() - 1) % items.len() }
+        }
+    }
+    if forward { 0 } else { items.len() - 1 }
+}
+
+priv fn form_text(form: SearchForm) -> str {
+    match form.focus {
+        .Value => form.value.clone(),
+        .Upper => form.upper.clone(),
+        .Tolerance => form.tolerance.clone(),
+        _ => "",
+    }
+}
+
+priv fn select_search_field(mut form: SearchForm, forward: bool) {
+    let fields = search_fields(form)
+    form.focus = fields[search_index(fields, form.focus, forward)]
+    form.caret = form_text(form).len()
+}
+
+priv fn change_search_choice(mut form: SearchForm, forward: bool, regions: u64) {
+    match form.focus {
+        .Kind => {
+            let kinds: Vec<core.ValueType> = [.I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64, .F32, .F64]
+            form.kind = kinds[search_index(kinds, form.kind, forward)]
+            form.refining(false)
+        },
+        .Alignment => {
+            form.unaligned = !form.unaligned
+            form.refining(false)
+        },
+        .Region => {
+            if regions == 0 { return }
+            let current = std.num.min(form.r#region, regions - 1)
+            let next = if forward { (current + 1) % regions } else { (current + regions - 1) % regions }
+            if next != form.r#region {
+                form.r#region = next
+                form.refining(false)
+            }
+        },
+        .Mode => {
+            let modes = search_modes(form.refine)
+            form.mode = modes[search_index(modes, effective_search_mode(form), forward)]
+        },
+        _ => (),
+    }
+}
+
+priv fn numeric_key(key: u32) -> Option<str> {
+    if key >= '0' && key <= '9' || key is '+' | '-' | '.' | 'e' | 'E' {
+        return .Some(std.text.from_scalar(key))
+    }
+    if key >= 0xffb0 && key <= 0xffb9 {
+        return .Some(std.text.from_scalar('0' + key - 0xffb0))
+    }
+    match key {
+        0xffae => .Some("."),
+        0xffab => .Some("+"),
+        0xffad => .Some("-"),
+        _ => .None,
+    }
+}
+
+/// Return whether this input belongs to the form. Search, cancel, result
+/// navigation, and other shortcuts are handled by its surrounding screen.
+pub fn SearchForm.key(mut form: SearchForm, key: u32, shift: bool, regions: u64) -> bool {
+    if key == 0xff09 || key == 0xfe20 {
+        select_search_field(mut form, !shift && key != 0xfe20)
+        return true
+    }
+    if !(form.focus is .Value | .Upper | .Tolerance) {
+        if key == 0xff51 || key == 0xff53 {
+            change_search_choice(mut form, key == 0xff53, regions)
+            return true
+        }
+        return false
+    }
+    let text = form_text(form)
+    let at = std.num.min(form.caret, text.len())
+    if key == 0xff51 {
+        form.caret = if at == 0 { 0 } else { at - 1 }
+        return true
+    }
+    if key == 0xff53 {
+        form.caret = std.num.min(at + 1, text.len())
+        return true
+    }
+    if key == 0xff50 { form.caret = 0; return true }
+    if key == 0xff57 { form.caret = text.len(); return true }
+    if key == 0xff08 {
+        if at == 0 { return true }
+        text = "${text[0..at - 1]}${text[at..text.len()]}"
+        form.caret = at - 1
+    } else if key == 0xffff {
+        if at == text.len() { return true }
+        text = "${text[0..at]}${text[at + 1..text.len()]}"
+        form.caret = at
+    } else {
+        let digit = numeric_key(key) ?? return false
+        text = "${text[0..at]}$digit${text[at..text.len()]}"
+        form.caret = at + 1
+    }
+    match form.focus {
+        .Value => form.value = text,
+        .Upper => form.upper = text,
+        .Tolerance => form.tolerance = text,
+        _ => (),
+    }
+    true
+}
+
+priv fn search_form_field(c: gui.Canvas, r: gui.Rect, name: str, value: str, focused: bool, enabled: bool)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.fill(r.x, r.y, r.width, r.height, 0.16, 0.18, 0.22)
+    if focused { c.fill(r.x, r.y, 3.0, r.height, 1.0, 0.36, 0.32) }
+    c.clip(r)
+    defer c.unclip()
+    c.text(r.x + 9.0, r.y + 13.0, name, 11.0, 0.64, 0.70, 0.78)?
+    if enabled {
+        c.text(r.x + 9.0, r.y + 31.0, value, 14.0, 0.93, 0.95, 0.98)?
+    } else {
+        c.text(r.x + 9.0, r.y + 31.0, "—", 14.0, 0.46, 0.50, 0.58)?
+    }
+}
+
+priv fn field_display(form: SearchForm, field: SearchField, text: str, width: f64) -> str {
+    if form.focus != field { return text.clone() }
+    let at = std.num.min(form.caret, text.len())
+    // The editable fields use ASCII. Leave space for the caret and keep the
+    // characters around it visible after a long decimal input.
+    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
+    let start = if at < chars { 0u64 } else { at + 1 - chars }
+    let end = std.num.min(text.len(), start + chars - 1)
+    "${text[start..at]}▏${text[at..end]}"
+}
+
+priv fn paint_search_form(c: gui.Canvas, form: SearchForm, region_label: str, width: f64, y: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let left = 28.0
+    let available = width - 56.0
+    let gap = 7.0
+    let first = available - 2.0 * gap
+    let type_width = 0.16 * first
+    let align_width = 0.23 * first
+    let align_x = left + type_width + gap
+    let region_x = align_x + align_width + gap
+    search_form_field(c, gui.Rect { x: left, y, width: type_width, height: 36.0 }, "型", type_label(form.kind),
+        form.focus == .Kind, true)?
+    search_form_field(c, gui.Rect { x: align_x, y, width: align_width, height: 36.0 }, "整列",
+        if form.unaligned { "非整列を含む" } else { "${form.kind.width()} バイト" }, form.focus == .Alignment, true)?
+    search_form_field(c, gui.Rect { x: region_x, y, width: first - type_width - align_width, height: 36.0 },
+        "対象範囲", region_label, form.focus == .Region, true)?
+    let second = available - 3.0 * gap
+    let mode_width = 0.24 * second
+    let value_width = 0.27 * second
+    let upper_width = 0.27 * second
+    let tolerance_width = second - mode_width - value_width - upper_width
+    let value_x = left + mode_width + gap
+    let upper_x = value_x + value_width + gap
+    let tolerance_x = upper_x + upper_width + gap
+    let second_y = y + 42.0
+    let mode = effective_search_mode(form)
+    search_form_field(c, gui.Rect { x: left, y: second_y, width: mode_width, height: 36.0 },
+        if form.refine { "絞り込み条件" } else { "初回検索条件" }, search_mode_label(mode), form.focus == .Mode, true)?
+    search_form_field(c, gui.Rect { x: value_x, y: second_y, width: value_width, height: 36.0 },
+        if mode == .Delta { "差分" } else if mode == .Between { "下限" } else { "検索値" },
+        field_display(form, .Value, form.value, value_width), form.focus == .Value,
+        mode is .Exact | .Between | .Delta)?
+    search_form_field(c, gui.Rect { x: upper_x, y: second_y, width: upper_width, height: 36.0 }, "上限",
+        field_display(form, .Upper, form.upper, upper_width), form.focus == .Upper, mode == .Between)?
+    search_form_field(c, gui.Rect { x: tolerance_x, y: second_y, width: tolerance_width, height: 36.0 }, "絶対許容差",
+        field_display(form, .Tolerance, form.tolerance, tolerance_width), form.focus == .Tolerance,
+        form.kind.floating() && mode != .Unknown)?
+    c.text(left, y + 102.0, "Tab  欄移動    ← →  選択・編集    Enter  検索    N  新規検索",
+        13.0, 0.74, 0.80, 0.86)?
+}

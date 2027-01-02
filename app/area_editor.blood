@@ -1,0 +1,58 @@
+namespace bloodtrainer
+
+priv struct AreaEditor {
+    start: str,
+    length: str,
+    editing_length: bool = true,
+    size: u64,
+}
+
+priv fn edit_area(mut ui: Inspector, key: u32) fails { core.InvalidNumber } {
+    let .Some(layout) = ui.layout else { return }
+    if ui.form.r#region < 2 {
+        fail core.InvalidNumber { message: "対象範囲から個別の領域を選んでください" }
+    }
+    ui.message = ""
+    if key == 0xff1b { ui.bounds = .None; return }
+    let .Some(original) = ui.bounds else {
+        let area = layout.areas[ui.form.r#region - 2]
+        let start = area.suggested_offset()
+        let slice = ui.span ?? core.ScanRange { start, length: area.range.length - start }
+        ui.bounds = .Some(AreaEditor { start: "${slice.start}", length: "${slice.length}", size: area.range.length })
+        return
+    }
+    let editor = original.clone()
+    if key == 0xff0d || key == 0xff8d {
+        let invalid = core.InvalidNumber { message: "開始位置と長さを領域内のバイト数で指定してください" }
+        let start = std.num.parse_u64(editor.start) ?? fail invalid
+        let length = std.num.parse_u64(editor.length) ?? fail invalid
+        if start >= editor.size || length == 0 || length > editor.size - start { fail invalid }
+        let next = core.ScanRange { start, length }
+        if ui.span != .Some(next) { ui.form.refining(false) }
+        ui.span = .Some(next)
+        ui.bounds = .None
+        return
+    }
+    if key == 0xff09 || key == 0xfe20 {
+        editor.editing_length = !editor.editing_length
+    } else {
+        let text = if editor.editing_length { editor.length.clone() } else { editor.start.clone() }
+        if key == 0xffff { text.clear() }
+        if key == 0xff08 && !text.is_empty() { text = text[0..text.len()-1].clone() }
+        if key >= '0' && key <= '9' && text.len() < 20 { text.push(std.text.from_scalar(key)) }
+        if editor.editing_length { editor.length = text } else { editor.start = text }
+    }
+    ui.bounds = .Some(editor)
+}
+
+priv fn paint_area(c: gui.Canvas, editor: AreaEditor, message: str, width: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    c.text(28.0, 171.0, "調査する部分範囲    /    全 ${editor.size} バイト", 18.0, 0.94, 0.95, 0.97)?
+    let half = (width - 64.0) / 2.0
+    search_form_field(c, gui.Rect { x: 28.0, y: 199.0, width: half, height: 36.0 },
+        "領域先頭からの開始位置（バイト）", editor.start, !editor.editing_length, true)?
+    search_form_field(c, gui.Rect { x: 36.0 + half, y: 199.0, width: half, height: 36.0 },
+        "長さ（バイト）", editor.length, editor.editing_length, true)?
+    c.text(28.0, 271.0, "Tab   欄移動      Delete   クリア      Enter   範囲を設定      Esc   取消", 14.0, 0.76, 0.81, 0.88)?
+    c.text(28.0, 305.0, message, 14.0, 0.99, 0.75, 0.62)?
+}

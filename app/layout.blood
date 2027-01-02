@@ -46,6 +46,13 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
             let button = gui.Rect { x: width - 221.0, y: height - 48.0, width: 193.0, height: 34.0 }
             layout.widgets.push(widget(RESTORE_BUTTON, button, .Action))
         }
+    } else if view.probe.visible {
+        let (first, end) = inspector_rows(view.probe, height)
+        for i in first..end {
+            let id = FEATURE_ROW + 2 * (view.probe.page.first + i)
+            let y = 351.0 + 31.0 * (i - first).to_f64()
+            layout.widgets.push(widget(id, gui.Rect { x: 28.0, y, width: width - 56.0, height: 30.0 }, .Select))
+        }
     } else if review.phase == .Idle && view.session.consent.is_some() {
         let (first, end) = visible_rows(view.cursor, height, view.session.items.len())
         for i in first..end {
@@ -103,6 +110,10 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
         },
         .Select(id) if id >= FEATURE_ROW && id % 2 == 0 => {
             let index = (id - FEATURE_ROW) / 2
+            if view.probe.visible {
+                if index < view.probe.page.progress.count { view.probe.cursor = index }
+                return
+            }
             if index < view.session.items.len() && view.session.review.phase == .Idle && index != view.cursor {
                 clear_input(mut view)
                 view.cursor = index

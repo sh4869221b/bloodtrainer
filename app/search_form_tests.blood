@@ -1,0 +1,90 @@
+namespace bloodtrainer
+
+test "search form changes type, alignment and region only as a new search" {
+    let form = SearchForm {}
+    form.refining(true)
+    assert form.mode == .Changed
+    assert form.key(0xff53, false, 4) && form.kind == .I64
+    assert !form.refine && form.mode == .Unknown
+    form.refining(true)
+    assert form.key(0xff09, false, 4) && form.focus == .Alignment
+    assert form.key(0xff53, false, 4) && form.unaligned && !form.refine
+    form.refining(true)
+    assert form.key(0xff09, false, 4) && form.focus == .Region
+    assert form.key(0xff53, false, 4) && form.r#region == 1 && !form.refine
+    assert form.key(0xff51, false, 4) && form.r#region == 0
+    assert form.key(0xff51, false, 4) && form.r#region == 3
+    assert form.key(0xfe20, true, 4) && form.focus == .Alignment
+    assert !form.key(0xff52, false, 4)
+    assert !form.key(0xff0d, false, 4)
+}
+
+test "keyboard can set a range, edit at the caret and skip inactive fields" {
+    let form = SearchForm { focus: .Mode }
+    assert form.key(0xff53, false, 2) && form.mode == .Exact
+    assert form.key(0xff53, false, 2) && form.mode == .Between
+    assert form.key(0xff09, false, 2) && form.focus == .Value
+    let low: Vec<u32> = ['-', '1', '5']
+    for key in low { assert form.key(key, false, 2) }
+    assert form.value == "-15"
+    assert form.key(0xff51, false, 2)
+    assert form.key(0xffff, false, 2) && form.value == "-1"
+    assert form.key('0', false, 2) && form.value == "-10"
+    assert form.key(0xff09, false, 2) && form.focus == .Upper
+    let high: Vec<u32> = ['2', '5', '0']
+    for key in high { assert form.key(key, false, 2) }
+    assert form.key(0xff08, false, 2) && form.upper == "25"
+    let comparison = form.filter()?
+    assert comparison.mode is .Between(bounds) &&
+        bounds.min.number_equal(core.scan_number(.I32, "-10")?) &&
+        bounds.max.number_equal(core.scan_number(.I32, "25")?)
+    assert form.key(0xff09, false, 2) && form.focus == .Kind
+    form.upper = "-20"
+    assert (try form.filter()) is .Err(_)
+    form.focus = .Mode
+    assert form.key(0xff51, false, 2) && form.mode == .Exact
+    assert form.key(0xff51, false, 2) && form.mode == .Unknown
+    assert form.key(0xff09, false, 2) && form.focus == .Kind
+}
+
+test "comparison supports every previous-value mode and full integer difference" {
+    let form = SearchForm { kind: .U64, focus: .Mode }
+    form.refining(true)
+    assert form.filter()?.mode is .Changed
+    assert form.key(0xff53, false, 3) && form.filter()?.mode is .Increased
+    assert form.key(0xff53, false, 3) && form.filter()?.mode is .Decreased
+    assert form.key(0xff53, false, 3) && form.mode == .Delta
+    form.value = "-18446744073709551615"
+    assert form.filter()?.mode is .IntegerDelta { negative, magnitude } && negative && magnitude == std.u64.MAX
+    form.value = "18446744073709551615"
+    assert form.key(0xff53, false, 3) && form.mode == .Exact
+    assert form.filter()?.mode is .Exact(v) && v.bits == std.u64.MAX && v.kind == .U64
+    assert form.key(0xff53, false, 3) && form.mode == .Between
+    assert form.key(0xff53, false, 3) && form.filter()?.mode is .Same
+    form.refining(false)
+    assert form.filter()?.mode is .Unknown
+}
+
+test "floating point search accepts exponent input and finite nonnegative tolerances" {
+    let form = SearchForm { kind: .F32, mode: .Exact, focus: .Value }
+    let value: Vec<u32> = ['-', '2', '.', '5', 'e', '-', '1']
+    for key in value { assert form.key(key, false, 3) }
+    assert form.value == "-2.5e-1"
+    assert form.key(0xff09, false, 3) && form.focus == .Tolerance
+    assert form.key(0xff50, false, 3)
+    assert form.key(0xffff, false, 3) && form.tolerance.is_empty()
+    let tolerance: Vec<u32> = [0xffb1, 'E', '-', 0xffb3]
+    for key in tolerance { assert form.key(key, false, 3) }
+    let filter = form.filter()?
+    assert filter.mode is .Exact(v) && v.as_float() == -0.25
+    assert filter.tolerance == 0.001
+    form.tolerance = "-0.001"
+    assert (try form.filter()) is .Err(_)
+    form.tolerance = "1e309"
+    assert (try form.filter()) is .Err(_)
+    form.refining(true)
+    form.mode = .Delta
+    form.value = "-1.5e2"
+    form.tolerance = "0"
+    assert form.filter()?.mode is .FloatDelta(v) && v == -150.0
+}

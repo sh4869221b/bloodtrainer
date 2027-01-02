@@ -1,0 +1,319 @@
+namespace core
+
+pub const SCAN_MEMORY_LIMIT: u64 = 1073741824
+priv const SCAN_BLOCK_BYTES: u64 = 65536
+priv const SCAN_PAGE: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub struct ScanRange {
+    pub start: u64,
+    pub length: u64,
+}
+
+@derive(Eq, Show)
+pub struct ScanSpace {
+    pub kind: ValueType,
+    pub unaligned: bool = false,
+    pub ranges: Vec<ScanRange>,
+}
+
+@derive(Copy, Show)
+pub struct ScanPart {
+    pub range_index: u64,
+    pub start: u64,
+    pub length: u64,
+}
+
+@derive(Copy, Show)
+pub struct ScanProgress {
+    pub total: u64 = 0,
+    pub processed: u64 = 0,
+    pub count: u64 = 0,
+    pub missing: u64 = 0,
+    pub nonfinite: u64 = 0,
+}
+
+@derive(Copy, Show)
+pub struct ScanHit {
+    pub range_index: u64,
+    pub address: u64,
+    pub previous: Observation,
+    pub current: Observation,
+}
+
+// One bit per position, one copy of the bytes, and a cumulative hit count
+// per block for indexed paging. No address or scalar object per candidate.
+@derive(Copy)
+priv struct ScanBlock {
+    part: ScanPart,
+    slots: u64,
+    through: u64 = 0,
+    data_at: u64 = 0,
+    mask_at: u64 = 0,
+}
+
+priv struct ScanFrame {
+    space: ScanSpace = ScanSpace { kind: .I32, ranges: [] },
+    blocks: Vec<ScanBlock> = [],
+    data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    mask: Vec<u64> = [],
+    progress: ScanProgress = ScanProgress {},
+    charge: u64 = 0,
+}
+
+pub struct Scan {
+    priv previous: ScanFrame = ScanFrame {},
+    priv current: ScanFrame = ScanFrame {},
+    priv work: ScanFrame = ScanFrame {},
+    priv cursor: u64 = 0,
+    priv filter: ScanFilter = ScanFilter { mode: .Unknown },
+    priv refine: bool = false,
+}
+
+priv fn ScanSpace.step(space: ScanSpace) -> u64 {
+    if space.unaligned { 1 } else { space.kind.width() }
+}
+
+priv fn ScanRange.slots(range: ScanRange, space: ScanSpace) -> (u64, u64) {
+    let step = space.step()
+    let skip = (step - range.start % step) % step
+    if range.length < skip + space.kind.width() { return (range.start, 0) }
+    (range.start + skip, 1 + (range.length - skip - space.kind.width()) / step)
+}
+
+@derive(Copy)
+priv struct ScanSize {
+    slots: u64 = 0,
+    blocks: u64 = 0,
+    words: u64 = 0,
+    bytes: u64 = 0,
+    charge: u64 = 0,
+}
+
+pub fn Scan.memory(scan: Scan) -> u64 {
+    scan.current.charge + scan.previous.charge + scan.work.charge
+}
+
+priv fn scan_limit() -> InvalidNumber {
+    InvalidNumber { message: "探索用メモリの上限 1 GiB を超えます。範囲を狭めてください" }
+}
+
+priv fn scan_size(scan: Scan, space: ScanSpace, refine: bool, reserved: u64) -> ScanSize fails { InvalidNumber } {
+    if !scan.work.blocks.is_empty() { fail InvalidNumber { message: "検索中です" } }
+    if refine && (space != scan.current.space || scan.current.progress.count == 0) {
+        fail InvalidNumber { message: "同じ範囲と型の完了済みの候補が必要です" }
+    }
+    if reserved > SCAN_MEMORY_LIMIT { fail scan_limit() }
+    let step = space.step()
+    let size = ScanSize {}
+    let end = 0u64
+    for range in space.ranges {
+        if range.start < end || range.length == 0 || range.length > std.u64.MAX - range.start {
+            fail InvalidNumber { message: "対象範囲の順序、重なりと長さを確認してください" }
+        }
+        end = range.start + range.length
+        if range.length > SCAN_MEMORY_LIMIT { fail scan_limit() }
+        let (_, slots) = range.slots(space)
+        if slots == 0 { continue }
+        let blocks = 1 + (slots - 1) / (SCAN_BLOCK_BYTES / step)
+        size.slots += slots
+        size.blocks += blocks
+        size.words += (slots + 63) / 64
+        // Unaligned positions straddling a block boundary need a short
+        // overlap, but never cross the selected range's end.
+        size.bytes += slots * step + blocks * (space.kind.width() - step)
+        if size.bytes > SCAN_MEMORY_LIMIT { fail scan_limit() }
+    }
+    if size.slots == 0 { fail InvalidNumber { message: "指定した範囲に対象の型を収められません" } }
+    // Charge a read buffer and page, including allocation slack, alongside
+    // the completed frames. All backing vectors are reserved once.
+    size.charge = size.words * 8 + size.bytes + space.ranges.len() * std.mem.size_of<ScanRange>() +
+        size.blocks * std.mem.size_of<ScanBlock>() + 262144
+    if scan.memory() + reserved + size.charge > SCAN_MEMORY_LIMIT { fail scan_limit() }
+    size
+}
+
+pub fn Scan.estimate(scan: Scan, space: ScanSpace, refine: bool, reserved: u64) -> u64 fails { InvalidNumber } {
+    let size = scan_size(scan, space, refine, reserved)?
+    scan.memory() + reserved + size.charge
+}
+
+priv fn ScanFrame.block_count(frame: ScanFrame, i: u64) -> u64 {
+    let before = if i == 0 { 0u64 } else { frame.blocks[i - 1].through }
+    frame.blocks[i].through - before
+}
+
+priv fn skip_empty_blocks(mut scan: Scan) {
+    if !scan.refine { return }
+    while scan.cursor < scan.work.blocks.len() && scan.current.block_count(scan.cursor) == 0 {
+        scan.work.blocks[scan.cursor].through = scan.work.progress.count
+        scan.cursor += 1
+    }
+}
+
+pub fn Scan.begin(mut scan: Scan, space: ScanSpace, filter: ScanFilter, refine: bool, reserved: u64)
+    fails { InvalidNumber } {
+    if !valid_scan_filter(filter, space.kind, refine) { fail InvalidNumber { message: "検索条件と型を確認してください" } }
+    let size = scan_size(scan, space, refine, reserved)?
+    let blocks: Vec<ScanBlock> = Vec.with_capacity(size.blocks)
+    let step = space.step()
+    for i in 0..space.ranges.len() {
+        let (start, remaining) = space.ranges[i].slots(space)
+        while remaining > 0 {
+            let slots = std.num.min(remaining, SCAN_BLOCK_BYTES / step)
+            let length = (slots - 1) * step + space.kind.width()
+            let part = ScanPart { range_index: i, start, length }
+            blocks.push(ScanBlock { part, slots })
+            remaining -= slots
+            start += slots * step
+        }
+    }
+    let total = if refine { scan.current.progress.count } else { size.slots }
+    scan.work = ScanFrame {
+        space: space.clone(), blocks, data: std.bytes.Bytes.with_capacity(size.bytes),
+        mask: Vec.with_capacity(size.words), progress: ScanProgress { total }, charge: size.charge,
+    }
+    scan.cursor = 0
+    scan.filter = filter
+    scan.refine = refine
+    skip_empty_blocks(mut scan)
+}
+
+pub fn Scan.next(scan: Scan) -> Option<ScanPart> {
+    if scan.cursor < scan.work.blocks.len() { .Some(scan.work.blocks[scan.cursor].part) } else { .None }
+}
+
+pub fn Scan.progress(scan: Scan) -> ScanProgress {
+    if scan.work.blocks.is_empty() { scan.current.progress } else { scan.work.progress }
+}
+
+pub fn Scan.count(scan: Scan) -> u64 { scan.current.progress.count }
+
+pub fn Scan.cancel(mut scan: Scan) {
+    scan.work = ScanFrame {}
+    scan.cursor = 0
+}
+
+pub fn Scan.commit(mut scan: Scan) fails { InvalidNumber } {
+    if scan.work.blocks.is_empty() || scan.next().is_some() {
+        fail InvalidNumber { message: "検索が完了していません" }
+    }
+    if scan.work.progress.missing == scan.work.progress.total {
+        scan.cancel()
+        fail InvalidNumber { message: "全候補を読み取れませんでした。直前の結果を保持します" }
+    }
+    let complete = std.mem.replace(mut scan.work, ScanFrame {})
+    let prior = std.mem.replace(mut scan.current, move complete)
+    scan.previous = if scan.refine { move prior } else { ScanFrame {} }
+    scan.cursor = 0
+}
+
+priv fn scan_scalar(kind: ValueType, data: [u8], at: u64) -> Scalar {
+    let bits = match kind {
+        .I8 | .U8 => data[at].to_u64(),
+        .I16 | .U16 => std.bytes.load_u16_le(data, at).to_u64(),
+        .I32 | .U32 | .F32 => std.bytes.load_u32_le(data, at).to_u64(),
+        .I64 | .U64 | .F64 => std.bytes.load_u64_le(data, at),
+    }
+    Scalar { kind, bits }
+}
+
+priv fn scan_block(mut work: ScanFrame, prior: ScanFrame, index: u64, refine: bool, filter: ScanFilter, data: [u8]) {
+    let kind = work.space.kind
+    let step = work.space.step()
+    let slots = work.blocks[index].slots
+    let readable = if data.len() < kind.width() { 0u64 } else { (data.len() - kind.width()) / step + 1 }
+    let candidates = if refine { prior.block_count(index) } else { slots }
+    let missing = candidates
+    let matches = 0u64
+    let nonfinite = 0u64
+    work.blocks[index].mask_at = work.mask.len()
+    work.blocks[index].data_at = work.data.len()
+    for i in 0..(slots + 63) / 64 {
+        let base = i * 64
+        let live = if base >= readable { 0u64 }
+            else if readable - base >= 64 { std.u64.MAX }
+            else { (1u64 << (readable - base)) - 1 }
+        if refine { live &= prior.mask[prior.blocks[index].mask_at + i] }
+        missing -= live.popcount()
+        // An unknown integer baseline needs no per-value decoding.
+        let keep = live
+        if !(filter.mode is .Unknown) || kind.floating() {
+            keep = 0
+            while live != 0 {
+                let bit = live.trailing_zeros()
+                live &= live - 1
+                let offset = (base + bit) * step
+                let now = scan_scalar(kind, data, offset)
+                if kind.floating() && !now.as_float().is_finite() {
+                    nonfinite += 1
+                    continue
+                }
+                let then = if refine {
+                    scan_scalar(kind, prior.data.view_of(), prior.blocks[index].data_at + offset)
+                } else { now }
+                if scan_matches(filter, now, then) { keep |= 1u64 << bit }
+            }
+        }
+        matches += keep.popcount()
+        work.mask.push(keep)
+    }
+    if matches != 0 { work.data.push_bytes(data) }
+    work.progress.processed += candidates
+    work.progress.count += matches
+    work.progress.missing += missing
+    work.progress.nonfinite += nonfinite
+    work.blocks[index].through = work.progress.count
+}
+
+/// A short read covers only the prefix. An absent or replaced range supplies
+/// an empty block, so its old hits cannot participate in future comparisons.
+pub fn Scan.feed(mut scan: Scan, move bytes: std.bytes.Bytes) fails { InvalidNumber } {
+    let part = scan.next() ?? fail InvalidNumber { message: "読み取り待ちの検索範囲がありません" }
+    if bytes.len() > part.length { fail InvalidNumber { message: "対象範囲より長いデータです" } }
+    scan_block(mut scan.work, scan.current, scan.cursor, scan.refine, scan.filter, bytes.view_of())
+    scan.cursor += 1
+    skip_empty_blocks(mut scan)
+}
+
+/// Seek the first block by rank, then visit only set bits in address order.
+/// A single page is capped at 256 hits regardless of the search size.
+pub fn Scan.page(scan: Scan, offset: u64, limit: u64) -> Vec<ScanHit> {
+    let frame = scan.current
+    let n = std.num.min(limit, SCAN_PAGE)
+    if offset >= frame.progress.count || n == 0 { return [] }
+    let out: Vec<ScanHit> = Vec.with_capacity(n)
+    let lo = 0u64
+    let hi = frame.blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if frame.blocks[mid].through <= offset { lo = mid + 1 } else { hi = mid }
+    }
+    let skip = offset - (if lo == 0 { 0u64 } else { frame.blocks[lo - 1].through })
+    for i in lo..frame.blocks.len() {
+        if frame.block_count(i) == 0 { continue }
+        let block = frame.blocks[i]
+        for word in 0..(block.slots + 63) / 64 {
+            let bits = frame.mask[block.mask_at + word]
+            let hits = bits.popcount()
+            if skip >= hits { skip -= hits; continue }
+            while bits != 0 {
+                let position = (word * 64 + bits.trailing_zeros()) * frame.space.step()
+                bits &= bits - 1
+                if skip > 0 { skip -= 1; continue }
+                let kind = frame.space.kind
+                let previous = if scan.previous.blocks.is_empty() { Observation.Missing } else {
+                    let at = scan.previous.blocks[i].data_at + position
+                    Observation.Ok(scan_scalar(kind, scan.previous.data.view_of(), at))
+                }
+                let current = scan_scalar(kind, frame.data.view_of(), block.data_at + position)
+                out.push(ScanHit {
+                    range_index: block.part.range_index, address: block.part.start + position,
+                    previous, current: .Ok(current),
+                })
+                if out.len() == n { return out }
+            }
+        }
+    }
+    out
+}

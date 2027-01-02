@@ -1,0 +1,179 @@
+namespace core
+
+pub struct InspectTarget {
+    pub game: RunningGame,
+    pub fields: BuildFields,
+    pub name: str,
+    pub build: Option<str>,
+    pub reason: str = "",
+}
+
+// The caller has selected exactly one installed game from running_games.
+// The absence of a definition says nothing about its actual product version.
+pub fn inspection_target(library: Library, target: GameTarget, hit: RunningGame) -> InspectTarget
+    needs { std.sys.Fs } fails { GameError } {
+    let name = std.path.file_name(hit.executable) ?? fail ended()
+    let fields = BuildFields { executable: name.clone(), builds: [] }
+    let title = match target {
+        .Local(id) => {
+            fields.local_id = .Some(id.clone())
+            id.clone()
+        },
+        .Steam { app_id, executable } => {
+            if !std.text.eq_ignore_ascii_case(executable, name) { fail ended() }
+            fields.steam_app_id = .Some(app_id)
+            for game in library.steam {
+                if game.app_id == app_id { break game.name.clone() }
+            } else { fail ended() }
+        },
+    }
+    let result = InspectTarget { game: hit.clone(), fields, name: title, build: .None }
+    if !same_game(hit) { fail ended() }
+    result.build = .Some(observe_build(library, hit, result.fields) catch {
+        ObservationError.WrongArchitecture => fail GameError { reason: "64 ビットのゲーム本体を確認できません" },
+        ObservationError.Unconfirmed(reason) => {
+            result.reason = reason.clone()
+            return result
+        },
+    })
+    result
+}
+
+@derive(Eq, Show)
+pub struct InspectArea {
+    pub range: ScanRange,
+    pub image: bool,
+    pub writable: bool,
+    priv mapping_start: u64,
+    priv mapping_end: u64,
+    priv inode: u64,
+    priv offset: u64,
+    priv link: Option<(u64, u64)> = .None,
+}
+
+priv fn game_regions(game: RunningGame) -> Vec<Mapping> needs { std.sys.Fs } fails { GameError } {
+    let text = proc_text("/proc/${game.pid}/maps", 16 * 1024 * 1024) ??
+        fail GameError { reason: "ゲームのデータ領域を読み取れません" }
+    mapped_regions(text) ?? fail GameError { reason: "ゲームのデータ領域を確認できません" }
+}
+
+priv fn inspection_module(target: InspectTarget, regions: [Mapping]) -> Option<GameModule> needs { std.sys.Fs } {
+    let ticks = std.num.parse_u64(target.game.start_ticks) ?? return .None
+    let header = module_header(regions, target.fields.executable)?
+    if regions[header].path != target.game.executable { return .None }
+    load_module(regions[header], target.game, started_after_ns(ticks)?)
+}
+
+priv fn data_area(area_map: Mapping, start: u64, end: u64, image: bool, writable: bool) -> InspectArea {
+    InspectArea {
+        range: ScanRange { start, length: end - start }, image, writable,
+        mapping_start: area_map.start, mapping_end: area_map.end, inode: area_map.inode, offset: area_map.offset,
+    }
+}
+
+priv fn image_areas(module: GameModule, regions: [Mapping]) -> Vec<InspectArea> {
+    let areas: Vec<InspectArea> = []
+    for section in module.ranges {
+        if module.base > std.sys.MAX_FILE_LEN || section.offset > std.sys.MAX_FILE_LEN - module.base { continue }
+        let base = module.base + section.offset
+        if section.size > std.sys.MAX_FILE_LEN - base { continue }
+        for area_map in regions {
+            if area_map.end <= base { continue }
+            if area_map.start >= base + section.size { break }
+            if !area_map.readable { continue }
+            let start = std.num.max(area_map.start, base)
+            let end = std.num.min(area_map.end, base + section.size)
+            areas.push(data_area(area_map, start, end, true, section.writable && area_map.writable))
+        }
+    }
+    areas
+}
+
+priv fn private_data(area_map: Mapping) -> bool {
+    area_map.writable && area_map.inode == 0 && (area_map.path.is_empty() || area_map.path == "[heap]")
+}
+
+// Only include private allocations reached from the selected game's own
+// writable PE data. A writable mapping alone is not evidence of game data.
+priv fn linked_areas(images: [InspectArea], regions: [Mapping], fd: std.os.Fd,
+    cancel: std.sync.Atomic<u64>, ticket: u64) -> Vec<InspectArea>
+    needs { std.sys.Fs } fails { GameError } {
+    let found: Vec<InspectArea> = []
+    let seen = Set.new<u64>()
+    for image in images { let _ = seen.insert(image.mapping_start) }
+    for image in images {
+        if !image.writable { continue }
+        let end = image.range.start + image.range.length
+        let at = (image.range.start + 7) & (std.u64.MAX - 7)
+        while at < end && end - at >= 8 {
+            if cancel.load(.Acquire) != ticket { fail GameError { reason: "接続の確認を中止しました" } }
+            let size = std.num.min(end - at, 65536u64)
+            let bytes = std.bytes.Bytes.with_capacity(size)
+            let n = std.sys.Fs.read_at(fd, at, size, mut bytes) ?? 0
+            for i in 0..n / 8 {
+                let pointer = std.bytes.load_u64_le(bytes.view_of(), i * 8)
+                if pointer == 0 { continue }
+                let index = containing_region(regions, pointer) ?? continue
+                let area_map = regions[index]
+                if !private_data(area_map) || !seen.insert(area_map.start) { continue }
+                let area = data_area(area_map, area_map.start, area_map.end, false, true)
+                area.link = .Some((at + i * 8, pointer))
+                found.push(area)
+            }
+            at += size
+        }
+    }
+    found
+}
+
+priv fn area_live(area: InspectArea, regions: [Mapping], fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let index = containing_region(regions, area.range.start) ?? return false
+    let area_map = regions[index]
+    if area_map.start != area.mapping_start || area_map.end != area.mapping_end ||
+        area_map.inode != area.inode || area_map.offset != area.offset || !area_map.readable ||
+        (area.writable && !area_map.writable) { return false }
+    if area.link is .Some((address, pointer)) {
+        if !private_data(area_map) || region_access(regions, address, 8, false).is_none() { return false }
+        return read_value(fd, address, .U64) is .Ok(value) && value.bits == pointer
+    }
+    area.image
+}
+
+pub struct InspectLayout {
+    pub target: InspectTarget,
+    pub base: u64,
+    pub areas: Vec<InspectArea>,
+}
+
+pub fn open_inspection(target: InspectTarget, cancel: std.sync.Atomic<u64>, ticket: u64)
+    -> InspectLayout needs { std.sys.Fs } fails { GameError } {
+    let fd = game_file(target.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let regions = game_regions(target.game)?
+    let module = inspection_module(target, regions) ??
+        fail GameError { reason: "ゲーム本体のデータセクションを確認できません" }
+    let areas = image_areas(module, regions)
+    if areas.is_empty() { fail GameError { reason: "読み取れるゲームデータがありません" } }
+    let extra = linked_areas(areas, regions, fd, cancel, ticket)?
+    for area in extra { areas.push(area.clone()) }
+    areas.sort_by_key { a => a.range.start }
+    if !same_game(target.game) { fail ended() }
+    InspectLayout { target: target.clone(), base: module.base, areas }
+}
+
+pub fn InspectArea.suggested_offset(area: InspectArea) -> u64 {
+    if area.link is .Some((_, pointer)) { pointer - area.range.start } else { 0 }
+}
+
+pub fn InspectLayout.space(layout: InspectLayout, choice: u64, kind: ValueType, unaligned: bool)
+    -> ScanSpace fails { InvalidNumber } {
+    if choice >= layout.areas.len() + 2 { fail InvalidNumber { message: "調査範囲を選択してください" } }
+    let ranges: Vec<ScanRange> = []
+    for i in 0..layout.areas.len() {
+        let area = layout.areas[i]
+        if choice == 1 || (choice == 0 && area.image) || choice == i + 2 {
+            ranges.push(area.range)
+        }
+    }
+    ScanSpace { kind, unaligned, ranges }
+}

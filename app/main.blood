@@ -1,6 +1,6 @@
 namespace bloodtrainer
 
-priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
+priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer inspect (--local LOCAL_ID | --steam APP_ID FILE.exe)\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
 
 @derive(std.Json)
 priv struct Response<T> {
@@ -100,7 +100,7 @@ priv fn run(args: Vec<str>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.is_empty() || args[0] == "--file" {
+        if args.is_empty() || args[0] == "--file" || args[0] == "inspect" {
             provide { gui.Native, OwnerUnix, std.Unsafe, std.os.Libc, std.tasks.PoolTasks } {
                 return desktop(args) catch {
                     gui.WindowError { reason } => { std.sys.Stdio.eprintln(reason); 1 },
