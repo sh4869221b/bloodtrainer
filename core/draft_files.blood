@@ -1,0 +1,152 @@
+namespace core
+
+@derive(Eq, std.Json)
+pub struct DraftFile {
+    pub name: str,
+    pub content: str,
+}
+
+@derive(Show)
+pub struct DraftError { pub message: str }
+
+// The existing definition reader accepts up to 16 MiB of UTF-8 text per file.
+priv const DRAFT_FILE_LIMIT: u64 = 16 * 1024 * 1024
+
+priv fn draft_file_name(name: str) -> bool {
+    if name == "trainer.toml" || name == "README.md" { return true }
+    let parts = name.split("/")
+    if parts.len() != 2 || !(parts[0] == "tests" || parts[0] == "locales") { return false }
+    let leaf = parts[1]
+    leaf.len() > 5 && leaf.ends_with(".toml") && !leaf.contains("\\") && !leaf.contains("\0")
+}
+
+priv fn validate_draft_files(files: [DraftFile]) fails { DraftError } {
+    let seen = Map.new<str, bool>()
+    for file in files {
+        if !draft_file_name(file.name) || file.content.len() > DRAFT_FILE_LIMIT || seen.contains(file.name) {
+            fail DraftError { message: "下書きのファイル名・重複・サイズを確認してください: ${file.name}" }
+        }
+        seen.insert(file.name.clone(), true)
+    }
+}
+
+priv fn draft_io(error: std.sys.IoError) -> DraftError {
+    DraftError { message: "${error.path}: ${error.kind.message()}" }
+}
+
+priv fn draft_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DraftError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        e => if e.kind == .NotFound { .None } else { fail draft_io(e) },
+    }
+}
+
+priv fn draft_directory(path: str) -> bool needs { std.sys.Fs } fails { DraftError } {
+    if draft_stat(path)? is .Some(info) {
+        if info.kind != .Dir { fail DraftError { message: "通常のディレクトリを指定してください: $path" } }
+        true
+    } else { false }
+}
+
+priv fn require_draft_project(project: str) needs { std.sys.Fs } fails { DraftError } {
+    if !absolute_path(project) || !draft_directory(project)? {
+        fail DraftError { message: "存在するプロジェクトの絶対パスを指定してください" }
+    }
+}
+
+priv fn canonical_draft_path(project: str) -> str needs { std.sys.Fs } fails { DraftError } {
+    if !absolute_path(project) { fail DraftError { message: "プロジェクトの絶対パスを指定してください" } }
+    std.sys.Fs.resolve(project) catch { e => fail draft_io(e) }
+}
+
+priv fn read_draft_file(project: str, name: str) -> Option<DraftFile>
+    needs { std.sys.Fs } fails { DraftError } {
+    let path = std.path.join(project, name)
+    if name.contains("/") {
+        let parent = std.path.parent(path) ?? fail DraftError { message: "プロジェクトのパスを確認してください" }
+        if !draft_directory(parent)? { return .None }
+    }
+    let .Some(info) = draft_stat(path)? else { return .None }
+    if info.kind != .File || info.nlink > 1 {
+        fail DraftError { message: "通常のファイルを指定してください: $path" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, DRAFT_FILE_LIMIT) catch { e => fail draft_io(e) }
+    let content = bytes.to_str() ?? fail DraftError { message: "UTF-8 のテキストを指定してください: $path" }
+    .Some(DraftFile { name: name.clone(), content })
+}
+
+/// Only the package's declared input names participate in a draft.
+/// Unrelated files in the selected folder are left alone.
+pub fn draft_files(project: str) -> Vec<DraftFile> needs { std.sys.Fs } fails { DraftError } {
+    require_draft_project(project)?
+    let files: Vec<DraftFile> = []
+    for name in ["trainer.toml", "README.md"] {
+        if read_draft_file(project, name)? is .Some(file) { files.push(file) }
+    }
+    for folder in ["tests", "locales"] {
+        let path = std.path.join(project, folder)
+        if !draft_directory(path)? { continue }
+        let entries = std.sys.Fs.list(path) catch { e => fail draft_io(e) }
+        for entry in entries {
+            let name = "$folder/${entry.name}"
+            if !draft_file_name(name) { continue }
+            let file = read_draft_file(project, name)? ?? fail DraftError { message: "編集中にファイルが変わりました: $name" }
+            files.push(file)
+        }
+    }
+    files
+}
+
+priv fn find_draft_file(files: [DraftFile], name: str) -> Option<DraftFile> {
+    for file in files {
+        if file.name == name { return .Some(file.clone()) }
+    }
+    .None
+}
+
+priv fn same_draft_files(left: [DraftFile], right: [DraftFile]) -> bool {
+    if left.len() != right.len() { return false }
+    for file in left {
+        if find_draft_file(right, file.name) != .Some(file.clone()) { return false }
+    }
+    true
+}
+
+priv fn confirm_draft_files(project: str, approved: [DraftFile]) needs { std.sys.Fs } fails { DraftError } {
+    if !same_draft_files(draft_files(project)?, approved) {
+        fail DraftError { message: "確認後にプロジェクトのファイルが変わりました。差分を確認してください" }
+    }
+}
+
+priv fn write_draft_files(project: str, before: [DraftFile], after: [DraftFile])
+    needs { std.sys.Fs } fails { DraftError } {
+    confirm_draft_files(project, before)?
+    for file in after {
+        let prior = find_draft_file(before, file.name)
+        if prior == .Some(file.clone()) { continue }
+        let path = std.path.join(project, file.name)
+        if read_draft_file(project, file.name)? != prior {
+            fail DraftError { message: "反映前にファイルが変わりました: $path" }
+        }
+        if file.name.contains("/") {
+            let parent = std.path.parent(path) ?? fail DraftError { message: "プロジェクトのパスを確認してください" }
+            if !draft_directory(parent)? {
+                std.sys.Fs.make_dir_all(parent) catch { e => fail draft_io(e) }
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(project)) catch { e => fail draft_io(e) }
+            }
+        }
+        std.sys.Fs.write_durable(path, file.content, .Stable) catch { e => fail draft_io(e) }
+    }
+    for file in before {
+        if find_draft_file(after, file.name).is_some() { continue }
+        let path = std.path.join(project, file.name)
+        if read_draft_file(project, file.name)? != .Some(file.clone()) {
+            fail DraftError { message: "削除前にファイルが変わりました: $path" }
+        }
+        std.sys.Fs.remove(path) catch { e => fail draft_io(e) }
+        let parent = std.path.parent(path) ?? fail DraftError { message: "プロジェクトのパスを確認してください" }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) catch { e => fail draft_io(e) }
+    }
+    confirm_draft_files(project, after)?
+}
