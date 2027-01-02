@@ -1,0 +1,79 @@
+namespace gui
+
+@derive(Show)
+pub struct WindowError {
+    pub reason: str,
+}
+
+@repr(C) @derive(Copy)
+priv struct MessageHeader {
+    address: u64 = 0,
+    address_len: u32 = 0,
+    iovec: u64,
+    iovec_count: u64 = 1,
+    control: u64,
+    control_len: u64,
+    flags: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct PollEntry {
+    fd: i32,
+    events: i16 = 1,
+    revents: i16 = 0,
+}
+
+pub extern service Native {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(mut entry: PollEntry, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn send(fd: i32, @ptr data: [u8], size: u64, flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn sendmsg(fd: i32, header: MessageHeader, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, mut header: MessageHeader, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(address: u64) = "free"
+    fn copy_to(dst: u64, @ptr data: [u8], size: u64) -> u64 = "memcpy"
+    fn copy_from(@ptr mut dst: [u8], src: u64, size: u64) -> u64 = "memcpy"
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn truncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn map(address: u64, size: u64, protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn unmap(address: u64, size: u64) -> i32 = "munmap"
+
+    fn image(address: u64, format: i32, width: i32, height: i32, stride: i32) -> u64 = "cairo_image_surface_create_for_data"
+    fn image_status(surface: u64) -> i32 = "cairo_surface_status"
+    fn image_flush(surface: u64) = "cairo_surface_flush"
+    fn image_destroy(surface: u64) = "cairo_surface_destroy"
+    fn paint_create(surface: u64) -> u64 = "cairo_create"
+    fn paint_status(context: u64) -> i32 = "cairo_status"
+    fn paint_destroy(context: u64) = "cairo_destroy"
+    fn paint_color(context: u64, red: f64, green: f64, blue: f64) = "cairo_set_source_rgb"
+    fn paint_rectangle(context: u64, x: f64, y: f64, width: f64, height: f64) = "cairo_rectangle"
+    fn paint_fill(context: u64) = "cairo_fill"
+    fn paint_font(context: u64, family: std.ffi.CStr, slant: i32, weight: i32) = "cairo_select_font_face"
+    fn paint_size(context: u64, size: f64) = "cairo_set_font_size"
+    fn paint_move(context: u64, x: f64, y: f64) = "cairo_move_to"
+    fn paint_text(context: u64, text: std.ffi.CStr) = "cairo_show_text"
+
+    fn xkb_context(flags: u32) -> u64 = "xkb_context_new"
+    fn xkb_context_unref(context: u64) = "xkb_context_unref"
+    fn xkb_keymap(context: u64, address: u64, len: u64, format: u32, flags: u32) -> u64 = "xkb_keymap_new_from_buffer"
+    fn xkb_keymap_unref(keymap: u64) = "xkb_keymap_unref"
+    fn xkb_state(keymap: u64) -> u64 = "xkb_state_new"
+    fn xkb_state_unref(state: u64) = "xkb_state_unref"
+    fn xkb_symbol(state: u64, code: u32) -> u32 = "xkb_state_key_get_one_sym"
+    fn xkb_modifiers(state: u64, down: u32, latched: u32, locked: u32, group_down: u32, group_latched: u32, group_locked: u32) -> u32 = "xkb_state_update_mask"
+    fn xkb_mod_active(state: u64, mod: std.ffi.CStr, components: u32) -> i32 = "xkb_state_mod_name_is_active"
+}
+
+priv fn close_fd(fd: i32) needs { Native } {
+    let _ = Native.close(fd)
+}
+
+priv fn free_mapping(address: u64, len: u64) needs { Native } {
+    let _ = Native.unmap(address, len)
+}
+
+priv fn io_error(action: str, err: std.os.Errno) -> WindowError {
+    WindowError { reason: "$action (errno ${err.code})" }
+}

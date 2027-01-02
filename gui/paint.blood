@@ -1,0 +1,120 @@
+namespace gui
+
+pub linear struct Canvas {
+    priv buffer: u32,
+    priv context: u64,
+}
+
+priv fn destroy_mapping(buffer: Buffer) needs { Native } {
+    Native.image_destroy(buffer.image)
+    free_mapping(buffer.address, buffer.length)
+}
+
+priv fn allocate_buffer(mut wire: Wire, shm: u32, width: u32, height: u32)
+    -> Buffer needs { Native, std.Unsafe } fails { WindowError } {
+    let stride = width * 4
+    let length = stride.to_u64() * height.to_u64()
+    let fd = Native.memfd(c"bloodtrainer-frame", 1) catch { e => fail io_error("Cannot create shared window buffer", e) }
+    defer close_fd(fd)
+    let _ = Native.truncate(fd, length.to_i64()) catch { e => fail io_error("Cannot size shared window buffer", e) }
+    let address = Native.map(0, length, 3, 1, fd, 0) // read/write, shared
+    if address == std.u64.MAX { fail WindowError { reason: "Cannot map shared window buffer" } }
+    let committed = false
+    defer if !committed { free_mapping(address, length) }
+    let image = Native.image(address, 0, width.to_i32(), height.to_i32(), stride.to_i32()) // CAIRO_FORMAT_ARGB32
+    if image == 0 { fail WindowError { reason: "Cannot create Cairo image surface" } }
+    defer if !committed { Native.image_destroy(image) }
+    if Native.image_status(image) != 0 { fail WindowError { reason: "Cairo image surface is invalid" } }
+    let pool = object_id(mut wire)?
+    let id = object_id(mut wire)?
+    wire_send(wire, shm, 0, words([pool, length.to_u32()]), .Some(fd))?
+    request(wire, pool, 0, [id, 0, width, height, stride, 0])? // WL_SHM_FORMAT_ARGB8888
+    request(wire, pool, 1, [])? // wl_buffer retains the pool memory
+    committed = true
+    Buffer { id, width, height, address, length, image }
+}
+
+pub fn Window.begin(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe } fails { WindowError } {
+    if !w.configured { return .None }
+    if w.drawing != 0 { fail WindowError { reason: "A window frame is already being drawn" } }
+
+    // Recycle only buffers released by the compositor. Old-sized busy buffers
+    // remain mapped until their release arrives.
+    let i = 0u64
+    while i < w.buffers.len() {
+        let b = w.buffers[i]
+        if !b.busy && (b.width != w.width || b.height != w.height) {
+            request(w.wire, b.id, 0, [])?
+            let _ = w.buffers.try_remove(i)
+            destroy_mapping(b)
+        } else {
+            i += 1
+        }
+    }
+    let selected: Option<Buffer> = for b in w.buffers {
+        if !b.busy { break .Some(b) }
+    } else { .None }
+    let b = if selected is .Some(b) { b } else {
+        if w.buffers.len() >= 2 { return .None }
+        let b = allocate_buffer(mut w.wire, w.shm, w.width, w.height)?
+        w.buffers.push(b)
+        b
+    }
+    let context = Native.paint_create(b.image)
+    if context == 0 { fail WindowError { reason: "Cannot create Cairo context" } }
+    if Native.paint_status(context) != 0 {
+        Native.paint_destroy(context)
+        fail WindowError { reason: "Cairo context is invalid" }
+    }
+    w.drawing = b.id
+    .Some(Canvas { buffer: b.id, context })
+}
+
+pub fn Canvas.fill(canvas: Canvas, x: f64, y: f64, width: f64, height: f64,
+    red: f64, green: f64, blue: f64) needs { Native } {
+    Native.paint_color(canvas.context, red, green, blue)
+    Native.paint_rectangle(canvas.context, x, y, width, height)
+    Native.paint_fill(canvas.context)
+}
+
+/// Draw left-aligned UTF-8 text at (x, y), with y at the baseline.
+pub fn Canvas.text(canvas: Canvas, x: f64, y: f64, text: str, size: f64,
+    red: f64, green: f64, blue: f64) needs { Native } fails { WindowError } {
+    provide { std.mem.Arena } {
+        let label = std.ffi.CStr.from_str(text) catch { _ => fail WindowError { reason: "Window label contains NUL" } }
+        Native.paint_font(canvas.context, c"Noto Sans CJK JP", 0, 0)
+        Native.paint_size(canvas.context, size)
+        Native.paint_color(canvas.context, red, green, blue)
+        Native.paint_move(canvas.context, x, y)
+        Native.paint_text(canvas.context, label)
+    }
+}
+
+pub fn Window.cancel(mut w: Window, move canvas: Canvas) needs { Native } {
+    let Canvas { buffer, context } = move canvas
+    Native.paint_destroy(context)
+    if w.drawing == buffer { w.drawing = 0 }
+}
+
+pub fn Window.present(mut w: Window, move canvas: Canvas)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let Canvas { buffer, context } = move canvas
+    defer Native.paint_destroy(context)
+    if w.drawing != buffer { fail WindowError { reason: "Window frame is not current" } }
+    w.drawing = 0
+    if Native.paint_status(context) != 0 { fail WindowError { reason: "Cairo drawing failed" } }
+    for i in 0..w.buffers.len() {
+        let b = w.buffers[i]
+        if b.id != buffer { continue }
+        if b.busy || b.width != w.width || b.height != w.height {
+            fail WindowError { reason: "Window frame was replaced during drawing" }
+        }
+        Native.image_flush(b.image)
+        request(w.wire, w.surface, 1, [b.id, 0, 0])? // wl_surface.attach
+        request(w.wire, w.surface, 9, [0, 0, w.width, w.height])? // wl_surface.damage_buffer
+        request(w.wire, w.surface, 6, [])?
+        w.buffers[i].busy = true
+        return
+    }
+    fail WindowError { reason: "Window buffer no longer exists" }
+}

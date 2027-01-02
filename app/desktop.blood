@@ -1,0 +1,143 @@
+namespace bloodtrainer
+
+bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+
+priv struct Desktop {
+    session: core.Session = core.session(),
+    detail: str = "",
+    candidates: Vec<core.RunningGame> = [],
+    cursor: u64 = 0,
+    chosen: Option<core.RunningGame> = .None,
+    pending: bool = false,
+    paused: bool = false,
+    next_scan: u64 = 0,
+    redraw: bool = true,
+}
+
+priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    view.session.stop(gate, now)
+    view.chosen = .None
+    view.candidates.clear()
+    view.paused = true
+    view.detail = reason.clone()
+    view.redraw = true
+}
+
+priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition, move report: Detection, now: u64) {
+    view.pending = false
+    if view.paused { return }
+    view.next_scan = now + 1000000000
+    if view.session.selected is .Some(prior) {
+        if report.selection is .Some(next) && prior.matches(next.game, next.build, def.trainer) { return }
+        halt(mut view, gate, now, "対象が終了したか、ビルドの一致を確認できなくなりました")
+        return
+    }
+    view.redraw = true
+    view.detail = report.detail
+    view.candidates = report.candidates
+    view.cursor = 0
+    if report.selection is .Some(selection) {
+        let items = [core.LiveItem {} for _ in def.features]
+        view.chosen = .Some(selection.game.clone())
+        let _ = view.session.attach(selection, items)
+        view.session.connection = .Waiting
+    } else {
+        view.session.connection = report.state
+        view.paused = report.state == .Disconnected
+    }
+}
+
+priv fn update_detection(mut view: Desktop, gate: core.TransferGate, d: Detector, def: core.Definition, now: u64) {
+    if d.replies.try_recv() is .Ok(reply) { receive(mut view, gate, def, move reply, now) }
+    if view.paused || view.pending || !view.candidates.is_empty() || now < view.next_scan { return }
+    view.pending = d.requests.try_send(view.chosen.clone()).is_ok()
+}
+
+priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u64) {
+    if key == 0xffc9 { // F12
+        halt(mut view, gate, now, "全停止しました")
+        return
+    }
+    if key == 'r' && !view.pending && view.session.selected.is_none() && view.session.stopping == .Ready {
+        view.paused = false
+        view.chosen = .None
+        view.candidates.clear()
+        view.next_scan = 0
+    }
+    if view.candidates.is_empty() { return }
+    if key == 0xff52 && view.cursor > 0 { view.cursor -= 1 }
+    if key == 0xff54 && view.cursor + 1 < view.candidates.len() { view.cursor += 1 }
+    if key == 0xff0d {
+        view.chosen = .Some(view.candidates[view.cursor].clone())
+        view.candidates.clear()
+        view.next_scan = 0
+    }
+    view.redraw = true
+}
+
+priv fn desktop_loop(mut owner: Owner, d: Detector, definition: Option<core.Definition>)
+    needs { DesktopIO } fails { gui.WindowError, OwnerError } {
+    let window = gui.open()?
+    defer gui.close(move window)
+    let view = Desktop {}
+    let gate = core.transfer_gate()
+    if definition.is_some() { view.session.connection = .Waiting }
+    loop {
+        if owner_poll(mut owner)? {
+            window.reshow()?
+            view.redraw = true
+        }
+        let event = window.poll(15)?
+        let now = std.sys.Clock.now()
+        if event is .Some(input) {
+            if input is .Close { break }
+            if input is .Resize { view.redraw = true }
+            if input is .Key { key, pressed, .. } && pressed {
+                if key == 0xff1b { break }
+                desktop_key(mut view, gate, key, now)
+            }
+        }
+        if definition is .Some(def) { update_detection(mut view, gate, d, def, now) }
+        if view.redraw && window.begin()? is .Some(canvas) {
+            paint_desktop(canvas, view, definition, window.width.to_f64(), window.height.to_f64()) catch { e => {
+                window.cancel(move canvas)
+                fail e
+            } }
+            window.present(move canvas)?
+            view.redraw = false
+        }
+    }
+    view.session.stop(gate, std.sys.Clock.now())
+}
+
+priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks } fails { std.sys.IoError, gui.WindowError, OwnerError } {
+    if !args.is_empty() && args.len() != 2 { return error(false, 2, "arguments", USAGE)? }
+    let endpoint = std.sys.Fs.resolve(gui.endpoint()?)?
+    let owner = match claim_owner(endpoint)? {
+        .Owned(o) => o,
+        .Activated => return 0,
+        .DifferentDesktop => return error(false, 1, "Wayland", "BloodTrainer is already running on another desktop")?,
+    }
+    defer owner_close(move owner)
+    let definition: Option<core.Definition> = .None
+    if !args.is_empty() {
+        let path = args[1]
+        let raw = std.sys.Fs.read_regular_bounded(path, DEFINITION_LIMIT) catch { e => return file_error(false, path, e)? }
+        let text = raw.to_str() ?? return error(false, 2, path, "definition must be UTF-8")?
+        let parsed = core.parse_definition(text, path) catch { e => return definition_problem(false, e)? }
+        definition = .Some(parsed)
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) { return error(false, 1, "HOME", "absolute home directory required")? }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let data = if std.path.is_abs(xdg) { xdg } else { std.path.join(home, ".local/share") }
+    let d = detector()
+    defer release_detector(move d)
+    scope {
+        let worker = fork { detect_worker(d, home, data, definition) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer d.requests.close()
+        desktop_loop(mut owner, d, definition)?
+    }
+    0
+}
