@@ -188,7 +188,7 @@ static void instruments(const Harbor *h)
     box(449, 107, 140, 10, PANEL);
     box(449, 107, width, 10, MINT);
     text(632, 81, SMALL, MUTED, "SPEED");
-    text(631, 99, NUMBER, PAPER, "%.1fx", g->speed);
+    text(631, 99, NUMBER, PAPER, "%.2fx", g->speed);
     text(799, 81, SMALL, MUTED, "GAME TIME");
     text(798, 99, NUMBER, PAPER, "%02d:%02d.%02d", (int)g->clock / 60,
          (int)g->clock % 60, (int)(g->clock * 100) % 100);

@@ -101,6 +101,7 @@ priv fn input_change(mut view: Desktop, def: core.Definition, key: u32) {
 priv fn outcome(result: core.ChangeResult) -> str {
     let message = match result.effect {
         .Applied => "反映確認済み",
+        .RestoreWarning => "元の値には戻せません。再確認してください",
         .HoldFailed => "固定できません。3周期連続で不一致",
         .Unchanged => "同じ値のため変更なし",
         .ChangedSinceDisplay => "実測値が変わりました。再操作してください",

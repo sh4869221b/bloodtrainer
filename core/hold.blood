@@ -45,7 +45,7 @@ pub fn Session.hold_count(s: Session) -> u64 {
 /// release cancels its transfer and dispatch waits for worker completion.
 pub fn Session.begin_hold(mut s: Session, gate: TransferGate, features: [Feature], index: u64,
     goal: Goal, now: u64) -> Admission {
-    if s.stopping != .Ready || s.consent != .Some(.Change) { return .Stopped }
+    if s.review.phase != .Idle || s.stopping != .Ready || s.consent != .Some(.Change) { return .Stopped }
     if index >= s.items.len() || index >= features.len() { return .Disabled }
     let row = s.items[index]
     if row.access != .Writable || row.uncertain { return .Disabled }
@@ -63,12 +63,17 @@ pub fn Session.begin_hold(mut s: Session, gate: TransferGate, features: [Feature
 
 pub fn Session.schedule(mut s: Session, visible: bool, now: u64) {
     if s.active.is_some() || s.stopping != .Ready || s.consent.is_none() { return }
+    if s.review.phase != .Idle {
+        advance_review(mut s)
+        if s.review.phase != .Choosing { return }
+    }
     for i in 0..s.items.len() {
         let .Some(hold) = s.items[i].hold else { continue }
         if now < hold.due { continue }
+        let .Some(from) = s.items[i].current() else { s.items[i].hold = .None; continue }
         let admission = s.submit(i, .Freeze)
         if admission == .Accepted {
-            let order = Order { action: .Hold(hold.goal), from: hold.target, target: hold.target }
+            let order = Order { action: .Hold(hold.goal), from, target: hold.target }
             let last = s.pending.len() - 1
             s.pending[last].order = .Some(order)
         } else if admission != .Busy {

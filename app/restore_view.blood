@@ -1,0 +1,80 @@
+namespace bloodtrainer
+
+priv fn review_key(mut view: Desktop, key: u32) {
+    let phase = view.session.review.phase
+    if phase != .Choosing { return }
+    let count = view.session.review.rows.len()
+    if count > 0 && view.review_cursor >= count { view.review_cursor = count - 1 }
+    if key == 0xff52 && view.review_cursor > 0 { view.review_cursor -= 1 }
+    if key == 0xff54 && view.review_cursor + 1 < count { view.review_cursor += 1 }
+    if key == 0x20 { view.session.toggle_restore(view.review_cursor) }
+    if key == 0xff0d || key == 0xff8d { view.session.restore_selected() }
+    if key == 'l' { view.session.keep_changes() }
+    if key == 0xff1b { view.session.cancel_review() }
+    if key == 'a' && view.review_cursor < count {
+        let index = view.session.review.rows[view.review_cursor].index
+        let _ = view.session.acknowledge(index)
+    }
+    view.redraw = true
+}
+
+priv fn start_review(mut view: Desktop, gate: core.TransferGate, destination: core.Destination, now: u64) {
+    clear_input(mut view)
+    view.review_cursor = 0
+    if !view.session.begin_review(gate, destination, now) {
+        view.message = "復元できる値がないか、処理が完了していません"
+    }
+}
+
+priv fn paint_review(c: gui.Canvas, view: Desktop, def: core.Definition, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let review = view.session.review
+    let title = match review.destination {
+        .Item(_) => "変更前の値に戻す",
+        .Switch => "切り替え前の復元",
+        .Exit => "終了前の復元",
+    }
+    c.text(32.0, 112.0, title, 24.0, 0.98, 0.98, 1.0)?
+    if review.phase != .Choosing {
+        let status = if review.phase == .Applying { "選択した項目を復元しています" } else { "処理を停止して現在値を確認しています" }
+        c.text(32.0, 158.0, status, 16.0, 0.78, 0.82, 0.87)?
+        return
+    }
+    c.text(32.0, 148.0, label(def.trainer.name, 50), 16.0, 0.70, 0.76, 0.82)?
+    c.fill(28.0, 172.0, width - 56.0, 36.0, 0.13, 0.145, 0.175)
+    c.text(44.0, 196.0, "復元する項目", 13.0, 0.70, 0.76, 0.82)?
+    c.text(width * 0.48, 196.0, "現在値", 13.0, 0.70, 0.76, 0.82)?
+    c.text(width * 0.72, 196.0, "復元先", 13.0, 0.70, 0.76, 0.82)?
+    let max_rows = if height > 330.0 { ((height - 330.0) / 42.0).to_u64() } else { 0u64 }
+    let cursor = if review.rows.is_empty() { 0u64 } else { std.num.min(view.review_cursor, review.rows.len()-1) }
+    let first = if cursor < max_rows { 0u64 } else { cursor + 1 - max_rows }
+    for i in first..std.num.min(review.rows.len(), first + max_rows) {
+        let offer = review.rows[i]
+        let y = 208.0 + 42.0 * (i - first).to_f64()
+        if i == cursor {
+            c.fill(28.0, y, width - 56.0, 41.0, 0.18, 0.19, 0.23)
+            c.fill(28.0, y, 3.0, 41.0, 1.0, 0.36, 0.32)
+        }
+        let row = view.session.items[offer.index]
+        let mark = if offer.selected { "■" } else { "□" }
+        let current = if offer.available { offer.current.display() }
+            else if row.uncertain && row.current() is .Some(v) { v.display() }
+            else { "復元不可" }
+        c.text(44.0, y + 28.0, "$mark    ${label(def.features[offer.index].name, 30)}", 16.0, 0.94, 0.94, 0.96)?
+        c.text(width * 0.48, y + 28.0, current, 15.0, 0.83, 0.85, 0.90)?
+        c.text(width * 0.72, y + 28.0, offer.original.display(), 15.0, 0.58, 0.90, 0.78)?
+    }
+    let note = if review.message.is_empty() { "固定は自動で再開しません" } else { review.message.clone() }
+    if !review.rows.is_empty() {
+        let row = view.session.items[review.rows[cursor].index]
+        if row.uncertain {
+            note = if row.reconnect { "結果不明です。F12 で全停止して再接続してください" }
+                else { "結果不明です。再取得した現在値を確認して A を押してください" }
+        }
+    }
+    c.text(30.0, height - 90.0, label(note, 105), 14.0, 1.0, 0.75, 0.57)?
+    c.text(30.0, height - 56.0, "↑ ↓   項目移動     Space   選択     Enter   選択分を復元     Esc   取消", 14.0, 0.87, 0.90, 0.93)?
+    if !(review.destination is .Item(_)) {
+        c.text(30.0, height - 25.0, "L   変更を残して続行", 14.0, 0.82, 0.85, 0.89)?
+    }
+}

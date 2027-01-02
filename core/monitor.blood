@@ -24,8 +24,10 @@ pub fn Session.refresh_due(s: Session, visible: bool, now: u64) -> bool {
 
 priv fn invalidate_item(mut s: Session, index: u64) {
     if s.items[index].uncertain { s.items[index].reconnect = true }
+    s.items[index].writable_on_ack = false
     s.items[index].hold = .None
     s.items[index].last = .None
+    s.items[index].origin = .Empty
     s.items[index].access = .ReadOnly
     s.pending.retain(|work| work.item != index || !changes(work.kind))
 }
@@ -60,6 +62,7 @@ priv fn accept_samples(mut s: Session, features: [Feature], move frame: Snapshot
     s.measured = frame.measured
     s.time = frame.time
     refresh_access(mut s)
+    refresh_offers(mut s)
     true
 }
 

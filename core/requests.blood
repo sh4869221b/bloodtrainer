@@ -2,7 +2,7 @@ namespace core
 
 pub fn Session.change(mut s: Session, features: [Feature], index: u64, action: Action)
     -> Admission fails { InvalidNumber } {
-    if action is .Hold(_) { return .Disabled }
+    if s.review.phase != .Idle || action is .Hold(_) | .Restore { return .Disabled }
     if index >= s.items.len() || index >= features.len() || s.consent != .Some(.Change) { return .Disabled }
     let row = s.items[index]
     if row.hold.is_some() || row.uncertain || row.access == .ReadOnly { return .Disabled }
@@ -25,14 +25,23 @@ pub fn Session.operation(s: Session) -> Option<Operation> {
     let reading = row.reading?
     if work.kind == .Freeze && (row.hold.is_none() || row.access != .Writable) { return .None }
     if row.uncertain || reading.conflict || !(row.access is .Writable | .Unverified) { return .None }
+    let order = work.order?
+    if order.action == .Restore && (s.review.phase != .Applying || row.origin != .Saved(order.target)) { return .None }
     .Some(Operation {
-        work: work.clone(), selection: s.selected.clone()?, access: row.access, order: work.order?,
+        work: work.clone(), selection: s.selected.clone()?, access: row.access, order, capture: row.origin == .Empty,
         reference: reading.reference.clone()?,
     })
 }
 
-priv fn block_unknown(mut s: Session, i: u64) {
+priv fn block_unknown(mut s: Session, i: u64, effect: Effect) {
     s.items[i].uncertain = true
+    // A late reply can prove transfer capability, but it cannot refresh the
+    // current value or authorize any action before the user checks it.
+    s.items[i].writable_on_ack = match effect {
+        .Applied | .Mismatch => true,
+        .Partial | .Unknown | .Replaced | .Denied => false,
+        _ => s.items[i].access == .Writable,
+    }
     if s.items[i].access == .Writable { s.items[i].access = .Unverified }
     s.items[i].hold = .None
     s.items[i].uncertain_at = s.measured
@@ -46,7 +55,13 @@ pub fn Session.acknowledge(mut s: Session, i: u64) -> bool {
     if !row.uncertain || row.reconnect || row.current().is_none() || s.measured <= row.uncertain_at {
         return false
     }
+    if row.writable_on_ack && row.access == .Unverified {
+        s.items[i].access = .Writable
+        refresh_access(mut s)
+    }
     s.items[i].uncertain = false
+    s.items[i].writable_on_ack = false
+    if s.items[i].origin == .Lost { s.items[i].origin = .Empty }
     true
 }
 
@@ -55,15 +70,16 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
     let done = s.complete(gate, reply.work.id, now)
     if done == .Obsolete || s.selected.is_none() { return done }
     let index = reply.work.item
+    remember_original(mut s.items[index], features[index], reply, done)
+    let restoring = reply.work.order is .Some(order) && order.action == .Restore
     if done != .Current {
-        if reply.result.effect == .Denied {
-            s.items[index].access = .ReadOnly
-            s.items[index].denied = true
-            s.items[index].hold = .None
+        if reply.result.effect is .Denied | .Replaced {
+            invalidate_item(mut s, index)
+            if reply.result.effect == .Denied { s.items[index].denied = true }
             refresh_access(mut s)
         }
         if done == .Expired || (reply.result.effect is .Partial | .Unknown) {
-            block_unknown(mut s, index)
+            block_unknown(mut s, index, reply.result.effect)
             if reply.frame is .Some(frame) && s.items[index].reading is .Some(before) &&
                 !before.same_target(frame.rows[index]) {
                 invalidate_item(mut s, index)
@@ -77,11 +93,12 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
         if reply.work.kind == .Freeze && !(reply.result.effect is .Applied | .Unchanged | .Mismatch | .Cancelled) {
             s.items[index].hold = .None
         }
+        if restoring && s.review.phase == .Applying { restore_failed(mut s) }
         return done
     }
     // The first readback may already belong to a replacement. Mark the
     // operation uncertain before invalidating its original reference.
-    if reply.result.effect is .Partial | .Unknown { block_unknown(mut s, index) }
+    if reply.result.effect is .Partial | .Unknown { block_unknown(mut s, index, reply.result.effect) }
     if reply.frame is .Some(frame) {
         let _ = accept_samples(mut s, features, move frame)
     }
@@ -90,12 +107,12 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
             if s.items[index].access == .Unverified { s.items[index].access = .Writable }
         },
         .Denied => {
-            s.items[index].access = .ReadOnly
+            invalidate_item(mut s, index)
             s.items[index].denied = true
-            s.items[index].hold = .None
         },
         _ => (),
     }
+    if restoring { restore_completed(mut s, index, reply.result.effect) }
     if reply.work.kind == .Freeze {
         finish_hold(mut s.items[index], reply.result, reply.work.started, now)
     } else {

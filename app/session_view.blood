@@ -90,6 +90,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(50.0, 240.0, "bloodtrainer --file trainer.toml", 18.0, 0.99, 0.73, 0.63)?
         return
     }
+    if view.session.review.phase != .Idle {
+        paint_review(c, view, def, width, height)?
+        return
+    }
     let status = match view.session.stopping {
         .Draining => "停止中",
         .Unconfirmed => "停止未確認",
@@ -100,6 +104,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     c.text(30.0, 140.0, "${label(def.game.executable, 32)}       ${label(def.trainer.id, 24)}   v${version.major}.${version.minor}.${version.patch}", 14.0, 0.68, 0.72, 0.79)?
     c.fill(width - 181.0, 85.0, 153.0, 36.0, 0.17, 0.19, 0.23)
     c.text(width - 164.0, 109.0, status, 15.0, 1.0, 0.76, 0.64)?
+    if view.has_next && width >= 625.0 { c.text(246.0, 38.0, "Tab   次の定義", 14.0, 0.74, 0.79, 0.84)? }
     if view.session.selected is .Some(s) {
         c.text(30.0, 176.0, "Build  ${label(s.build, 18)}      PID  ${s.game.pid}      ${s.game.route}  /  ${s.game.launch_order}", 14.0, 0.56, 0.87, 0.78)?
     } else {
@@ -162,10 +167,14 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     if height >= 350.0 {
         if monitoring {
             let row = view.session.items[view.cursor]
+            let warning = row.cannot_restore(def.features[view.cursor])
+            let action = if warning { "元の値には戻せません" }
+                else if !row.uncertain && row.access == .Writable && row.origin is .Saved(v) { "R   ${v.display()} に復元" } else { "" }
             let detail = if !view.message.is_empty() { view.message.clone() }
                 else if row.last is .Some(result) { outcome(result) } else { "" }
-            c.text(30.0, height - 83.0, label(instruction(view, def), 116), 15.0, 0.97, 0.80, 0.62)?
-            c.text(30.0, height - 53.0, label(detail, 123), 14.0, 0.70, 0.86, 0.90)?
+            c.text(30.0, height - 83.0, label(instruction(view, def), 180), 15.0, 0.97, 0.80, 0.62)?
+            c.text(30.0, height - 53.0, label(detail, 90), 14.0, 0.70, 0.86, 0.90)?
+            c.text(width - 220.0, height - 53.0, action, 14.0, 1.0, 0.74, 0.56)?
         }
         let footer = if monitoring { "↑ ↓   項目選択       M   監視       F12   許可撤回・全停止" }
             else { "R   再検出        ${def.features.len()} 項目" }

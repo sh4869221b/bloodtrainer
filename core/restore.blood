@@ -1,0 +1,216 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Empty, Saved(Scalar), Outside, Lost }
+
+pub fn LiveItem.cannot_restore(row: LiveItem, feature: Feature) -> bool {
+    let .Some(bounds) = feature.restore else { return false }
+    match row.origin {
+        .Outside | .Lost => true,
+        .Saved(_) => false,
+        .Empty => if row.current() is .Some(value) { !bounds.contains(value) } else { false },
+    }
+}
+
+priv fn remember_original(mut row: LiveItem, feature: Feature, reply: TransferReport, done: Completion) {
+    let .Some(bounds) = feature.restore else { return }
+    let .Some(order) = reply.work.order else { return }
+    match reply.result.effect {
+        .Partial | .Unknown => { row.origin = .Lost; return },
+        .Replaced => { row.origin = .Empty; return },
+        .Unchanged if done != .Current => return,
+        .Applied | .Mismatch | .Unchanged => (),
+        _ => return,
+    }
+    if order.action == .Restore {
+        if done == .Current && reply.result.effect != .Mismatch { row.origin = .Empty }
+        return
+    }
+    if row.origin != .Empty { return }
+    if reply.prior is .Some(value) {
+        row.origin = if bounds.contains(value) { .Saved(value) } else { .Outside }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Destination { Item(u64), Switch, Exit }
+
+@derive(Copy, Eq, Show)
+pub enum ReviewPhase { Idle, Pausing, Reading, Choosing, Applying, Done }
+
+@derive(Copy)
+pub struct RestoreOffer {
+    pub index: u64,
+    pub original: Scalar,
+    pub current: Scalar,
+    pub selected: bool,
+    pub available: bool = true,
+}
+
+pub struct RestoreReview {
+    pub phase: ReviewPhase = .Idle,
+    pub destination: Destination = .Exit,
+    pub rows: Vec<RestoreOffer> = [],
+    pub message: str = "",
+}
+
+priv fn matches_item(destination: Destination, index: u64) -> bool {
+    if destination is .Item(i) { i == index } else { true }
+}
+
+priv fn can_restore(row: LiveItem) -> bool {
+    row.origin is .Saved(_) && row.access == .Writable && !row.uncertain && row.current().is_some()
+}
+
+/// The caller selects a destination only. All execution scopes share this
+/// pause, re-observation and explicit restoration decision.
+pub fn Session.begin_review(mut s: Session, gate: TransferGate, destination: Destination, now: u64) -> bool {
+    if s.stopping == .Unconfirmed || s.disconnecting || s.review.phase != .Idle { return false }
+    if destination is .Item(i) {
+        if s.stopping != .Ready || i >= s.items.len() || !can_restore(s.items[i]) { return false }
+        if s.active is .Some(w) && w.kind == .Manual { return false }
+        for w in s.pending { if w.kind == .Manual { return false } }
+        s.release(gate, .Some(i), now)
+    } else {
+        s.release(gate, .None, now)
+        s.pending.clear()
+        // A transfer already claimed by the worker must finish normally so
+        // the restoration prompt can include its actual pre-change value.
+        if s.active is .Some(w) && w.kind == .Manual {
+            let (_, cancelled) = gate.allowed.compare_exchange(w.id, 0u64, .AcqRel, .Acquire)
+            if cancelled { cancel_active(mut s, gate, now) }
+        }
+    }
+    s.review = RestoreReview { destination, phase: .Pausing }
+    if s.consent.is_none() && s.active.is_none() { s.review.phase = .Done }
+    true
+}
+
+priv fn finish_review(mut s: Session) {
+    if s.review.destination is .Item(_) { s.review = RestoreReview {} }
+    else { s.review.phase = .Done }
+}
+
+priv fn refresh_offers(mut s: Session) {
+    if s.review.phase == .Reading {
+        let single = s.review.destination is .Item(_)
+        for item in s.items {
+            if item.uncertain {
+                s.review = RestoreReview {}
+                return
+            }
+        }
+        for i in 0..s.items.len() {
+            if !matches_item(s.review.destination, i) { continue }
+            let item = s.items[i]
+            let .Saved(original) = item.origin else { continue }
+            let current = item.current() ?? continue
+            let available = can_restore(item)
+            s.review.rows.push(RestoreOffer { index: i, original, current, selected: single && available, available })
+        }
+        if s.review.rows.is_empty() {
+            finish_review(mut s)
+            return
+        }
+        s.review.phase = .Choosing
+    }
+    if s.review.phase != .Choosing { return }
+    for i in 0..s.review.rows.len() {
+        let offer = s.review.rows[i]
+        let item = s.items[offer.index]
+        if !can_restore(item) || item.origin != .Saved(offer.original) {
+            s.review.rows[i].available = false
+            s.review.rows[i].selected = false
+            continue
+        }
+        let value = item.current() ?? continue
+        s.review.rows[i].available = true
+        if !value.number_equal(offer.current) {
+            s.review.rows[i].current = value
+            s.review.rows[i].selected = false
+            s.review.message = "現在値が変わりました。対象を再選択してください"
+        }
+    }
+}
+
+pub fn Session.toggle_restore(mut s: Session, index: u64) {
+    if s.review.phase == .Choosing && index < s.review.rows.len() && s.review.rows[index].available {
+        s.review.rows[index].selected = !s.review.rows[index].selected
+    }
+}
+
+pub fn Session.cancel_review(mut s: Session) {
+    if s.review.phase == .Choosing { s.review = RestoreReview {} }
+}
+
+pub fn Session.keep_changes(mut s: Session) {
+    if s.review.phase != .Choosing || s.review.destination is .Item(_) { return }
+    for item in s.items {
+        if item.uncertain { s.review.message = "結果不明の項目を確認してください"; return }
+    }
+    finish_review(mut s)
+}
+
+pub fn Session.restore_selected(mut s: Session) {
+    if s.review.phase != .Choosing || s.stopping != .Ready { return }
+    for item in s.items {
+        if item.uncertain { s.review.message = "結果不明の項目を確認してください"; return }
+    }
+    for offer in s.review.rows {
+        if offer.selected && offer.available {
+            s.review.phase = .Applying
+            s.review.message = ""
+            return
+        }
+    }
+    s.review.message = "Space で復元する項目を選んでください"
+}
+
+priv fn restore_failed(mut s: Session) {
+    s.review.phase = .Choosing
+    s.review.message = "復元を中断しました。未復元の項目を再確認してください"
+    for i in 0..s.review.rows.len() { s.review.rows[i].selected = false }
+    refresh_offers(mut s)
+}
+
+// Admit one restore at a time; never queue the rest of a batch behind it.
+priv fn advance_review(mut s: Session) {
+    if s.review.phase == .Pausing {
+        let read = s.submit(0, .Observe)
+        if read is .Accepted | .Busy { s.review.phase = .Reading }
+        return
+    }
+    if s.review.phase != .Applying { return }
+    for offer in s.review.rows {
+        if !offer.selected { continue }
+        let item = s.items[offer.index]
+        if !can_restore(item) || item.origin != .Saved(offer.original) ||
+            !(item.current() is .Some(value) && value.number_equal(offer.current)) {
+            restore_failed(mut s)
+            return
+        }
+        let index = offer.index
+        let order = Order { from: offer.current, target: offer.original, action: .Restore }
+        if queue_work(mut s, index, .Manual) != .Accepted {
+            restore_failed(mut s)
+            return
+        }
+        let last = s.pending.len() - 1
+        s.pending[last].order = .Some(order)
+        return
+    }
+    finish_review(mut s)
+}
+
+priv fn restore_completed(mut s: Session, index: u64, effect: Effect) {
+    if s.review.phase != .Applying { return }
+    if !(effect is .Applied | .Unchanged) {
+        restore_failed(mut s)
+        return
+    }
+    s.review.rows.retain(|offer| offer.index != index)
+    for offer in s.review.rows {
+        if offer.selected { return }
+    }
+    finish_review(mut s)
+}
