@@ -47,9 +47,9 @@ priv fn transfer_effect(count: u64, width: u64) -> Option<Effect> {
 }
 
 priv fn transfer_once(fd: std.os.Fd, gate: TransferGate, work: Work, address: u64, requested: Scalar)
-    -> Option<ChangeResult> needs { std.sys.Clock, std.os.Libc } {
+    -> Option<ChangeResult> needs { std.sys.Clock, std.os.Libc, SupervisorClock } {
     let bytes = requested.encode_le()
-    if !gate.claim(work, std.sys.Clock.now()) {
+    if !gate.claim_live(work, std.sys.Clock.now()) {
         return .Some(ChangeResult { effect: .Cancelled, requested })
     }
     // ReadWriteNoFollow did not open with O_APPEND. Fs.write_at completes
@@ -65,7 +65,7 @@ priv fn transfer_once(fd: std.os.Fd, gate: TransferGate, work: Work, address: u6
 /// Only an admitted GUI operation for the selected game can reach this worker.
 /// A partial transfer is final: never issue a second write for the remaining bytes.
 pub fn execute_change(library: Library, def: Definition, op: Operation, gate: TransferGate)
-    -> TransferReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    -> TransferReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SupervisorClock } {
     let index = selected_build(library, def, op.selection) catch { e => return failed_move(op, move e, false) }
     let game = op.selection.game
     let build = def.builds[index]

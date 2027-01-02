@@ -290,6 +290,7 @@ priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, 
         return
     }
     if key == 'r' && view.paused {
+        if !allow_reconnect(view, engine.gate) { return }
         view.paused = false
         view.probe.polling = 0
         view.probe.message = ""

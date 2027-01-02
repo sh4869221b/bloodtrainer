@@ -1,0 +1,83 @@
+namespace bloodtrainer
+
+priv fn control_client(runtime: str, leaf: str, command: u8, endpoint: str) -> i32
+    needs { OwnerUnix } fails { OwnerError, std.os.Errno } {
+    let address = control_address(std.path.join(runtime, leaf))?
+    let fd = owner_socket()?
+    try {
+        let _ = OwnerUnix.connect(fd, address, address.len().to_u32())?
+        if !owner_send(fd, control_message(command, endpoint))? { fail std.os.Errno { code: std.os.EIO } }
+    } catch { e => { let _ = OwnerUnix.close(fd); fail e } }
+    fd
+}
+
+priv fn control_response(fd: i32) -> u8 needs { OwnerUnix } fails { std.os.Errno } {
+    let reply: [u8; 1] = [0]
+    assert OwnerUnix.recv(fd, mut reply, 1, MSG_TRUNC)? == 1
+    reply[0]
+}
+
+test "overlay accepts only same-desktop display requests in reception order" {
+    provide { std.sys.Host, std.os.Libc, OwnerUnix } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-overlay-ipc")?
+        defer std.r#test.TempDir.close(move temp)?
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let abs = owner_address("bloodtrainer-test-${std.os.current_pid()}-overlay")
+        let endpoint = "/run/user/test/wayland-0"
+        let .Owned(owner) = claim_owner_at(abs, endpoint, OwnerUnix.uid())? else { assert false; return }
+        defer owner_close(move owner)
+        owner_controls(mut owner, runtime)?
+        let first = control_client(runtime, OVERLAY_SOCKET, COMMAND_TOGGLE, endpoint)?
+        defer { let _ = OwnerUnix.close(first) }
+        let second = control_client(runtime, OVERLAY_SOCKET, COMMAND_HIDE, endpoint)?
+        defer { let _ = OwnerUnix.close(second) }
+        let foreign = control_client(runtime, OVERLAY_SOCKET, COMMAND_TOGGLE, "/run/user/test/wayland-1")?
+        defer { let _ = OwnerUnix.close(foreign) }
+        let stop = control_client(runtime, OVERLAY_SOCKET, COMMAND_STOP, endpoint)?
+        defer { let _ = OwnerUnix.close(stop) }
+        assert owner_overlay_poll(mut owner, .Ready)? == [.Toggle, .Hide]
+        assert control_response(first)? == REPLY_ACCEPTED
+        assert control_response(second)? == REPLY_ACCEPTED
+        assert control_response(foreign)? == REPLY_DIFFERENT
+        assert control_response(stop)? == REPLY_INVALID
+
+        let hide = control_client(runtime, OVERLAY_SOCKET, COMMAND_HIDE, endpoint)?
+        defer { let _ = OwnerUnix.close(hide) }
+        let unsupported = control_client(runtime, OVERLAY_SOCKET, COMMAND_TOGGLE, endpoint)?
+        defer { let _ = OwnerUnix.close(unsupported) }
+        assert owner_overlay_poll(mut owner, .Unsupported)? == [.Hide]
+        assert control_response(hide)? == REPLY_ACCEPTED
+        assert control_response(unsupported)? == REPLY_UNSUPPORTED
+
+        let queued = control_client(runtime, OVERLAY_SOCKET, COMMAND_TOGGLE, endpoint)?
+        defer { let _ = OwnerUnix.close(queued) }
+        owner_overlay_discard(mut owner)?
+        assert control_response(queued)? == REPLY_DISCONNECTED
+        assert owner_overlay_poll(mut owner, .Ready)?.is_empty()
+    }
+}
+
+test "control listener recovers a stale owned socket without replacing other entries" {
+    provide { std.sys.Host, std.os.Libc, OwnerUnix } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-ipc-path")?
+        defer std.r#test.TempDir.close(move temp)?
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let leaf = OVERLAY_SOCKET
+        let path = std.path.join(runtime, leaf)
+        let endpoint = "/run/user/test/wayland-0"
+
+        std.sys.write_text(path, "existing file")?
+        assert (try control_listen(runtime, leaf, endpoint)) is .Err(_)
+        assert std.bytes.eq(std.sys.Fs.read(path)?, "existing file")
+        std.sys.Fs.remove(path)?
+        let stale = control_listen(runtime, leaf, endpoint)?
+        assert (try control_listen(runtime, leaf, endpoint)) is .Err(_)
+        let _ = OwnerUnix.close(stale.listener)
+        assert std.sys.Fs.exists(path)?
+        let replacement = control_listen(runtime, leaf, endpoint)?
+        control_close(move replacement)
+        assert !std.sys.Fs.exists(path)?
+    }
+}

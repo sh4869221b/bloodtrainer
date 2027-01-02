@@ -2,7 +2,7 @@ namespace bloodtrainer
 
 // Linux x86-64 Unix-domain SOCK_SEQPACKET keeps messages whole, and the
 // abstract listener's address belongs to the process only while its socket is open.
-extern service OwnerUnix {
+shareable extern service OwnerUnix {
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
     fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
@@ -28,6 +28,7 @@ pub struct Owner {
     priv endpoint: str,
     priv uid: u32,
     priv pending: Vec<OwnerClient> = [],
+    priv overlay: Option<ControlServer> = .None,
 }
 
 pub enum OwnerClaim { Owned(Owner), Activated, DifferentDesktop }
@@ -160,10 +161,13 @@ priv fn owner_read(client: OwnerClient, owner: Owner) -> Option<bool> needs { Ow
         .Ok(n) => {
             if n <= 0 || n.to_u64() > MAX_ENDPOINT { return .Some(false) }
             let bytes = packet[0..n.to_u64()]
-            let same = std.bytes.eq(bytes, owner.endpoint)
+            // A leading NUL queries ownership without activating the GUI.
+            let probe = bytes[0] == 0
+            let endpoint = if probe { bytes[1..bytes.len()] } else { bytes }
+            let same = std.bytes.eq(endpoint, owner.endpoint)
             let response: [u8; 1] = [if same { 1 } else { 2 }]
             let sent = (try owner_send(client.fd, response)) is .Ok(true)
-            .Some(same && sent)
+            .Some(!probe && same && sent)
         },
         .Err(e) => {
             if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .None } else { .Some(false) }
@@ -213,7 +217,8 @@ pub fn owner_poll(mut owner: Owner) -> bool needs { OwnerIO } fails { OwnerError
     activated
 }
 
-pub fn owner_close(move owner: Owner) needs { OwnerIO } {
+pub fn owner_close(move owner: Owner) needs { OwnerIO, std.os.Libc, std.sys.Stdio } {
+    if owner.overlay is .Some(server) { control_close(move server) }
     for client in owner.pending { let _ = OwnerUnix.close(client.fd) }
     let _ = OwnerUnix.close(owner.listener)
 }

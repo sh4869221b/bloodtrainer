@@ -31,7 +31,7 @@ priv fn cash_trial() -> TrialChoice {
 }
 
 test "Inspector trial rejects an unchecked build, a stale confirmation and unusable write or identity ranges" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.os.Libc, SupervisorClock } {
         let job = trial_inspection()
         let choice = cash_trial()
         assert validated_trial(job, choice)?.range.start == 0x2000
@@ -186,7 +186,7 @@ test "single trial edits keep only their first permissible origin and identity l
 test "an Inspector trial has one transfer permit, conflicts with a definition and is cancelled by all-stop" {
     // Use a local test file for the real transfer primitive, without touching
     // any game process. The first write comes from a single Session admission.
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, SupervisorClock } {
         let temp = std.r#test.TempDir.with_prefix("bloodtrainer-trial-gate")?
         defer std.r#test.TempDir.close(move temp)?
         let file = temp.join("value")?

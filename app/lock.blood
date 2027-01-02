@@ -1,0 +1,170 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum LockState { Unknown, Unlocked, Locked }
+
+@derive(Copy, std.Json)
+priv struct HyprLock { locked: bool }
+
+priv const LOCK_POLL_NS: u64 = 100000000
+priv const LOCK_REPLY_NS: u64 = 250000000
+priv const LOCK_MAX_REPLY: u64 = 256
+
+priv struct LockMonitor {
+    address: Vec<u8> = [],
+    pid: i32 = 0,
+    uid: u32 = 0,
+    fd: i32 = -1,
+    next_poll: u64 = 0,
+    deadline: u64 = 0,
+    response: Vec<u8> = [],
+    state: LockState = .Unknown,
+}
+
+priv fn lock_peer(fd: i32) -> Option<OwnerPeer> needs { OwnerUnix } {
+    let peer = OwnerPeer {}
+    let size = 12u32
+    if ((try OwnerUnix.credentials(fd, 1, 17, mut peer, mut size)) is .Ok(_)) &&
+        size == 12 && peer.pid > 0 { .Some(peer) } else { .None }
+}
+
+// Hyprland's command socket must belong to the compositor that provided our
+// Wayland connection, not simply another instance owned by the same user.
+priv fn lock_monitor(runtime_home: str, signature: str, wayland_fd: i32) -> LockMonitor needs { OwnerUnix } {
+    if signature == "" || signature == "." || signature == ".." || signature.contains("/") ||
+        signature.contains("\0") || !std.path.is_abs(runtime_home) { return LockMonitor {} }
+    let .Some(peer) = lock_peer(wayland_fd) else { return LockMonitor {} }
+    if peer.uid != OwnerUnix.uid() { return LockMonitor {} }
+    let leaf = std.path.join(std.path.join("hypr", signature), ".socket.sock")
+    let address = control_address(std.path.join(runtime_home, leaf)) catch { OwnerError { .. } => return LockMonitor {} }
+    LockMonitor { address, pid: peer.pid, uid: peer.uid }
+}
+
+priv fn lock_close(mut monitor: LockMonitor) needs { OwnerUnix } {
+    if monitor.fd >= 0 {
+        let _ = OwnerUnix.close(monitor.fd)
+        monitor.fd = -1
+    }
+    monitor.response.clear()
+}
+
+priv fn lock_decode(bytes: [u8]) -> LockState {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return .Unknown }
+    let value = std.json.decode<HyprLock>(text) catch { std.json.Bad { .. } => return .Unknown }
+    if value.locked { .Locked } else { .Unlocked }
+}
+
+priv fn lock_start(mut monitor: LockMonitor, now: u64) needs { OwnerUnix } {
+    monitor.next_poll = now + LOCK_POLL_NS
+    let fd = OwnerUnix.socket(std.os.AF_UNIX, 1 | OWNER_FLAGS, 0) catch { std.os.Errno { .. } => {
+        monitor.state = .Unknown
+        return
+    } }
+    monitor.fd = fd
+    monitor.deadline = now + LOCK_REPLY_NS
+    // The socket is nonblocking. A full listen queue or a stalled compositor
+    // cannot hold the independent stop supervisor or the desktop event loop.
+    if !((try OwnerUnix.connect(fd, monitor.address, monitor.address.len().to_u32())) is .Ok(_)) {
+        monitor.state = .Unknown
+        lock_close(mut monitor)
+        return
+    }
+    let peer = lock_peer(fd)
+    if !(peer is .Some(credential) && credential.pid == monitor.pid && credential.uid == monitor.uid) ||
+        !((try owner_send(fd, "j/locked")) is .Ok(true)) {
+        monitor.state = .Unknown
+        lock_close(mut monitor)
+    }
+}
+
+priv fn lock_poll(mut monitor: LockMonitor, now: u64) -> LockState needs { OwnerUnix } {
+    if monitor.address.is_empty() || now == 0 || now > std.u64.MAX - LOCK_REPLY_NS {
+        monitor.state = .Unknown
+        lock_close(mut monitor)
+        return .Unknown
+    }
+    if monitor.fd >= 0 && now >= monitor.deadline {
+        monitor.state = .Unknown
+        lock_close(mut monitor)
+    }
+    if monitor.fd < 0 && now >= monitor.next_poll { lock_start(mut monitor, now) }
+    if monitor.fd < 0 { return monitor.state }
+    let chunk: [u8; 256] = [0; 256]
+    match try OwnerUnix.recv(monitor.fd, mut chunk, LOCK_MAX_REPLY, 0) {
+        .Ok(0) => {
+            monitor.state = lock_decode(monitor.response)
+            lock_close(mut monitor)
+        },
+        .Ok(count) => {
+            if count.to_u64() > LOCK_MAX_REPLY - monitor.response.len() {
+                monitor.state = .Unknown
+                lock_close(mut monitor)
+            } else {
+                for i in 0..count.to_u64() { monitor.response.push(chunk[i]) }
+            }
+        },
+        .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR {
+            monitor.state = .Unknown
+            lock_close(mut monitor)
+        },
+    }
+    monitor.state
+}
+
+test "only a complete Hyprland lock reply represents a known state" {
+    assert lock_decode(" { \"locked\": true }\n") == .Locked
+    assert lock_decode("\n{\n    \"locked\": false\n}\n") == .Unlocked
+    assert lock_decode("{ \"locked\":") == .Unknown
+    assert lock_decode("{}") == .Unknown
+    assert lock_decode("unknown request") == .Unknown
+}
+
+test "Hyprland lock polling checks its own compositor and does not wait for incomplete replies" {
+    provide { std.sys.Host, std.os.Libc, OwnerUnix } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-lock")?
+        defer std.r#test.TempDir.close(move temp)?
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let hypr = std.path.join(runtime, "hypr")
+        std.os.mkdir(hypr, 0o700)?
+        let instance = std.path.join(hypr, "instance")
+        std.os.mkdir(instance, 0o700)?
+        let addr = control_address(std.path.join(instance, ".socket.sock"))?
+        let listener = OwnerUnix.socket(std.os.AF_UNIX, 1 | OWNER_FLAGS, 0)?
+        defer { let _ = OwnerUnix.close(listener) }
+        let _ = OwnerUnix.bind(listener, addr, addr.len().to_u32())?
+        let _ = OwnerUnix.listen(listener, 4)?
+        let wayland = OwnerUnix.socket(std.os.AF_UNIX, 1 | OWNER_FLAGS, 0)?
+        defer { let _ = OwnerUnix.close(wayland) }
+        let _ = OwnerUnix.connect(wayland, addr, addr.len().to_u32())?
+        let wl_peer = OwnerUnix.accept(listener, 0, 0, OWNER_FLAGS)?
+        defer { let _ = OwnerUnix.close(wl_peer) }
+
+        let monitor = lock_monitor(runtime, "instance", wayland)
+        defer lock_close(mut monitor)
+        // All polls are bounded and return even when the server stops replying.
+        assert lock_poll(mut monitor, 1) == .Unknown
+        let server = OwnerUnix.accept(listener, 0, 0, OWNER_FLAGS)?
+        let request: [u8; 16] = [0; 16]
+        let n = OwnerUnix.recv(server, mut request, 16, 0)?
+        assert n == 8 && std.text.from_utf8_slice(request[0..8])? == "j/locked"
+        assert owner_send(server, "{\"locked\":")?
+        assert lock_poll(mut monitor, 2) == .Unknown
+        assert owner_send(server, "true}")?
+        let _ = OwnerUnix.close(server)
+        assert lock_poll(mut monitor, 3) == .Unknown
+        assert lock_poll(mut monitor, 4) == .Locked
+
+        assert lock_poll(mut monitor, LOCK_POLL_NS + 1) == .Locked
+        let silent = OwnerUnix.accept(listener, 0, 0, OWNER_FLAGS)?
+        defer { let _ = OwnerUnix.close(silent) }
+        assert lock_poll(mut monitor, LOCK_POLL_NS + 2) == .Locked
+        assert lock_poll(mut monitor, LOCK_POLL_NS + LOCK_REPLY_NS + 1) == .Unknown
+
+        let other = lock_monitor(runtime, "instance", wayland)
+        defer lock_close(mut other)
+        other.pid = other.pid + 1
+        assert lock_poll(mut other, 1) == .Unknown
+        assert other.fd < 0
+    }
+}

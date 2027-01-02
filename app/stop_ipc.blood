@@ -1,0 +1,204 @@
+namespace bloodtrainer
+
+@derive(Copy)
+priv struct StopClient {
+    client: OwnerClient,
+    ticket: u64,
+}
+
+pub struct StopServer {
+    priv control: ControlServer,
+    priv stopping: Vec<StopClient> = [],
+}
+
+priv fn stop_listen(endpoint: str, runtime: str) -> StopServer
+    needs { OwnerUnix, std.os.Libc } fails { OwnerError } {
+    StopServer { control: control_listen(runtime, STOP_SOCKET, endpoint)? }
+}
+
+priv fn stop_reap(mut server: StopServer, gate: core.TransferGate) needs { OwnerIO } {
+    let waiting = std.mem.replace(mut server.stopping, [])
+    for stop in waiting {
+        if gate.stop_confirmed(stop.ticket) {
+            let _ = control_answer(stop.client.fd, REPLY_COMPLETE)
+            let _ = OwnerUnix.close(stop.client.fd)
+        } else if stop.client.arrived.elapsed_ms() >= CONTROL_DEADLINE_MS {
+            let _ = control_answer(stop.client.fd, REPLY_UNCONFIRMED)
+            let _ = OwnerUnix.close(stop.client.fd)
+        } else { server.stopping.push(stop) }
+    }
+}
+
+/// Receiving a stop revokes the gate on the supervisor thread before the
+/// acknowledgement, independently of the GUI's event or drawing loop.
+priv fn stop_poll(mut server: StopServer, gate: core.TransferGate) needs { OwnerIO } fails { OwnerError } {
+    stop_reap(mut server, gate)
+    control_accept(mut server.control, MAX_PENDING - server.stopping.len())?
+    let pending = std.mem.replace(mut server.control.pending, [])
+    for client in pending {
+        let keep = match control_read(client, server.control) {
+            .Some(.Request(command)) if command == COMMAND_STOP => {
+                let ticket = gate.request_stop(.Requested)
+                // The client may leave while a transfer is draining. Never undo
+                // cancellation as a consequence of a lost reply.
+                if control_answer(client.fd, REPLY_ACCEPTED) {
+                    if gate.stop_confirmed(ticket) {
+                        let _ = control_answer(client.fd, REPLY_COMPLETE)
+                        let _ = OwnerUnix.close(client.fd)
+                    } else { server.stopping.push(StopClient { client, ticket }) }
+                } else { let _ = OwnerUnix.close(client.fd) }
+                continue
+            },
+            .Some(.Request(_)) => { let _ = control_answer(client.fd, REPLY_INVALID); false },
+            .Some(.Reject(code)) => { let _ = control_answer(client.fd, code); false },
+            .Some(.Gone) => false,
+            .None => true,
+        }
+        if keep { server.control.pending.push(client) } else { let _ = OwnerUnix.close(client.fd) }
+    }
+}
+
+priv fn stop_close(move server: StopServer) needs { OwnerUnix, std.os.Libc, std.sys.Stdio } {
+    for stop in server.stopping {
+        let _ = control_answer(stop.client.fd, REPLY_UNCONFIRMED)
+        let _ = OwnerUnix.close(stop.client.fd)
+    }
+    control_close(move server.control)
+}
+
+@derive(Copy, Eq)
+priv enum ControlOutcome {
+    Accepted, Complete, NoOwner, DifferentDesktop, Unsupported, Unselected,
+    Disconnected, Invalid, NoAcknowledgement, Unconfirmed,
+}
+
+priv fn control_connect(addr: [u8], timer: std.time.Timer) -> i32 needs { OwnerIO } fails { std.os.Errno } {
+    while true {
+        let fd = owner_socket()?
+        let result = try OwnerUnix.connect(fd, addr, addr.len().to_u32())
+        if result is .Ok(_) { return fd }
+        let _ = OwnerUnix.close(fd)
+        let .Err(error) = result else { fail std.os.Errno { code: std.os.EINVAL } }
+        if (error.code != std.os.EAGAIN && error.code != std.os.EINTR) ||
+            timer.elapsed_ms() >= CONTROL_DEADLINE_MS { fail error }
+        std.time.sleep(std.time.millis(5))
+    }
+    fail std.os.Errno { code: std.os.EAGAIN }
+}
+
+priv fn control_receive(fd: i32, timer: std.time.Timer) -> Option<u8>
+    needs { OwnerIO } fails { std.os.Errno } {
+    while timer.elapsed_ms() < CONTROL_DEADLINE_MS {
+        let packet: [u8; 1] = [0]
+        match try OwnerUnix.recv(fd, mut packet, 1, MSG_TRUNC) {
+            .Ok(1) => return .Some(packet[0]),
+            .Ok(_) => return .None,
+            .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { fail e },
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+priv fn control_message(command: u8, endpoint: str) -> Vec<u8> {
+    let packet: Vec<u8> = [command]
+    for i in 0..endpoint.len() { packet.push(endpoint.byte(i)) }
+    packet
+}
+
+// The pathname listener may live under another desktop's runtime directory.
+// Query the global owner without raising or launching its window.
+priv fn absent_control(endpoint: str, uid: u32, timer: std.time.Timer) -> ControlOutcome
+    needs { OwnerIO } {
+    let addr = owner_address("bloodtrainer-owner-$uid")
+    let fd = control_connect(addr, timer) catch { e =>
+        return if e.code == std.os.ECONNREFUSED || e.code == std.os.ENOENT { .NoOwner }
+            else { .NoAcknowledgement }
+    }
+    defer { let _ = OwnerUnix.close(fd) }
+    if !((try owner_peer_matches(fd, uid)) is .Ok(true)) { return .DifferentDesktop }
+    if !((try owner_send(fd, control_message(0, endpoint))) is .Ok(true)) { return .NoAcknowledgement }
+    let reply = control_receive(fd, timer) catch { std.os.Errno { .. } => return .NoAcknowledgement }
+    if reply == .Some(2u8) { .DifferentDesktop } else { .NoAcknowledgement }
+}
+
+priv fn control_exchange(runtime: str, endpoint: str, command: u8) -> ControlOutcome
+    needs { OwnerIO } fails { OwnerError } {
+    if endpoint.len() >= MAX_ENDPOINT || endpoint.contains("\0") {
+        fail OwnerError { message: "invalid Wayland endpoint" }
+    }
+    let leaf = if command == COMMAND_STOP { STOP_SOCKET } else { OVERLAY_SOCKET }
+    let addr = control_address(std.path.join(runtime, leaf))?
+    let timer = std.time.Timer.start()
+    let uid = OwnerUnix.uid()
+    let fd = control_connect(addr, timer) catch { e => {
+        if e.code == std.os.ECONNREFUSED || e.code == std.os.ENOENT {
+            return absent_control(endpoint, uid, timer)
+        }
+        return .NoAcknowledgement
+    } }
+    defer { let _ = OwnerUnix.close(fd) }
+    if !((try owner_peer_matches(fd, uid)) is .Ok(true)) { return .DifferentDesktop }
+    if !((try owner_send(fd, control_message(command, endpoint))) is .Ok(true)) { return .NoAcknowledgement }
+    let received = control_receive(fd, timer) catch { std.os.Errno { .. } => return .NoAcknowledgement }
+    let .Some(reply) = received else { return .NoAcknowledgement }
+    match reply {
+        REPLY_ACCEPTED => {
+            if command != COMMAND_STOP { return .Accepted }
+            let result = control_receive(fd, timer) catch { std.os.Errno { .. } => return .Unconfirmed }
+            if result == .Some(REPLY_COMPLETE) { .Complete } else { .Unconfirmed }
+        },
+        REPLY_DIFFERENT => .DifferentDesktop,
+        REPLY_UNSUPPORTED => .Unsupported,
+        REPLY_UNSELECTED => .Unselected,
+        REPLY_DISCONNECTED => .Disconnected,
+        REPLY_INVALID => .Invalid,
+        _ => .NoAcknowledgement,
+    }
+}
+
+@derive(std.Json)
+priv struct ControlResponse {
+    request: str,
+    status: str,
+}
+
+priv fn control_output(json: bool, request: str, outcome: ControlOutcome) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (status, message) = match outcome {
+        .Accepted => ("accepted", "Display request accepted. Presentation and input focus are not confirmed."),
+        .Complete => ("complete", "All-stop complete or no running connection."),
+        .NoOwner => return error(json, 3, request, "no running GUI owner")?,
+        .DifferentDesktop => return error(json, 4, request, "GUI belongs to a different user or Wayland session")?,
+        .Unsupported => return error(json, 3, request, "Layer Shell v4 is unavailable")?,
+        .Unselected => return error(json, 4, request, "no display output selected")?,
+        .Disconnected => return error(json, 4, request, "game is not connected or all-stop is in progress")?,
+        .Invalid => return error(json, 2, request, "invalid control request")?,
+        .NoAcknowledgement => return error(json, 1, request, "GUI did not acknowledge the request")?,
+        .Unconfirmed => return error(json, 1, request, "stop accepted but completion is unconfirmed")?,
+    }
+    if json {
+        let response = Response { ok: true, code: 0u8, data: ControlResponse { request: request.clone(), status }, message: message.clone() }
+        std.sys.Stdio.write_out("${std.json.encode(response)}\n")?
+    } else { std.sys.Stdio.write_out("$message\n")? }
+    0
+}
+
+priv fn run_control(args: Vec<str>) -> u8
+    needs { OwnerIO, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let json = args.contains("--json")
+    let words = [arg.clone() for arg in args if arg != "--json"]
+    if args.len() > words.len() + 1 { return error(json, 2, "arguments", USAGE)? }
+    let command: u8 = if words.len() == 1 && words[0] == "stop" { COMMAND_STOP }
+        else if words.len() == 2 && words[0] == "overlay" && words[1] == "toggle" { COMMAND_TOGGLE }
+        else if words.len() == 2 && words[0] == "overlay" && words[1] == "hide" { COMMAND_HIDE }
+        else { return error(json, 2, "arguments", USAGE)? }
+    let request = if command == COMMAND_STOP { "stop" } else { "overlay ${words[1]}" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) { return error(json, 1, "HOME", "absolute home directory required")? }
+    let runtime = runtime_directory(user_paths(home)) catch { e => return error(json, 1, request, e.message)? }
+    let address = gui.endpoint() catch { e => return error(json, 1, request, e.reason)? }
+    let endpoint = std.sys.Fs.resolve(address) catch { e => return error(json, 1, request, e.kind.message())? }
+    let result = control_exchange(runtime, endpoint, command) catch { e => return error(json, 1, request, e.message)? }
+    control_output(json, request, result)?
+}

@@ -1,0 +1,25 @@
+namespace bloodtrainer
+
+/// The supervisor shares only the transfer gate with the engine and GUI. It
+/// cannot change game data or manufacture a completion for an active worker.
+priv fn supervisor_worker(endpoint: str, runtime: str, gate: core.TransferGate,
+    done: std.sync.Atomic<bool>, ready: std.sync.WaitFlag)
+    needs { OwnerIO, std.os.Libc, std.sys.Stdio, core.SupervisorClock } {
+    let server = stop_listen(endpoint, runtime) catch { e => {
+        gate.control_failure()
+        std.sys.Stdio.eprintln("stop control: ${e.message}")
+        return
+    } }
+    defer stop_close(move server)
+    ready.notify_all()
+    while !done.load(.Acquire) {
+        gate.supervise(core.supervisor_now())
+        stop_poll(mut server, gate) catch { e => {
+            gate.control_failure()
+            std.sys.Stdio.eprintln("stop control: ${e.message}")
+            return
+        } }
+        std.time.sleep(std.time.millis(5))
+    }
+    stop_reap(mut server, gate)
+}

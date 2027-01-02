@@ -58,6 +58,7 @@ priv const DEADLINE_NS: u64 = 1000000000
 pub struct TransferGate {
     priv allowed: std.sync.Atomic<u64>,
     pub search: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64),
+    priv supervision: Supervision = supervision(),
 }
 
 pub fn transfer_gate() -> TransferGate {
@@ -65,9 +66,24 @@ pub fn transfer_gate() -> TransferGate {
 }
 
 pub fn TransferGate.claim(gate: TransferGate, work: Work, now: u64) -> bool {
-    if work.id == 0 || now - work.started >= DEADLINE_NS { return false }
+    // Unmonitored sessions (including deterministic engine tests) use the
+    // original time supplied by their caller. A monitored session must use
+    // the platform clock at the transfer boundary.
+    if gate.supervision.enabled.load(.Acquire) { return false }
+    if claim_permit(gate, work, now) is .Some(epoch) { claim_open(gate, epoch) } else { false }
+}
+
+priv fn claim_permit(gate: TransferGate, work: Work, now: u64) -> Option<u64> {
+    if work.id == 0 || now < work.started || now - work.started >= DEADLINE_NS { return .None }
+    let epoch = gate.supervision.requested.load(.Acquire)
+    if gate.supervision.control_failed.load(.Acquire) || gate.supervision.reopened.load(.Acquire) != epoch { return .None }
     let (_, ok) = gate.allowed.compare_exchange(work.id, 0u64, .AcqRel, .Acquire)
-    ok
+    if ok { .Some(epoch) } else { .None }
+}
+
+priv fn claim_open(gate: TransferGate, epoch: u64) -> bool {
+    !gate.supervision.control_failed.load(.Acquire) &&
+        gate.supervision.requested.load(.Acquire) == epoch && gate.supervision.reopened.load(.Acquire) == epoch
 }
 
 pub struct Session {
@@ -119,7 +135,7 @@ pub fn Session.submit(mut s: Session, item: u64, kind: WorkKind) -> Admission {
 /// Only the definition-free Inspector can claim this worker. A trial never
 /// shares a definition's permissions, pending queue or active holds.
 pub fn Session.begin_trial(mut s: Session, gate: TransferGate, item: u64, now: u64) -> Option<Work> {
-    if s.selected.is_some() || s.consent.is_some() || s.active.is_some() || s.stopping != .Ready ||
+    if gate.stopped() || s.selected.is_some() || s.consent.is_some() || s.active.is_some() || s.stopping != .Ready ||
         s.review.phase != .Idle || !s.pending.is_empty() { return .None }
     let work = Work { id: s.next, item, kind: .Trial, started: now }
     s.next += 1
@@ -144,7 +160,7 @@ priv fn queue_work(mut s: Session, item: u64, kind: WorkKind) -> Admission {
 }
 
 pub fn Session.dispatch(mut s: Session, gate: TransferGate, now: u64) -> Option<Work> {
-    if s.stopping != .Ready || s.active.is_some() || s.pending.is_empty() { return .None }
+    if gate.stopped() || s.stopping != .Ready || s.active.is_some() || s.pending.is_empty() { return .None }
     let best = 0u64
     for i in 1..s.pending.len() {
         if priority(s.pending[i].kind) < priority(s.pending[best].kind) { best = i }

@@ -43,6 +43,7 @@ priv fn detect(home: str, library: core.Library, definition: core.Definition, ch
 }
 
 priv enum Task {
+    Finish,
     Trial { work: core.Work, choice: core.TrialChoice },
     Inspect { command: InspectJob, ticket: u64 },
     Detect(Option<core.RunningGame>),
@@ -79,11 +80,12 @@ priv fn release_engine(move engine: Engine) {
 }
 
 priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<core.Definition>)
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, core.SupervisorClock } {
     let library = core.Library {}
     let research: Option<core.Inspection> = .None
     loop {
         let job = engine.requests.recv() ?? break
+        if job is .Finish { break }
         if job is .Trial { work, choice } {
             let reply = if definition.is_none() { trial_job(mut research, library, choice, engine.gate, work) }
                 else { TrialReply.Rejected("定義が使用中です") }
@@ -98,7 +100,7 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
         }
         let .Some(def) = definition else { break }
         let reply = match job {
-            .Inspect { .. } | .Trial { .. } => break,
+            .Finish | .Inspect { .. } | .Trial { .. } => break,
             .Detect(choice) => {
                 library = core.discover(home, data)
                 Update.Detected(detect(home, library, def, choice))

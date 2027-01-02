@@ -1,0 +1,241 @@
+namespace core
+
+priv const CLOCK_BOOTTIME_LINUX: i32 = 7
+
+// Unlike CLOCK_MONOTONIC, Linux CLOCK_BOOTTIME includes time spent suspended.
+// Both the supervisor and the writer sample it before allowing a new transfer.
+pub shareable extern service SupervisorClock {
+    fn get_time(clock: i32, mut value: std.os.Timespec) -> i32 = "clock_gettime"
+}
+
+pub fn supervisor_now() -> u64 needs { SupervisorClock } {
+    let ts = std.os.Timespec { sec: 0, nsec: 0 }
+    let rc = SupervisorClock.get_time(CLOCK_BOOTTIME_LINUX, mut ts)
+    if rc != 0 || ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000 { return 0 }
+    let ns = ts.nsec.to_u64()
+    let sec = ts.sec.to_u64()
+    if sec > (std.u64.MAX - ns) / 1000000000 { return 0 }
+    sec * 1000000000 + ns
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopReason { Requested, Heartbeat, MainDisplay, PanelDisplay, InputLost, ControlFailed, ClockUnavailable, Locked }
+
+@derive(Copy, Eq)
+pub enum WatchedFace { Main, Panel }
+
+@derive(Copy, Eq)
+pub struct StopNotice {
+    pub ticket: u64,
+    pub reason: StopReason,
+}
+
+priv struct Supervision {
+    enabled: std.sync.Atomic<bool>,
+    control_failed: std.sync.Atomic<bool>,
+    last_heartbeat: std.sync.Atomic<u64>,
+    main_due: std.sync.Atomic<u64>,
+    panel_due: std.sync.Atomic<u64>,
+    requested: std.sync.Atomic<u64>,
+    revoked: std.sync.Atomic<u64>,
+    completed: std.sync.Atomic<u64>,
+    reopened: std.sync.Atomic<u64>,
+}
+
+priv fn supervision() -> Supervision {
+    Supervision {
+        enabled: std.sync.Atomic.new(false),
+        control_failed: std.sync.Atomic.new(false),
+        last_heartbeat: std.sync.Atomic.new(0u64),
+        main_due: std.sync.Atomic.new(0u64),
+        panel_due: std.sync.Atomic.new(0u64),
+        requested: std.sync.Atomic.new(0u64),
+        revoked: std.sync.Atomic.new(0u64),
+        completed: std.sync.Atomic.new(0u64),
+        reopened: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn stop_code(reason: StopReason) -> u64 {
+    match reason {
+        .Requested => 1,
+        .Heartbeat => 2,
+        .MainDisplay => 3,
+        .PanelDisplay => 4,
+        .InputLost => 5,
+        .ControlFailed => 6,
+        .ClockUnavailable => 7,
+        .Locked => 8,
+    }
+}
+
+priv fn stop_notice(ticket: u64) -> StopNotice {
+    let reason: StopReason = match ticket % 256 {
+        1 => .Requested,
+        2 => .Heartbeat,
+        3 => .MainDisplay,
+        4 => .PanelDisplay,
+        5 => .InputLost,
+        7 => .ClockUnavailable,
+        8 => .Locked,
+        _ => .ControlFailed,
+    }
+    StopNotice { ticket, reason }
+}
+
+pub fn TransferGate.stopped(gate: TransferGate) -> bool {
+    gate.supervision.control_failed.load(.Acquire) ||
+        gate.supervision.requested.load(.Acquire) != gate.supervision.reopened.load(.Acquire)
+}
+
+priv fn stop_at(gate: TransferGate, previous: u64, reason: StopReason) -> Option<u64> {
+    if gate.supervision.requested.load(.Acquire) != previous { return .None }
+    if gate.supervision.reopened.load(.Acquire) != previous { return .Some(previous) }
+    // Reason and generation form one published notice. A stale timeout cannot
+    // revoke a connection that the author resumed after a different stop.
+    let ticket = (previous / 256 + 1) * 256 + stop_code(reason)
+    let (_, ok) = gate.supervision.requested.compare_exchange(previous, ticket, .AcqRel, .Acquire)
+    if !ok { return .None }
+    gate.allowed.store(0u64, .Release)
+    let _ = gate.search.fetch_add(1u64, .AcqRel)
+    // Do not acknowledge completion or reopen the gate while cancellation is
+    // still publishing. The GUI may already have received the stop notice.
+    gate.supervision.revoked.store(ticket, .Release)
+    .Some(ticket)
+}
+
+pub fn TransferGate.request_stop(gate: TransferGate, reason: StopReason) -> u64 {
+    loop {
+        let previous = gate.supervision.requested.load(.Acquire)
+        if stop_at(gate, previous, reason) is .Some(ticket) { return ticket }
+    }
+}
+
+pub fn TransferGate.pending_stop(gate: TransferGate) -> Option<StopNotice> {
+    let ticket = gate.supervision.requested.load(.Acquire)
+    if ticket == gate.supervision.completed.load(.Acquire) { .None } else { .Some(stop_notice(ticket)) }
+}
+
+/// Called after the GUI has cancelled queued work and verified that the
+/// current worker's last transfer and other active work have finished.
+pub fn TransferGate.confirm_stop(gate: TransferGate, ticket: u64) -> bool {
+    if ticket == 0 || gate.supervision.requested.load(.Acquire) != ticket ||
+        gate.supervision.revoked.load(.Acquire) != ticket { return false }
+    if gate.supervision.completed.load(.Acquire) == ticket { return true }
+    gate.allowed.store(0u64, .Release)
+    gate.supervision.completed.store(ticket, .Release)
+    true
+}
+
+pub fn TransferGate.stop_confirmed(gate: TransferGate, ticket: u64) -> bool {
+    ticket != 0 && gate.supervision.completed.load(.Acquire) >= ticket
+}
+
+/// Completing a stop never reopens permission. Only an explicit reconnection
+/// by the GUI may acknowledge the stopped generation and prepare a new session.
+pub fn TransferGate.resume(gate: TransferGate) -> bool {
+    if gate.supervision.control_failed.load(.Acquire) { return false }
+    let ticket = gate.supervision.requested.load(.Acquire)
+    if gate.supervision.completed.load(.Acquire) != ticket { return false }
+    let previous = gate.supervision.reopened.load(.Acquire)
+    let (_, ok) = gate.supervision.reopened.compare_exchange(previous, ticket, .AcqRel, .Acquire)
+    if gate.supervision.control_failed.load(.Acquire) {
+        let _ = gate.request_stop(.ControlFailed)
+        return false
+    }
+    ok && gate.supervision.requested.load(.Acquire) == ticket
+}
+
+pub fn TransferGate.control_failure(gate: TransferGate) {
+    gate.supervision.control_failed.store(true, .Release)
+    let _ = gate.request_stop(.ControlFailed)
+}
+
+pub fn TransferGate.start_supervision(gate: TransferGate, now: u64) {
+    if gate.supervision.enabled.load(.Acquire) {
+        gate.heartbeat(now)
+        return
+    }
+    gate.supervision.last_heartbeat.store(now, .Release)
+    gate.supervision.enabled.store(true, .Release)
+    if now == 0 { let _ = gate.request_stop(.ClockUnavailable) }
+}
+
+priv fn display_due(gate: TransferGate, face: WatchedFace) -> u64 {
+    match face {
+        .Main => gate.supervision.main_due.load(.Acquire),
+        .Panel => gate.supervision.panel_due.load(.Acquire),
+    }
+}
+
+priv fn compare_due(gate: TransferGate, face: WatchedFace, old: u64, next: u64) -> bool {
+    let (_, ok) = match face {
+        .Main => gate.supervision.main_due.compare_exchange(old, next, .AcqRel, .Acquire),
+        .Panel => gate.supervision.panel_due.compare_exchange(old, next, .AcqRel, .Acquire),
+    }
+    ok
+}
+
+pub fn TransferGate.begin_display(gate: TransferGate, face: WatchedFace, now: u64) -> u64 {
+    if now == 0 || now > std.u64.MAX - DEADLINE_NS {
+        let _ = gate.request_stop(.ClockUnavailable)
+        return 0
+    }
+    let due = now + DEADLINE_NS
+    match face {
+        .Main => gate.supervision.main_due.store(due, .Release),
+        .Panel => gate.supervision.panel_due.store(due, .Release),
+    }
+    due
+}
+
+pub fn TransferGate.finish_display(gate: TransferGate, face: WatchedFace, ticket: u64) -> bool {
+    ticket != 0 && compare_due(gate, face, ticket, 0)
+}
+
+pub fn TransferGate.cancel_display(gate: TransferGate, face: WatchedFace) {
+    match face {
+        .Main => gate.supervision.main_due.store(0u64, .Release),
+        .Panel => gate.supervision.panel_due.store(0u64, .Release),
+    }
+}
+
+pub fn TransferGate.supervise(gate: TransferGate, now: u64) {
+    if !gate.supervision.enabled.load(.Acquire) { return }
+    let epoch = gate.supervision.requested.load(.Acquire)
+    if now == 0 {
+        let _ = stop_at(gate, epoch, .ClockUnavailable)
+        return
+    }
+    let seen = gate.supervision.last_heartbeat.load(.Acquire)
+    if seen == 0 || (now >= seen && now - seen >= DEADLINE_NS) {
+        let _ = stop_at(gate, epoch, .Heartbeat)
+    }
+    for face in [WatchedFace.Main, .Panel] {
+        let due = display_due(gate, face)
+        if due != 0 && now >= due {
+            if stop_at(gate, epoch, if face == .Main { .MainDisplay } else { .PanelDisplay }).is_some() {
+                let _ = compare_due(gate, face, due, 0)
+            }
+        }
+    }
+}
+
+pub fn TransferGate.heartbeat(gate: TransferGate, now: u64) {
+    // On resuming, check the old timestamp before reporting fresh progress.
+    gate.supervise(now)
+    if now != 0 { gate.supervision.last_heartbeat.store(now, .Release) }
+}
+
+priv fn supervise_live(gate: TransferGate) needs { SupervisorClock } {
+    if gate.supervision.enabled.load(.Acquire) { gate.supervise(supervisor_now()) }
+}
+
+pub fn TransferGate.claim_live(gate: TransferGate, work: Work, now: u64) -> bool needs { SupervisorClock } {
+    supervise_live(gate)
+    let epoch = claim_permit(gate, work, now) ?? return false
+    // The worker may have won the permit while a stop request was being
+    // published. The last generation check is the start of a transfer.
+    supervise_live(gate)
+    claim_open(gate, epoch)
+}
