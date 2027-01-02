@@ -1,0 +1,300 @@
+namespace gui
+
+@derive(Eq)
+priv struct OutputMode {
+    width: u32 = 0,
+    height: u32 = 0,
+    transform: u32 = 0,
+    scale: u32 = 1,
+    name: str = "",
+    description: str = "",
+}
+
+@derive(Eq)
+priv struct LogicalOutput {
+    width: u32 = 0,
+    height: u32 = 0,
+    size_seen: bool = false,
+    name: str = "",
+    description: str = "",
+}
+
+pub struct Output {
+    pub id: u32,
+    pub name: str = "",
+    pub description: str = "",
+    pub scale: u32 = 1,
+    pub ready: bool = false,
+    priv global: u32,
+    priv version: u32,
+    priv wl_seen: bool = false,
+    priv mode: OutputMode = OutputMode {},
+    priv next_mode: OutputMode = OutputMode {},
+    priv xdg: u32 = 0,
+    priv xdg_version: u32 = 0,
+    priv xdg_seen: bool = false,
+    priv logical: LogicalOutput = LogicalOutput {},
+    priv next_logical: LogicalOutput = LogicalOutput {},
+}
+
+pub fn Output.dimensions(output: Output) -> (u32, u32) {
+    let mode = output.mode
+    let scale = std.num.max(1u32, mode.scale)
+    let turned = (mode.transform & 1) != 0
+    let width = if turned { mode.height } else { mode.width }
+    let height = if turned { mode.width } else { mode.height }
+    (if output.logical.width != 0 { output.logical.width } else { width / scale },
+        if output.logical.height != 0 { output.logical.height } else { height / scale })
+}
+
+priv fn output_scale(outputs: [Output], entered: [u32]) -> u32 {
+    let scale = 1u32
+    for output in outputs {
+        if output.scale <= scale { continue }
+        for id in entered {
+            if id == output.id {
+                scale = output.scale
+                break
+            }
+        }
+    }
+    scale
+}
+
+priv fn output_positive(value: u32) -> u32 {
+    if signed_word(value) > 0 { value } else { 0 }
+}
+
+priv fn commit_output(mut output: Output) {
+    // A name remains a UI label. The selected output is the live object ID.
+    let mode = output.mode
+    let logical = output.logical
+    output.name = if !mode.name.is_empty() { mode.name.clone() }
+        else if !logical.name.is_empty() { logical.name.clone() }
+        else { "output ${output.global}" }
+    output.description = if !mode.description.is_empty() { mode.description.clone() }
+        else { logical.description.clone() }
+    output.scale = mode.scale
+    output.ready = output.wl_seen && (output.xdg == 0 || output.xdg_seen)
+}
+
+priv fn core_output_event(mut output: Output, event: WireEvent) -> bool fails { WindowError } {
+    match event.opcode {
+        0 => {
+            // geometry: x, y, physical mm, subpixel, make, model, transform.
+            // Modes carry pixel dimensions, never the geometry's millimetres.
+            let make = read_string(event, 5)?
+            let model_at = 6 + (make.len() + 4) / 4
+            let model = read_string(event, model_at)?
+            let transform_at = model_at + 1 + (model.len() + 4) / 4
+            let transform = arg(event, transform_at)?
+            if transform > 7 { fail WindowError { reason: "Invalid output transform" } }
+            output.next_mode.transform = transform
+        },
+        1 => {
+            let flags = arg(event, 0)?
+            let width = output_positive(arg(event, 1)?)
+            let height = output_positive(arg(event, 2)?)
+            let _ = arg(event, 3)?
+            if (flags & 1) != 0 {
+                output.next_mode.width = width
+                output.next_mode.height = height
+            }
+        },
+        2 => {
+            let changed = !output.wl_seen || output.mode != output.next_mode
+            output.mode = output.next_mode.clone()
+            output.wl_seen = true
+            let logical_changed = false
+            if output.xdg_version >= 3 && output.next_logical.size_seen {
+                logical_changed = !output.xdg_seen || output.logical != output.next_logical
+                output.logical = output.next_logical.clone()
+                output.xdg_seen = true
+            }
+            commit_output(mut output)
+            return changed || logical_changed
+        },
+        3 => {
+            let scale = output_positive(arg(event, 0)?)
+            if scale == 0 { fail WindowError { reason: "Invalid output scale" } }
+            output.next_mode.scale = scale
+        },
+        4 => { output.next_mode.name = read_string(event, 0)? },
+        5 => { output.next_mode.description = read_string(event, 0)? },
+        _ => (),
+    }
+    false
+}
+
+priv fn xdg_output_event(mut output: Output, event: WireEvent) -> bool fails { WindowError } {
+    match event.opcode {
+        1 => {
+            output.next_logical.width = output_positive(arg(event, 0)?)
+            output.next_logical.height = output_positive(arg(event, 1)?)
+            output.next_logical.size_seen = true
+        },
+        2 => {
+            // In v3 updates complete atomically with wl_output.done instead.
+            if output.xdg_version >= 3 { return false }
+            let changed = !output.xdg_seen || output.logical != output.next_logical
+            output.logical = output.next_logical.clone()
+            output.xdg_seen = true
+            commit_output(mut output)
+            return changed
+        },
+        3 => { output.next_logical.name = read_string(event, 0)? },
+        4 => { output.next_logical.description = read_string(event, 0)? },
+        _ => (),
+    }
+    false
+}
+
+priv fn attach_xdg_output(mut wire: Wire, manager: u32, version: u32, mut output: Output)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if manager == 0 || output.xdg != 0 { return }
+    let id = object_id(mut wire)?
+    request(wire, manager, 1, [id, output.id])?
+    output.xdg = id
+    output.xdg_version = version
+    output.xdg_seen = false
+    commit_output(mut output)
+}
+
+priv fn bind_output(mut w: Window, global: Global) needs { Native, std.Unsafe } fails { WindowError } {
+    if global.version < 2 { return }
+    for output in w.outputs {
+        if output.global == global.id { return }
+    }
+    let version = std.num.min(4u32, global.version)
+    let id = object_id(mut w.wire)?
+    let body = words([global.id])
+    append_string(mut body, "wl_output")
+    body.push_u32_le(version)
+    body.push_u32_le(id)
+    wire_send(w.wire, w.globals.registry, 0, body, .None)?
+    let output = Output { id, global: global.id, version }
+    attach_xdg_output(mut w.wire, w.xdg_output_manager, w.xdg_output_version, mut output)?
+    commit_output(mut output)
+    w.outputs.push(output)
+}
+
+priv fn bind_xdg_output_manager(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    if w.xdg_output_manager != 0 { return }
+    let version = std.num.min(3u32, w.protocol_version("zxdg_output_manager_v1") ?? 0u32)
+    if version == 0 { return }
+    let global = find_global(w.globals, "zxdg_output_manager_v1", version)
+        ?? fail WindowError { reason: "xdg-output global disappeared" }
+    w.xdg_output_manager = bind_global(mut w.wire, mut w.globals, "zxdg_output_manager_v1", version, false)?
+    w.xdg_output_global = global
+    w.xdg_output_version = version
+    for i in 0..w.outputs.len() {
+        attach_xdg_output(mut w.wire, w.xdg_output_manager, version, mut w.outputs[i])?
+    }
+}
+
+priv fn bind_outputs(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    bind_xdg_output_manager(mut w)?
+    let advertised = w.globals.entries.clone()
+    for global in advertised {
+        if global.name == "wl_output" { bind_output(mut w, global)? }
+    }
+}
+
+priv fn detach_xdg_output(mut wire: Wire, mut output: Output) needs { Native, std.Unsafe } fails { WindowError } {
+    if output.xdg == 0 { return }
+    request(wire, output.xdg, 0, [])?
+    retire_id(mut wire, output.xdg, false)
+    output.xdg = 0
+    output.xdg_version = 0
+    output.xdg_seen = false
+    output.logical = LogicalOutput {}
+    output.next_logical = LogicalOutput {}
+    commit_output(mut output)
+}
+
+priv fn output_registry(mut w: Window, event: WireEvent) -> Option<Event>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if event.opcode == 0 {
+        let id = arg(event, 0)?
+        for global in w.globals.entries.clone() {
+            if global.id != id { continue }
+            if global.name == "wl_output" && global.version >= 2 {
+                bind_output(mut w, global)?
+                return .Some(.Outputs)
+            }
+            if global.name == "zxdg_output_manager_v1" && w.xdg_output_manager == 0 {
+                bind_xdg_output_manager(mut w)?
+                return .Some(.Outputs)
+            }
+            break
+        }
+    } else if event.opcode == 1 {
+        let id = arg(event, 0)?
+        if w.xdg_output_manager != 0 && id == w.xdg_output_global {
+            for i in 0..w.outputs.len() { detach_xdg_output(mut w.wire, mut w.outputs[i])? }
+            request(w.wire, w.xdg_output_manager, 0, [])?
+            retire_id(mut w.wire, w.xdg_output_manager, false)
+            w.xdg_output_manager = 0
+            w.xdg_output_global = 0
+            w.xdg_output_version = 0
+            bind_xdg_output_manager(mut w)?
+            return .Some(.Outputs)
+        }
+        for i in 0..w.outputs.len() {
+            if w.outputs[i].global != id { continue }
+            detach_xdg_output(mut w.wire, mut w.outputs[i])?
+            let output = w.outputs[i]
+            // wl_output.release is only available in v3. A version-2
+            // object is retired locally and its ID never reused without
+            // a server delete_id.
+            if output.version >= 3 { request(w.wire, output.id, 0, [])? }
+            retire_id(mut w.wire, output.id, false)
+            let object = output.id
+            w.outputs.retain(|entry| entry.id != object)
+            w.main.entered.retain(|entry| entry != object)
+            w.panel.entered.retain(|entry| entry != object)
+            return .Some(.OutputRemoved(object))
+        }
+    }
+    .None
+}
+
+priv fn output_enter(mut surface: Surface, outputs: [Output], event: WireEvent) -> bool fails { WindowError } {
+    if event.opcode == 0 {
+        let id = arg(event, 0)?
+        for output in outputs {
+            if output.id == id && !surface.entered.contains(id) {
+                surface.entered.push(id)
+                return true
+            }
+        }
+    } else if event.opcode == 1 {
+        let id = arg(event, 0)?
+        if surface.entered.contains(id) {
+            surface.entered.retain(|entry| entry != id)
+            return true
+        }
+    }
+    false
+}
+
+priv fn output_event(mut w: Window, event: WireEvent) -> Option<Event> fails { WindowError } {
+    if event.object == w.main.id && w.main.id != 0 {
+        if output_enter(mut w.main, w.outputs, event)? { return .Some(.Outputs) }
+    } else if event.object == w.panel.id && w.panel.id != 0 {
+        if output_enter(mut w.panel, w.outputs, event)? { return .Some(.Outputs) }
+    } else {
+        for i in 0..w.outputs.len() {
+            let out = w.outputs[i]
+            if event.object == out.id {
+                if core_output_event(mut w.outputs[i], event)? { return .Some(.Outputs) }
+                break
+            }
+            if out.xdg != 0 && event.object == out.xdg {
+                if xdg_output_event(mut w.outputs[i], event)? { return .Some(.Outputs) }
+                break
+            }
+        }
+    }
+    .None
+}

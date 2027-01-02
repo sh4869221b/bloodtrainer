@@ -3,6 +3,7 @@ namespace bloodtrainer
 bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
 priv struct Desktop {
+    panel: Panel = Panel {},
     probe: Inspector = Inspector {},
     pointer: gui.Input = gui.input(),
     captured: Vec<(u64, core.Scalar, core.Scalar)> = [],
@@ -28,6 +29,7 @@ priv struct Desktop {
 }
 
 priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    panel_mode(mut view.panel, .Hidden)
     view.menu = false
     close_inspector(mut view, gate, reason)
     reset_pointer(mut view)
@@ -54,6 +56,8 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     view.candidates = report.candidates
     view.cursor = 0
     if report.selection is .Some(selection) {
+        view.panel.cursor = 0
+        view.panel.output = 0
         view.chosen = .Some(selection.game.clone())
         let _ = view.session.attach(selection, def.features)
     } else {
@@ -209,12 +213,96 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
     view.redraw = true
 }
 
+priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine, definition: Option<core.Definition>,
+    input: gui.Event, now: u64, data: str) needs { DesktopIO, std.os.Libc } fails { gui.WindowError } {
+    if input is .Resize { view.redraw = true }
+    if input is .FocusLost || input is .Close {
+        clear_input(mut view)
+        reset_pointer(mut view)
+        view.probe.saving = .None
+        if view.probe.trial.is_some() {
+            view.probe.trial = .None
+            view.probe.message = "フォーカス移動のため確認を取り消しました"
+            view.redraw = true
+        }
+    }
+    button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
+    if input is .Close { view.hide_requested = true }
+    let exiting = view.exit_requested
+    view.exit_requested = false
+    if input is .Key { key, pressed, shift, .. } && pressed {
+        if key == 0xffbf && !view.previous_exit {
+            toggle_panel(mut view)
+        } else if key == 0xffc0 && !view.previous_exit {
+            choose_output(mut view.panel, window.outputs, true)
+            view.panel.redraw = true
+            view.redraw = true
+        } else if key == 0xffc9 && !view.previous_exit {
+            halt(mut view, engine.gate, now, "全停止しました")
+        } else if key == 0xffc6 && !view.closing {
+            view.hide_requested = true
+        } else if key == 0xffc7 && menu_available(view) {
+            toggle_menu(mut view)
+        } else if view.menu {
+            if key == 0xff1b { toggle_menu(mut view) }
+            if key == 'q' { view.menu = false; exiting = true }
+            if key == 'u' { view.session.release(engine.gate, .None, now) }
+        } else if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
+            (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
+            view.probe.browsing || view.probe.saving.is_some() || view.probe.watching || view.probe.routes.mode != .Closed) {
+            inspector_key(mut view, engine, key, shift, now, data)
+        } else if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
+            confirm_click(mut view)
+        } else if view.confirmation != .Idle && key == 0xff1b {
+            reset_pointer(mut view)
+            view.confirmation = .Idle
+        } else if view.closing && view.session.stopping == .Unconfirmed && key == 'q' {
+            core.note_unconfirmed_exit(data) catch { e => std.sys.Stdio.eprintln("Could not save the unresolved session status: $e") }
+            std.os.exit(1)
+        } else if key == 0xff1b {
+            if view.session.review.phase != .Idle { review_key(mut view, key) }
+            else if view.editor.basis.is_none() { exiting = true } else { clear_input(mut view) }
+        } else if view.previous_exit {
+            if key == 'a' {
+                view.redraw = true
+                core.acknowledge_exit(data) catch { e => {
+                    view.message = "確認の保存に失敗しました  $e"
+                    return
+                } }
+                view.previous_exit = false
+            }
+        } else if !view.closing && definition is .Some(def) {
+            reset_pointer(mut view)
+            desktop_key(mut view, engine.gate, def, key, now)
+        }
+    }
+    if view.hide_requested {
+        view.menu = false
+        view.hide_requested = false
+        view.probe.trial = .None
+        view.probe.saving = .None
+        clear_input(mut view)
+        reset_pointer(mut view)
+        window.hide()?
+    }
+    if exiting {
+        if view.session.stopping == .Unconfirmed || view.previous_exit || view.session.consent.is_none() {
+            view.closing = true
+            halt(mut view, engine.gate, now, "処理の終了を待っています")
+        } else if view.session.review.phase == .Idle {
+            start_review(mut view, engine.gate, .Exit, now)
+        }
+    }
+}
+
 priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.Definition>, data: str,
     has_next: bool, move probe: Inspector) -> bool
     needs { DesktopIO, std.os.Libc } fails { gui.WindowError, OwnerError } {
     let window = gui.open()?
     defer gui.close(move window)
     let view = Desktop { has_next, probe }
+    view.panel.available = window.layer_available()
+    choose_output(mut view.panel, window.outputs, false)
     view.previous_exit = core.has_unconfirmed_exit(data) catch { e =>
         fail OwnerError { message: "Could not read the previous session status: $e" }
     }
@@ -233,83 +321,29 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         let event = window.poll(wait)?
         let now = std.sys.Clock.now()
         if event is .Some(input) {
-            if input is .Resize { view.redraw = true }
-            if input is .FocusLost || input is .Close {
-                clear_input(mut view)
-                reset_pointer(mut view)
-                view.probe.saving = .None
-                if view.probe.trial.is_some() {
-                    view.probe.trial = .None
-                    view.probe.message = "フォーカス移動のため確認を取り消しました"
-                    view.redraw = true
-                }
-            }
-            button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
-            if input is .Close { view.hide_requested = true }
-            let exiting = view.exit_requested
-            view.exit_requested = false
-            if input is .Key { key, pressed, shift, .. } && pressed {
-                if key == 0xffc9 && !view.previous_exit {
-                    halt(mut view, engine.gate, now, "全停止しました")
-                } else if key == 0xffc6 && !view.closing {
-                    view.hide_requested = true
-                } else if key == 0xffc7 && menu_available(view) {
-                    toggle_menu(mut view)
-                } else if view.menu {
-                    if key == 0xff1b { toggle_menu(mut view) }
-                    if key == 'q' { view.menu = false; exiting = true }
-                    if key == 'u' { view.session.release(engine.gate, .None, now) }
-                } else if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
-                    (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
-                    view.probe.browsing || view.probe.saving.is_some() || view.probe.watching || view.probe.routes.mode != .Closed) {
-                    inspector_key(mut view, engine, key, shift, now, data)
-                } else if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
-                    confirm_click(mut view)
-                } else if view.confirmation != .Idle && key == 0xff1b {
-                    reset_pointer(mut view)
-                    view.confirmation = .Idle
-                } else if view.closing && view.session.stopping == .Unconfirmed && key == 'q' {
-                    core.note_unconfirmed_exit(data) catch { e => std.sys.Stdio.eprintln("Could not save the unresolved session status: $e") }
-                    std.os.exit(1)
-                } else if key == 0xff1b {
-                    if view.session.review.phase != .Idle { review_key(mut view, key) }
-                    else if view.editor.basis.is_none() { exiting = true } else { clear_input(mut view) }
-                } else if view.previous_exit {
-                    if key == 'a' {
-                        view.redraw = true
-                        core.acknowledge_exit(data) catch { e => {
-                            view.message = "確認の保存に失敗しました  $e"
-                            continue
-                        } }
-                        view.previous_exit = false
-                    }
-                } else if !view.closing && definition is .Some(def) {
-                    reset_pointer(mut view)
-                    desktop_key(mut view, engine.gate, def, key, now)
-                }
-            }
-            if view.hide_requested {
-                view.menu = false
-                view.hide_requested = false
-                view.probe.trial = .None
-                view.probe.saving = .None
-                clear_input(mut view)
-                reset_pointer(mut view)
-                window.hide()?
-            }
-            if exiting {
-                if view.session.stopping == .Unconfirmed || view.previous_exit || view.session.consent.is_none() {
-                    view.closing = true
-                    halt(mut view, engine.gate, now, "処理の終了を待っています")
-                } else if view.session.review.phase == .Idle {
-                    start_review(mut view, engine.gate, .Exit, now)
-                }
+            if input is .Outputs | .OutputRemoved(_) {
+                output_changed(mut view, window, engine.gate, input, now)
+            } else if input is .PanelClosed {
+                panel_failure(mut view, window, engine.gate, now, "パネルが閉じられたか、必要な寸法がありません")
+            } else if input is .PanelResize {
+                view.panel.pointer.cancel()
+                view.panel.redraw = true
+            } else if input is .InputLost {
+                halt(mut view, engine.gate, now, "入力手段を失ったため全停止しました")
+            } else if window.panel_event {
+                panel_input(mut view, window, engine.gate, input, now)
+            } else {
+                manager_event(mut view, mut window, engine, definition, input, now, data)?
             }
         }
+        let selected = view.session.selected.is_some()
         if !view.previous_exit { update_engine(mut view, engine, definition, now) }
-        if view.closing && view.session.stopping == .Ready { return false }
-        if view.session.review.phase == .Done { return view.session.review.destination == .Switch }
-        if !window.main.visible() { continue }
+        if !selected && view.session.selected.is_some() { choose_output(mut view.panel, window.outputs, false) }
+        if view.closing && view.session.stopping == .Ready { window.dismiss()?; return false }
+        if view.session.review.phase == .Done { window.dismiss()?; return view.session.review.destination == .Switch }
+        if view.panel.mode != .Hidden && view.redraw { view.panel.redraw = true }
+        update_panel(mut view, mut window, engine.gate, definition, now)?
+        if !window.main.visible() { view.redraw = false; continue }
         if view.redraw { update_layout(mut view, window.main.width.to_f64(), window.main.height.to_f64()) }
         if view.redraw && window.begin()? is .Some(canvas) {
             paint_desktop(canvas, view, definition, window.main.width.to_f64(), window.main.height.to_f64()) catch { e => {

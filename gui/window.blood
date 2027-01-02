@@ -2,6 +2,12 @@ namespace gui
 
 @derive(Copy, Show)
 pub enum Event {
+    Outputs,
+    OutputRemoved(u32),
+    PanelResize,
+    PanelClosed,
+    Scroll(i32),
+    InputLost,
     Close,
     Resize,
     FocusLost,
@@ -37,6 +43,11 @@ priv struct Buffer {
 
 pub struct Surface {
     priv id: u32 = 0,
+    priv entered: Vec<u32> = [],
+    priv fractional: u32 = 0,
+    priv viewport: u32 = 0,
+    priv preferred: u32 = 0,
+    priv scale: u32 = 120,
     priv frame: u32 = 0,
     priv feedbacks: Map<u32, LayoutStamp> = Map.new<u32, LayoutStamp>(),
     priv submitted_layout: Option<LayoutStamp> = .None,
@@ -58,6 +69,23 @@ pub linear struct Window {
     priv shm: u32 = 0,
     priv wm_base: u32 = 0,
     pub main: Surface = Surface {},
+    pub panel: Surface = Surface {},
+    pub outputs: Vec<Output> = [],
+    priv xdg_output_manager: u32 = 0,
+    priv xdg_output_global: u32 = 0,
+    priv xdg_output_version: u32 = 0,
+    priv layer: u32 = 0,
+    priv layer_global: u32 = 0,
+    priv layer_role: u32 = 0,
+    priv pending_serial: Option<u32> = .None,
+    priv scale_manager: u32 = 0,
+    priv viewporter: u32 = 0,
+    pub mode: PanelMode = .Hidden,
+    priv committed_mode: PanelMode = .Hidden,
+    pub panel_output: u32 = 0,
+    pub panel_event: bool = false,
+    priv pointer_surface: u32 = 0,
+    priv keyboard_surface: u32 = 0,
     priv decoration: u32 = 0,
     priv xdg_surface: u32 = 0,
     priv toplevel: u32 = 0,
@@ -154,6 +182,13 @@ priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     w.shm = bind_global(mut w.wire, mut w.globals, "wl_shm", 1, true)?
     w.wm_base = bind_global(mut w.wire, mut w.globals, "xdg_wm_base", 1, true)?
     w.seat = bind_global(mut w.wire, mut w.globals, "wl_seat", 5, true)?
+    bind_outputs(mut w)?
+    bind_layer(mut w)?
+    if find_global(w.globals, "wp_viewporter", 1).is_some() &&
+        find_global(w.globals, "wp_fractional_scale_manager_v1", 1).is_some() {
+        w.viewporter = bind_global(mut w.wire, mut w.globals, "wp_viewporter", 1, false)?
+        w.scale_manager = bind_global(mut w.wire, mut w.globals, "wp_fractional_scale_manager_v1", 1, false)?
+    }
     if find_global(w.globals, "wp_presentation", 1) is .Some(global) {
         w.presentation_global = global
         w.presentation = bind_global(mut w.wire, mut w.globals, "wp_presentation", 1, false)?
@@ -171,6 +206,7 @@ priv fn map_window(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     request(w.wire, w.compositor, 0, [w.main.id])?
     request(w.wire, w.wm_base, 2, [w.xdg_surface, w.main.id])?
     request(w.wire, w.xdg_surface, 1, [w.toplevel])?
+    surface_scale_objects(mut w.wire, mut w.main, w.viewporter, w.scale_manager)?
     if find_global(w.globals, "zxdg_decoration_manager_v1", 1).is_some() {
         let manager = bind_global(mut w.wire, mut w.globals, "zxdg_decoration_manager_v1", 1, false)?
         w.decoration = object_id(mut w.wire)?
@@ -206,11 +242,12 @@ pub fn open() -> Window needs { Native, std.Unsafe, std.sys.Env } fails { Window
 }
 
 pub fn close(move w: Window) needs { Native } {
-    let Window { wire, main, xkb, .. } = move w
+    let Window { wire, main, panel, xkb, .. } = move w
     // Disconnect before releasing mappings so pending compositor references
     // cannot cause another client-side drawing operation.
     close_wire(wire)
     for buffer in main.buffers { destroy_mapping(buffer) }
+    for buffer in panel.buffers { destroy_mapping(buffer) }
     if xkb != 0 { Native.xkb_state_unref(xkb) }
 }
 
@@ -225,12 +262,14 @@ priv fn update_devices(mut w: Window, capabilities: u32) needs { Native, std.Uns
         retire_id(mut w.wire, w.pointer, false)
         w.pointer = 0
         w.pointer_active = false
+        w.pointer_surface = 0
     }
     if (capabilities & 2) == 0 && w.keyboard != 0 {
         request(w.wire, w.keyboard, 0, [])?
         retire_id(mut w.wire, w.keyboard, true)
         w.keyboard = 0
         w.keyboard_active = false
+        w.keyboard_surface = 0
         if w.xkb != 0 {
             Native.xkb_state_unref(w.xkb)
             w.xkb = 0
@@ -284,9 +323,12 @@ priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
             if state == 0 { return .Some(.FocusLost) }
         },
         1 => {
-            w.keyboard_active = arg(event, 1)? == w.main.id
+            w.keyboard_surface = arg(event, 1)?
+            w.keyboard_active = accepts_input(w, w.keyboard_surface)
         },
         2 => {
+            if arg(event, 1)? != w.keyboard_surface { return .None }
+            w.keyboard_surface = 0
             w.keyboard_active = false
             return .Some(.FocusLost)
         },
@@ -317,7 +359,9 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
     needs { Native, std.Unsafe } fails { WindowError } {
     match event.opcode {
         0 => {
-            w.pointer_active = arg(event, 1)? == w.main.id
+            w.pointer_surface = arg(event, 1)?
+            w.pointer_active = accepts_input(w, w.pointer_surface)
+            w.panel_event = w.panel.id != 0 && w.pointer_surface == w.panel.id
             w.cursor_x = fixed(arg(event, 2)?)
             w.cursor_y = fixed(arg(event, 3)?)
             if w.pointer_active {
@@ -326,6 +370,8 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
             }
         },
         1 => {
+            if arg(event, 1)? != w.pointer_surface { return .None }
+            w.pointer_surface = 0
             w.pointer_active = false
             return .Some(.PointerLeft)
         },
@@ -342,6 +388,7 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
                 return .Some(.Button { x: w.cursor_x, y: w.cursor_y, button: arg(event, 2)?, pressed })
             }
         },
+        4 => if w.pointer_active && arg(event, 1)? == 0 { return .Some(.Scroll(signed_word(arg(event, 2)?))) },
         _ => (),
     }
     .None
@@ -355,12 +402,24 @@ priv fn destroy_object(mut wire: Wire, id: u32) needs { Native, std.Unsafe } fai
 
 pub fn Surface.visible(surface: Surface) -> bool { surface.id != 0 }
 
+pub fn Window.manager_usable(w: Window) -> bool {
+    w.main.visible() && w.main.configured && w.main.submitted_layout.is_some() &&
+        (w.keyboard != 0 || w.pointer != 0)
+}
+
 priv fn unmap(mut wire: Wire, mut surface: Surface) needs { Native, std.Unsafe } fails { WindowError } {
     if surface.frame != 0 {
         retire_id(mut wire, surface.frame, false)
         surface.frame = 0
     }
+    destroy_object(mut wire, surface.fractional)?
+    destroy_object(mut wire, surface.viewport)?
     destroy_object(mut wire, surface.id)?
+    surface.fractional = 0
+    surface.viewport = 0
+    surface.preferred = 0
+    surface.scale = 120
+    surface.entered.clear()
     surface.id = 0
     surface.configured = false
     surface.submitted_layout = .None
@@ -371,8 +430,7 @@ priv fn unmap(mut wire: Wire, mut surface: Surface) needs { Native, std.Unsafe }
 
 pub fn Window.hide(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
     if !w.main.visible() { return }
-    w.keyboard_active = false
-    w.pointer_active = false
+    forget_focus(mut w, w.main.id)
     destroy_object(mut w.wire, w.decoration)?
     destroy_object(mut w.wire, w.toplevel)?
     destroy_object(mut w.wire, w.xdg_surface)?
@@ -385,7 +443,7 @@ pub fn Window.hide(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
 // A new role gets fresh configure and input events. The existing connection
 // continues to service ping and release even when the manager is hidden.
 pub fn Window.reshow(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
-    if w.main.visible() && (w.keyboard_active || !w.main.configured) { return }
+    if w.main.visible() && (w.keyboard_surface == w.main.id || !w.main.configured) { return }
     w.hide()?
     map_window(mut w)?
 }
@@ -398,18 +456,49 @@ priv fn frame_done(mut wire: Wire, mut surface: Surface) {
 priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
     needs { Native, std.Unsafe } fails { WindowError } {
     let id = event.object
+    w.panel_event = false
     if id == 1 {
         handle_display(mut w.wire, event)?
     } else if discard_retired(mut w.wire, event)? {
         return .None
     } else if id == w.globals.registry {
         update_registry(mut w.globals, event)?
+        if event.opcode == 0 && w.layer == 0 {
+            bind_layer(mut w)?
+            if w.layer != 0 { return .Some(.Outputs) }
+        }
+        if event.opcode == 1 && w.layer != 0 && arg(event, 0)? == w.layer_global {
+            w.dismiss()?
+            request(w.wire, w.layer, 1, [])?
+            retire_id(mut w.wire, w.layer, false)
+            w.layer = 0
+            w.layer_global = 0
+            return .Some(.PanelClosed)
+        }
+        if output_registry(mut w, event)? is .Some(update) {
+            scaled_output(mut w)
+            if update is .OutputRemoved(output) && output == w.panel_output { w.dismiss()? }
+            return .Some(update)
+        }
         if event.opcode == 1 && w.presentation != 0 && arg(event, 0)? == w.presentation_global {
             request(w.wire, w.presentation, 0, [])?
             retire_id(mut w.wire, w.presentation, false)
             w.presentation = 0
             w.presentation_global = 0
         }
+    } else if id == w.layer_role {
+        return layer_event(mut w, event)?
+    } else if id == w.panel.frame {
+        frame_done(mut w.wire, mut w.panel)
+    } else if w.panel.feedbacks.contains(id) {
+        w.panel_event = true
+        return layout_feedback(mut w.wire, mut w.panel, event)?
+    } else if id == w.main.fractional || id == w.panel.fractional {
+        let scale = arg(event, 0)?
+        if scale == 0 { fail WindowError { reason: "Invalid preferred scale" } }
+        if id == w.panel.fractional { w.panel.preferred = scale } else { w.main.preferred = scale }
+        scaled_output(mut w)
+        return .Some(.Outputs)
     } else if w.main.feedbacks.contains(id) {
         return layout_feedback(mut w.wire, mut w.main, event)?
     } else if id == w.main.frame {
@@ -435,19 +524,31 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         return .Some(.Resize)
     } else if id == w.seat && event.opcode == 0 {
         let capabilities = arg(event, 0)?
+        let lost = w.pointer != 0 || w.keyboard != 0
         let keyboard_lost = (capabilities & 2) == 0 && w.keyboard_active
         let pointer_lost = (capabilities & 1) == 0 && w.pointer_active
+        w.panel_event = w.panel.id != 0 && ((keyboard_lost && w.keyboard_surface == w.panel.id) ||
+            (pointer_lost && w.pointer_surface == w.panel.id))
         update_devices(mut w, capabilities)?
+        if lost && (capabilities & 3) == 0 { return .Some(.InputLost) }
         if keyboard_lost { return .Some(.FocusLost) }
         if pointer_lost { return .Some(.PointerLeft) }
     } else if id == w.keyboard {
+        w.panel_event = w.panel.id != 0 && w.keyboard_surface == w.panel.id
         return keyboard_event(mut w, event)?
     } else if id == w.pointer {
+        w.panel_event = w.panel.id != 0 && w.pointer_surface == w.panel.id
         return pointer_event(mut w, event)?
+    } else if output_event(mut w, event)? is .Some(update) {
+        scaled_output(mut w)
+        return .Some(update)
     } else if event.opcode == 0 {
         // wl_buffer.release is the only point where a committed buffer can be reused.
         for i in 0..w.main.buffers.len() {
             if w.main.buffers[i].id == id { w.main.buffers[i].busy = false; break }
+        }
+        for i in 0..w.panel.buffers.len() {
+            if w.panel.buffers[i].id == id { w.panel.buffers[i].busy = false; break }
         }
     }
     .None

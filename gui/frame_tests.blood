@@ -9,6 +9,7 @@ test "hiding a manager while awaiting a frame ignores stale input and configure"
             wire: Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 20 },
             main: Surface { id: 8, frame: 10, configured: true },
             xdg_surface: 4, toplevel: 5, wm_base: 7, keyboard_active: true, pointer_active: true,
+            keyboard_surface: 8, pointer_surface: 8,
         }
         defer close(move window)
         if window.begin()? is .Some(unexpected) { window.cancel(move unexpected); assert false }
