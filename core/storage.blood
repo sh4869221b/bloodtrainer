@@ -1,0 +1,60 @@
+namespace core
+
+pub struct StoragePaths {
+    pub config_dir: str,
+    pub data_home: str,
+    pub data_dir: str,
+    pub packages_dir: str,
+    pub cache_dir: str,
+    pub runtime_home: Option<str>,
+}
+
+pub struct XdgRoots {
+    pub home: str,
+    pub config: str = "",
+    pub data: str = "",
+    pub cache: str = "",
+    pub runtime: str = "",
+}
+
+priv fn absolute_path(path: str) -> bool {
+    std.path.is_abs(path) && !path.contains("\0")
+}
+
+priv fn xdg_home(home: str, override_path: str, fallback: str) -> str {
+    if absolute_path(override_path) { override_path.clone() }
+    else { std.path.join(home, fallback) }
+}
+
+priv fn storage_data_dir(data_home: str) -> str {
+    std.path.join(data_home, "bloodtrainer")
+}
+
+/// Compute paths without creating anything. Each feature creates its own files
+/// when the user chooses to save, install or change settings.
+pub fn storage_paths(roots: XdgRoots) -> StoragePaths {
+    let data_home = xdg_home(roots.home, roots.data, ".local/share")
+    let data_dir = storage_data_dir(data_home)
+    StoragePaths {
+        config_dir: std.path.join(xdg_home(roots.home, roots.config, ".config"), "bloodtrainer"),
+        packages_dir: std.path.join(data_dir, "packages"),
+        data_home,
+        data_dir,
+        cache_dir: std.path.join(xdg_home(roots.home, roots.cache, ".cache"), "bloodtrainer"),
+        runtime_home: if absolute_path(roots.runtime) { .Some(roots.runtime.clone()) } else { .None },
+    }
+}
+
+priv fn database_path(data_home: str) -> str {
+    // Keep the location used by the original local library and exit notices.
+    std.path.join(storage_data_dir(data_home), "library.sqlite3")
+}
+
+priv fn open_storage_writer(data_home: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(database_path(data_home))?
+    let _ = db.exec("PRAGMA journal_mode=WAL") catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    db
+}

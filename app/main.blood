@@ -70,8 +70,7 @@ priv fn run(args: Vec<str>) -> u8
     }
     let home = std.sys.Env.var("HOME") ?? ""
     if !std.path.is_abs(home) { return error(json, 1, "HOME", "absolute home directory required")? }
-    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
-    let data = if std.path.is_abs(xdg) { xdg } else { std.path.join(home, ".local/share") }
+    let data = user_paths(home).data_home
     if running { return show_running(home, data, words, json)? }
     try {
         if register {

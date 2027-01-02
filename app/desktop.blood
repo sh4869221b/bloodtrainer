@@ -257,6 +257,10 @@ priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os
     for i in 0..args.len() / 2 {
         if args[2*i] != "--file" { return error(false, 2, "arguments", USAGE)? }
     }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !std.path.is_abs(home) { return error(false, 1, "HOME", "absolute home directory required")? }
+    let paths = user_paths(home)
+    let _ = runtime_directory(paths)?
     let endpoint = std.sys.Fs.resolve(gui.endpoint()?)?
     let owner = match claim_owner(endpoint)? {
         .Owned(o) => o,
@@ -272,10 +276,7 @@ priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std.os
         let parsed = core.parse_definition(text, path) catch { e => return definition_problem(false, e)? }
         definitions.push(parsed)
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !std.path.is_abs(home) { return error(false, 1, "HOME", "absolute home directory required")? }
-    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
-    let data = if std.path.is_abs(xdg) { xdg } else { std.path.join(home, ".local/share") }
+    let data = paths.data_home
     let index = 0u64
     loop {
         let definition: Option<core.Definition> = if definitions.is_empty() { .None }

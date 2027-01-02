@@ -1,0 +1,42 @@
+namespace bloodtrainer
+
+test "CLI and GUI paths share XDG defaults and absolute overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "relative")
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "relative")
+        let paths = user_paths("/home/player")
+        assert paths.config_dir == "/config/bloodtrainer"
+        assert paths.data_home == "/data" && paths.data_dir == "/data/bloodtrainer"
+        assert paths.cache_dir == "/home/player/.cache/bloodtrainer"
+        assert paths.runtime_home.is_none()
+    }
+}
+
+test "runtime directory must be private and usable before starting GUI or IPC" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-runtime")?
+        defer std.r#test.TempDir.close(move temp)?
+        let home = temp.path()
+        let missing = temp.join("missing")?
+        assert (try runtime_directory(core.storage_paths(core.XdgRoots { home: home.clone() }))) is .Err(_)
+        assert (try runtime_directory(core.storage_paths(core.XdgRoots { home: home.clone(), runtime: missing }))) is .Err(_)
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let paths = core.storage_paths(core.XdgRoots { home: home.clone(), runtime: runtime.clone() })
+        assert runtime_directory(paths)? == "$runtime/bloodtrainer"
+        assert runtime_directory(paths)? == "$runtime/bloodtrainer"
+        // Reject an insecure directory rather than modifying its permissions.
+        let shared = temp.join("shared")?
+        std.os.mkdir(shared, 0o755)?
+        let shared_paths = core.storage_paths(core.XdgRoots { home: home.clone(), runtime: shared.clone() })
+        assert (try runtime_directory(shared_paths)) is .Err(_)
+        assert !std.sys.Fs.exists("$shared/bloodtrainer")?
+        let linked = temp.join("linked")?
+        std.os.mkdir(linked, 0o700)?
+        std.sys.Fs.symlink("$runtime/bloodtrainer", "$linked/bloodtrainer")?
+        assert (try runtime_directory(core.storage_paths(core.XdgRoots { home, runtime: linked }))) is .Err(_)
+        assert std.sys.Fs.exists("$runtime/bloodtrainer")?
+    }
+}
