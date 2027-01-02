@@ -49,7 +49,7 @@ test "one fixed operation creates one start result and one stop result, not a ro
     }
 }
 
-test "holding retargeted while a previous cycle drains cannot be completed by the superseded request" {
+test "restarting the same preset while a cycle drains tracks the replacement separately" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bloodtrainer-history-retarget")?
         defer std.r#test.TempDir.close(move dir)?
@@ -60,7 +60,7 @@ test "holding retargeted while a previous cycle drains cannot be completed by th
         let log = HistoryLog {}
         history_connect(mut log, core.history_source("local:relay", "test", "1"))
         let before = core.history_frame(session)
-        assert session.begin_hold(gate, features, 0, .Current, 10) == .Accepted
+        assert session.begin_hold(gate, features, 0, .Preset, 10) == .Accepted
         history_update(mut log, data, before, session, features, .Manager, .User)
         let old = log_dispatch(mut log, data, mut session, gate, features, 11)?
         let before = core.history_frame(session)
@@ -142,5 +142,35 @@ test "Inspector history keeps the admitted trial request without candidate locat
         assert rows[0].entry.origin == .Inspector && rows[0].entry.item_id == "trial"
         assert rows[0].entry.requested == .Some(choice.requested) && rows[0].entry.result == .Mismatch
         assert rows[0].entry.reason == .TransferFailed && rows[0].definition_id == "inspector"
+    }
+}
+
+test "an expired change remains unknown unless the late report confirms a partial transfer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtrainer-late-results")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        let features = core.history_test_features()
+        for effect in [core.Effect.Applied, .Partial] {
+            let session = core.history_test_session(features)
+            let gate = core.transfer_gate()
+            let log = HistoryLog {}
+            history_connect(mut log, core.history_source("local:game", "test", "1"))
+            let before = core.history_frame(session)
+            assert session.change(features, 1, .Apply)? == .Accepted
+            history_update(mut log, data, before, session, features, .Panel, .User)
+            let active = log_dispatch(mut log, data, mut session, gate, features, 11)?
+            let running = core.history_frame(session)
+            session.check_time(gate, 1000000012)
+            history_update(mut log, data, running, session, features, .Manager, .None)
+            let timed_out = core.history_rows(data, .None, .None, 1)?
+            assert timed_out[0].entry.result == .Unknown && timed_out[0].entry.reason == .Timeout
+            log_reply(mut log, data, mut session, gate, features, active, effect, 1000000015)
+            let latest = core.history_rows(data, .None, .None, 1)?
+            assert latest[0].id == timed_out[0].id
+            let result = if effect == .Partial { core.HistoryResult.Partial } else { core.HistoryResult.Unknown }
+            assert latest[0].entry.result == result && latest[0].entry.reason == .Timeout
+            assert log.pending.is_empty() && log.notice.is_empty()
+        }
     }
 }

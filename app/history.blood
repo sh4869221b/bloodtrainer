@@ -135,7 +135,8 @@ priv fn add_hold_history(mut log: HistoryLog, data: str, mut records: Vec<Histor
     for index in 0..features.len() {
         let prior = history_hold(before, index)
         let next = history_hold(current, index)
-        if prior == next { continue }
+        if prior.is_none() && next.is_none() { continue }
+        if prior is .Some(old) && next is .Some(new) && new.continues(old) { continue }
         cancel_unstarted_hold(mut log, data, index, reason)
         if next is .Some(hold) {
             log.hold_origins.insert(index, origin)
@@ -169,7 +170,14 @@ priv fn reconcile_history_work(mut log: HistoryLog, data: str, before: core.Hist
         let pending = log.pending[index]
         let .Some(id) = pending.work else { continue }
         if current.expired_work == .Some(id) {
-            finish_history_record(mut log, data, index, .Unknown, .Timeout)
+            // Preserve the association until the worker replies. Only a
+            // confirmed partial transfer may refine a timeout afterwards.
+            if before.expired_work != .Some(id) {
+                let _ = core.finish_history(data, pending.row, .Unknown, .Timeout) catch { e => {
+                    log.notice = "操作履歴の結果を保存できません  ${e.message}"
+                    false
+                } }
+            }
             continue
         }
         // A queued manual request can disappear when a stop invalidates its

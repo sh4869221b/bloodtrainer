@@ -95,8 +95,8 @@ pub fn save_history(data_home: str, mut source: HistorySource, entries: [History
     ids
 }
 
-/// A pending history row may be finalized only once. Deleting a row or
-/// purging it during an unfinished operation never recreates the row.
+/// A late partial transfer may clarify a timeout, but a late success can
+/// never confirm it. Finalization never recreates a deleted row.
 pub fn finish_history(data_home: str, id: i64, result: HistoryResult, reason: HistoryReason)
     -> bool needs { std.sys.Fs } fails { HistoryError } {
     if id <= 0 || result == .Pending || !history_exists(data_home)? { return false }
@@ -104,9 +104,13 @@ pub fn finish_history(data_home: str, id: i64, result: HistoryResult, reason: Hi
         let db = open_storage_writer(data_home)?
         defer bsqlite.Database.close(move db)
         if !history_present(mut db)? { return false }
-        db.exec_params("UPDATE operation_history SET result = ?, reason = ? WHERE id = ? AND result = ?",
+        db.exec_params("UPDATE operation_history SET result = ?, reason = ? WHERE id = ?
+            AND (result = ? OR (? = 1 AND result = ? AND reason = ?))",
             [bsqlite.OwnedVal.text(std.json.encode(result)), bsqlite.OwnedVal.text(std.json.encode(reason)),
-             bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(std.json.encode(HistoryResult.Pending))])? != 0
+             bsqlite.OwnedVal.Int(id), bsqlite.OwnedVal.text(std.json.encode(HistoryResult.Pending)),
+             bsqlite.OwnedVal.Int(if result == .Partial { 1 } else { 0 }),
+             bsqlite.OwnedVal.text(std.json.encode(HistoryResult.Unknown)),
+             bsqlite.OwnedVal.text(std.json.encode(HistoryReason.Timeout))])? != 0
     } catch { e => fail HistoryError { message: bsqlite.error_text(e) } }
 }
 

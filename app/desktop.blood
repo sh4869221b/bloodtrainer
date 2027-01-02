@@ -270,6 +270,9 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
                 if !view.history.notice.is_empty() { view.history_list.notice = view.history.notice.clone() }
             }
             view.redraw = true
+        } else if view.history_list.visible && key == 'u' && view.session.consent.is_some() {
+            release_all(mut view, engine.gate, now)
+            view.redraw = true
         } else if view.history_list.visible {
             let _ = history_key(mut view.history_list, data, key)
             view.redraw = true

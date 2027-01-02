@@ -4,6 +4,7 @@ namespace core
 pub struct HistoryHold {
     pub goal: Goal,
     pub target: Scalar,
+    priv starting_at: Option<u64>,
 }
 
 @derive(Eq)
@@ -14,6 +15,13 @@ pub struct HistoryWork {
     pub action: HistoryAction,
     pub requested: Scalar,
     pub goal: Option<Goal>,
+}
+
+// The first due time changes on explicit restart. Later deadlines are
+// periodic checks, not new requests, even as the hold starts adjusting.
+pub fn HistoryHold.continues(current: HistoryHold, prior: HistoryHold) -> bool {
+    current.goal == prior.goal && current.target == prior.target &&
+        (current.starting_at.is_none() || current.starting_at == prior.starting_at)
 }
 
 pub struct HistoryFrame {
@@ -45,7 +53,12 @@ pub fn Work.history_work(work: Work) -> Option<HistoryWork> {
 pub fn history_frame(session: Session) -> HistoryFrame {
     let frame = HistoryFrame { consent: session.consent, review: session.review.phase, selected: session.selected.is_some() }
     for row in session.items {
-        frame.holds.push(if row.hold is .Some(hold) { .Some(HistoryHold { goal: hold.goal, target: hold.target }) } else { .None })
+        frame.holds.push(if row.hold is .Some(hold) {
+            .Some(HistoryHold {
+                goal: hold.goal, target: hold.target,
+                starting_at: if hold.state == .Starting { .Some(hold.due) } else { .None },
+            })
+        } else { .None })
     }
     if session.active is .Some(work) {
         if session.expired { frame.expired_work = .Some(work.id) }
