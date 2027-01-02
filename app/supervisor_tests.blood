@@ -1,0 +1,31 @@
+namespace bloodtrainer
+
+test "stop control runs while the GUI is idle and reports only the confirmed stop" {
+    provide { std.sys.Host, std.os.Libc, OwnerUnix, core.SupervisorClock, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-stop-worker")?
+        defer std.r#test.TempDir.close(move temp)?
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let endpoint = "/run/user/test/wayland-0"
+        let gate = core.transfer_gate()
+        let done = std.sync.Atomic.new(false)
+        let ready = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready)
+        gate.start_supervision(core.supervisor_now())
+        scope {
+            let worker = fork { supervisor_worker(endpoint, runtime, gate, done, ready) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer done.store(true, .Release)
+            assert ready.wait_timeout(1000000000)
+            let client = control_client(runtime, STOP_SOCKET, COMMAND_STOP, endpoint)?
+            defer { let _ = OwnerUnix.close(client) }
+            let timer = std.time.Timer.start()
+            assert control_receive(client, timer)? == .Some(REPLY_ACCEPTED)
+            let .Some(notice) = gate.pending_stop() else { assert false; return }
+            assert gate.stopped() && !gate.stop_confirmed(notice.ticket)
+            assert gate.confirm_stop(notice.ticket)
+            assert control_receive(client, timer)? == .Some(REPLY_COMPLETE)
+        }
+        assert gate.stopped()
+    }
+}

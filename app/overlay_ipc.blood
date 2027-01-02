@@ -1,0 +1,204 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+pub enum OverlayCommand { Toggle, Hide }
+
+@derive(Copy, Eq)
+pub enum OverlayAvailability { Ready, Unsupported, Unselected, Disconnected, Discarding }
+
+priv const OVERLAY_SOCKET: str = "overlay.sock"
+priv const STOP_SOCKET: str = "stop.sock"
+priv const CONTROL_DEADLINE_MS: u64 = 1000
+priv const CONTROL_PACKET_SIZE: u64 = MAX_ENDPOINT + 1
+
+priv const COMMAND_TOGGLE: u8 = 1
+priv const COMMAND_HIDE: u8 = 2
+priv const COMMAND_STOP: u8 = 3
+
+priv const REPLY_ACCEPTED: u8 = 1
+priv const REPLY_DIFFERENT: u8 = 2
+priv const REPLY_INVALID: u8 = 3
+priv const REPLY_UNSUPPORTED: u8 = 4
+priv const REPLY_UNSELECTED: u8 = 5
+priv const REPLY_DISCONNECTED: u8 = 6
+priv const REPLY_COMPLETE: u8 = 7
+priv const REPLY_UNCONFIRMED: u8 = 8
+
+priv struct ControlServer {
+    listener: i32,
+    directory: str,
+    leaf: str,
+    endpoint: str,
+    uid: u32,
+    pending: Vec<OwnerClient> = [],
+}
+
+priv fn control_address(path: str) -> Vec<u8> fails { OwnerError } {
+    if !std.path.is_abs(path) || path.contains("\0") || path.len() >= 108 {
+        fail OwnerError { message: "invalid or too long Unix socket path: $path" }
+    }
+    let addr: Vec<u8> = [1, 0] // AF_UNIX.
+    for i in 0..path.len() { addr.push(path.byte(i)) }
+    addr.push(0)
+    addr
+}
+
+priv fn owned_socket(dir: std.os.DirFd, leaf: str, uid: u32) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let st = dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    std.sys.stat_uid(st) == uid && std.sys.stat_mode(st) & 0o170000 == 0o140000
+}
+
+priv fn bind_control(fd: i32, addr: [u8], dir: std.os.DirFd, leaf: str, uid: u32)
+    needs { OwnerUnix, std.os.Libc } fails { std.os.Errno } {
+    try {
+        let _ = OwnerUnix.bind(fd, addr, addr.len().to_u32())?
+        return
+    } catch {
+        e => if e.code != std.os.EADDRINUSE { fail e },
+    }
+    // The GUI singleton has already been acquired. Refuse all existing
+    // entries except an owned socket left by a process that no longer listens.
+    if !owned_socket(dir, leaf, uid)? { fail std.os.Errno { code: std.os.EADDRINUSE } }
+    let probe = owner_socket()?
+    defer { let _ = OwnerUnix.close(probe) }
+    try {
+        let _ = OwnerUnix.connect(probe, addr, addr.len().to_u32())?
+        fail std.os.Errno { code: std.os.EADDRINUSE }
+    } catch {
+        e => if e.code != std.os.ECONNREFUSED { fail e },
+    }
+    dir.unlink_at(leaf, 0)?
+    let _ = OwnerUnix.bind(fd, addr, addr.len().to_u32())?
+}
+
+priv fn control_listen(directory: str, leaf: str, endpoint: str) -> ControlServer
+    needs { OwnerUnix, std.os.Libc } fails { OwnerError } {
+    if !std.path.is_abs(endpoint) || endpoint.contains("\0") || endpoint.len() >= MAX_ENDPOINT {
+        fail OwnerError { message: "expected an absolute Wayland socket path" }
+    }
+    let path = std.path.join(directory, leaf)
+    let addr = control_address(path)?
+    let uid = OwnerUnix.uid()
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        require_private_dir(dir, uid, directory)?
+        let fd = owner_socket()?
+        bind_control(fd, addr, dir, leaf, uid) catch { e => { let _ = OwnerUnix.close(fd); fail e } }
+        try {
+            let _ = OwnerUnix.listen(fd, MAX_PENDING.to_i32())?
+        } catch {
+            e => {
+                let _ = OwnerUnix.close(fd)
+                dir.unlink_at(leaf, 0) catch { cleanup =>
+                    fail OwnerError { message: "control socket $path: ${e.message()}; cleanup: ${cleanup.message()}" }
+                }
+                fail e
+            },
+        }
+        ControlServer { listener: fd, directory: directory.clone(), leaf: leaf.clone(), endpoint: endpoint.clone(), uid }
+    } catch {
+        std.os.Errno { code } => fail OwnerError { message: "control socket $path: ${std.os.Errno { code }.message()}" },
+        _ => ?,
+    }
+}
+
+priv fn control_close(move server: ControlServer) needs { OwnerUnix, std.os.Libc, std.sys.Stdio } {
+    for client in server.pending { let _ = OwnerUnix.close(client.fd) }
+    let _ = OwnerUnix.close(server.listener)
+    // Only a socket inside the already-private runtime directory belongs here.
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(server.directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if owned_socket(dir, server.leaf, server.uid)? { dir.unlink_at(server.leaf, 0)? }
+    } catch { std.os.Errno { code } =>
+        if code != std.os.ENOENT {
+            std.sys.Stdio.eprintln("control socket cleanup: ${std.os.Errno { code }.message()}")
+        },
+    }
+}
+
+priv fn control_accept(mut server: ControlServer, limit: u64) needs { OwnerIO } fails { OwnerError } {
+    for _ in server.pending.len()..limit {
+        let fd = OwnerUnix.accept(server.listener, 0, 0, OWNER_FLAGS) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR && code != std.os.ECONNABORTED {
+                    fail OwnerError { message: "control socket: ${std.os.Errno { code }.message()}" }
+                }
+                break
+            },
+        }
+        if (try owner_peer_matches(fd, server.uid)) is .Ok(true) {
+            server.pending.push(OwnerClient { fd, arrived: std.time.Timer.start() })
+        } else { let _ = OwnerUnix.close(fd) }
+    }
+}
+
+@derive(Copy)
+priv enum ControlPacket { Request(u8), Reject(u8), Gone }
+
+priv fn control_read(client: OwnerClient, server: ControlServer) -> Option<ControlPacket> needs { OwnerIO } {
+    if client.arrived.elapsed_ms() >= CONTROL_DEADLINE_MS { return .Some(.Gone) }
+    let buf: [u8; 4097] = [0; 4097]
+    match try OwnerUnix.recv(client.fd, mut buf, CONTROL_PACKET_SIZE, MSG_TRUNC) {
+        .Ok(n) => {
+            if n == 0 { return .Some(.Gone) }
+            if n < 2 || n.to_u64() > CONTROL_PACKET_SIZE { return .Some(.Reject(REPLY_INVALID)) }
+            if !std.bytes.eq(buf[1..n.to_u64()], server.endpoint) { return .Some(.Reject(REPLY_DIFFERENT)) }
+            .Some(.Request(buf[0]))
+        },
+        .Err(e) => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { .None } else { .Some(.Gone) },
+    }
+}
+
+priv fn control_answer(fd: i32, reply: u8) -> bool needs { OwnerUnix } {
+    (try owner_send(fd, [reply])) is .Ok(true)
+}
+
+priv fn owner_controls(mut owner: Owner, runtime: str) needs { OwnerUnix, std.os.Libc } fails { OwnerError } {
+    if owner.overlay.is_none() { owner.overlay = .Some(control_listen(runtime, OVERLAY_SOCKET, owner.endpoint)?) }
+}
+
+priv fn overlay_reply(request: u8, availability: OverlayAvailability) -> u8 {
+    if request != COMMAND_TOGGLE && request != COMMAND_HIDE { return REPLY_INVALID }
+    if availability == .Discarding { return REPLY_DISCONNECTED }
+    if request == COMMAND_HIDE { return REPLY_ACCEPTED }
+    match availability {
+        .Ready => REPLY_ACCEPTED,
+        .Unsupported => REPLY_UNSUPPORTED,
+        .Unselected => REPLY_UNSELECTED,
+        .Disconnected | .Discarding => REPLY_DISCONNECTED,
+    }
+}
+
+priv fn owner_overlay_poll(mut owner: Owner, availability: OverlayAvailability) -> Vec<OverlayCommand>
+    needs { OwnerIO } fails { OwnerError } {
+    let .Some(server) = std.mem.replace(mut owner.overlay, .None) else { return [] }
+    // Keep ownership with owner even if accept failed.
+    let accept = try control_accept(mut server, MAX_PENDING)
+    let pending = std.mem.replace(mut server.pending, [])
+    let commands: Vec<OverlayCommand> = []
+    for client in pending {
+        let keep = match control_read(client, server) {
+            .Some(.Request(request)) => {
+                let reply = overlay_reply(request, availability)
+                if control_answer(client.fd, reply) && reply == REPLY_ACCEPTED {
+                    commands.push(if request == COMMAND_TOGGLE { .Toggle } else { .Hide })
+                }
+                false
+            },
+            .Some(.Reject(code)) => { let _ = control_answer(client.fd, code); false },
+            .Some(.Gone) => false,
+            .None => availability != .Discarding,
+        }
+        if keep { server.pending.push(client) } else { let _ = OwnerUnix.close(client.fd) }
+    }
+    owner.overlay = .Some(server)
+    let _ = accept?
+    commands
+}
+
+priv fn owner_overlay_discard(mut owner: Owner) needs { OwnerIO } fails { OwnerError } {
+    let _ = owner_overlay_poll(mut owner, .Discarding)?
+}

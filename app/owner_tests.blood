@@ -3,7 +3,7 @@ namespace bloodtrainer
 // Every test run owns an isolated abstract address. It never interferes with
 // the user's actual GUI.
 test "GUI owner rejects duplicate listeners, serves same desktop and releases the address" {
-    provide { OwnerUnix, std.sys.Clock.Live } {
+    provide { OwnerUnix, std.sys.Clock.Live, std.os.Libc, std.sys.Stdio.Capture } {
         let addr = owner_address("bloodtrainer-test-${std.os.current_pid()}-owner")
         let endpoint = "/run/user/test/wayland-0"
         let uid = OwnerUnix.uid()
@@ -27,6 +27,14 @@ test "GUI owner rejects duplicate listeners, serves same desktop and releases th
         assert OwnerUnix.recv(other, mut result, 1, MSG_TRUNC)? == 1
         assert result[0] == 2
 
+        let probe = owner_socket()?
+        defer { let _ = OwnerUnix.close(probe) }
+        let _ = OwnerUnix.connect(probe, addr, addr.len().to_u32())?
+        assert owner_send(probe, control_message(0, endpoint))?
+        assert !owner_poll(mut owner)?
+        assert OwnerUnix.recv(probe, mut result, 1, MSG_TRUNC)? == 1
+        assert result[0] == 1
+
         assert owner_send(idle, endpoint)?
         assert owner_poll(mut owner)?
         assert OwnerUnix.recv(idle, mut result, 1, MSG_TRUNC)? == 1
@@ -41,7 +49,7 @@ test "GUI owner rejects duplicate listeners, serves same desktop and releases th
 }
 
 test "unexpected credentials cannot become an activation request" {
-    provide { OwnerUnix, std.sys.Clock.Live } {
+    provide { OwnerUnix, std.sys.Clock.Live, std.os.Libc, std.sys.Stdio.Capture } {
         let addr = owner_address("bloodtrainer-test-${std.os.current_pid()}-peer")
         let endpoint = "/run/user/test/wayland-0"
         let uid = OwnerUnix.uid()

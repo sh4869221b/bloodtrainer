@@ -161,7 +161,7 @@ priv fn remember_trial(mut job: Inspection, choice: TrialChoice, result: ChangeR
 }
 
 priv fn transfer_trial(job: Inspection, library: Library, choice: TrialChoice, area: InspectArea, gate: TransferGate, work: Work)
-    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { GameError } {
+    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SupervisorClock } fails { GameError } {
     let regions = checked_regions(job.layout, library)?
     let game = job.layout.target.game
     let requested = choice.requested
@@ -198,7 +198,7 @@ priv fn transfer_trial(job: Inspection, library: Library, choice: TrialChoice, a
 /// One explicitly confirmed, non-repeating change. The selected watch, its
 /// current value and (where supplied) actor must still match the prompt.
 pub fn Inspection.trial(mut job: Inspection, library: Library, choice: TrialChoice, gate: TransferGate, work: Work)
-    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { InvalidNumber, GameError } {
+    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SupervisorClock } fails { InvalidNumber, GameError } {
     if work.kind != .Trial || work.item != choice.index { fail invalid_trial() }
     let area = validated_trial(job, choice)?
     let result = transfer_trial(job, library, choice, area, gate, work)?

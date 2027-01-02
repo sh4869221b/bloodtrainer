@@ -1,0 +1,101 @@
+namespace bloodtrainer
+
+test "stop is independent of display polling and acknowledgements wait for the shared completion" {
+    provide { std.sys.Host, std.os.Libc, OwnerUnix } {
+      provide { std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-stop-ipc")?
+        defer std.r#test.TempDir.close(move temp)?
+        let runtime = temp.join("runtime")?
+        std.os.mkdir(runtime, 0o700)?
+        let endpoint = "/run/user/test/wayland-0"
+        let server = stop_listen(endpoint, runtime)?
+        defer stop_close(move server)
+        let gate = core.transfer_gate()
+
+        let foreign = control_client(runtime, STOP_SOCKET, COMMAND_STOP, "/run/user/test/wayland-1")?
+        defer { let _ = OwnerUnix.close(foreign) }
+        let overlay = control_client(runtime, STOP_SOCKET, COMMAND_TOGGLE, endpoint)?
+        defer { let _ = OwnerUnix.close(overlay) }
+        stop_poll(mut server, gate)?
+        assert control_response(foreign)? == REPLY_DIFFERENT
+        assert control_response(overlay)? == REPLY_INVALID
+        assert gate.pending_stop().is_none()
+
+        let first = control_client(runtime, STOP_SOCKET, COMMAND_STOP, endpoint)?
+        defer { let _ = OwnerUnix.close(first) }
+        stop_poll(mut server, gate)?
+        let .Some(notice) = gate.pending_stop() else { assert false; return }
+        assert gate.stopped() && !gate.stop_confirmed(notice.ticket)
+        assert control_response(first)? == REPLY_ACCEPTED
+        let pending: [u8; 1] = [0]
+        assert (try OwnerUnix.recv(first, mut pending, 1, MSG_TRUNC)) is .Err(e) && e.code == std.os.EAGAIN
+
+        let again = control_client(runtime, STOP_SOCKET, COMMAND_STOP, endpoint)?
+        defer { let _ = OwnerUnix.close(again) }
+        stop_poll(mut server, gate)?
+        assert control_response(again)? == REPLY_ACCEPTED
+        assert gate.pending_stop() == .Some(notice)
+        assert gate.confirm_stop(notice.ticket)
+        stop_poll(mut server, gate)?
+        assert control_response(first)? == REPLY_COMPLETE
+        assert control_response(again)? == REPLY_COMPLETE
+
+        let paused = control_client(runtime, STOP_SOCKET, COMMAND_STOP, endpoint)?
+        defer { let _ = OwnerUnix.close(paused) }
+        stop_poll(mut server, gate)?
+        assert control_response(paused)? == REPLY_ACCEPTED
+        assert control_response(paused)? == REPLY_COMPLETE
+        assert gate.stopped() && gate.pending_stop().is_none()
+        assert gate.resume()
+
+        let next = control_client(runtime, STOP_SOCKET, COMMAND_STOP, endpoint)?
+        defer { let _ = OwnerUnix.close(next) }
+        stop_poll(mut server, gate)?
+        assert control_response(next)? == REPLY_ACCEPTED
+        let .Some(next_notice) = gate.pending_stop() else { assert false; return }
+        assert next_notice.ticket != notice.ticket
+        std.time.sleep(std.time.millis(CONTROL_DEADLINE_MS.to_i64()))
+        stop_poll(mut server, gate)?
+        assert control_response(next)? == REPLY_UNCONFIRMED
+        assert !gate.stop_confirmed(next_notice.ticket)
+        assert server.stopping.is_empty()
+      }
+    }
+}
+
+test "control CLI rejects commands containing target or value arguments before opening IPC" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed,
+        std.os.Libc, OwnerUnix } {
+        assert run_control(["stop", "--target", "old", "--json"])? == 2
+        let result = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !result.ok && result.data.target == "arguments"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_control(["overlay", "toggle", "900", "--json"])? == 2
+        let overlay = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !overlay.ok && overlay.code == 2
+    }
+}
+
+test "control CLI reports accepted display and complete stop distinctly from failures" {
+    provide { std.sys.Stdio.Capture } {
+        assert control_output(true, "overlay toggle", .Accepted)? == 0
+        let accepted = std.json.decode<Response<ControlResponse>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert accepted.ok && accepted.code == 0 && accepted.data.status == "accepted"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert control_output(true, "stop", .Complete)? == 0
+        let complete = std.json.decode<Response<ControlResponse>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert complete.ok && complete.data.status == "complete"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert control_output(true, "stop", .Unconfirmed)? == 1
+        let uncertain = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !uncertain.ok && uncertain.code == 1 && uncertain.data.cause.contains("accepted")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert control_output(true, "stop", .NoAcknowledgement)? == 1
+        let no_ack = std.json.decode<Response<Problem>>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !no_ack.ok && no_ack.code == 1 && no_ack.data.cause.contains("did not acknowledge")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert control_output(true, "stop", .NoOwner)? == 3
+        std.sys.Stdio.Capture.clear_stdout()
+        assert control_output(true, "stop", .DifferentDesktop)? == 4
+    }
+}

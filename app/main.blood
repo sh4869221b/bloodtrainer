@@ -1,6 +1,6 @@
 namespace bloodtrainer
 
-priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer inspect (--local LOCAL_ID | --steam APP_ID FILE.exe) [--project DIR]\nbloodtrainer inspect --project DIR\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]"
+priv const USAGE: str = "bloodtrainer [--file trainer.toml ...]\nbloodtrainer inspect (--local LOCAL_ID | --steam APP_ID FILE.exe) [--project DIR]\nbloodtrainer inspect --project DIR\nbloodtrainer games [--register LOCAL_ID /path/to/game.exe | --unregister LOCAL_ID] [--json]\nbloodtrainer games --running (--local LOCAL_ID | --steam APP_ID FILE.exe) [--file trainer.toml] [--wait SECONDS | --select PID START_TICKS] [--json]\nbloodtrainer validate (--file trainer.toml | --project DIR) [--json]\nbloodtrainer studio [--project DIR]\nbloodtrainer overlay (toggle | hide) [--json]\nbloodtrainer stop [--json]"
 
 @derive(std.Json)
 priv struct Response<T> {
@@ -100,8 +100,28 @@ priv fn run(args: Vec<str>) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && (args[0] == "overlay" || args[0] == "stop") {
+            provide { OwnerUnix, std.os.Libc } {
+                return run_control(args) catch { e => {
+                    std.sys.Stdio.eprintln("$e")
+                    1
+                } }
+            }
+        }
+        if !args.is_empty() && args[0] == "studio" {
+            if args.len() == 1 {
+                args.clear()
+            } else if args.len() == 3 && args[1] == "--project" {
+                args[0] = "inspect"
+            } else {
+                return error(false, 2, "arguments", USAGE) catch { e => {
+                    std.sys.Stdio.eprintln("$e")
+                    1
+                } }
+            }
+        }
         if args.is_empty() || args[0] == "--file" || args[0] == "inspect" {
-            provide { gui.Native, OwnerUnix, std.Unsafe, std.os.Libc, std.tasks.PoolTasks } {
+            provide { gui.Native, OwnerUnix, std.Unsafe, std.os.Libc, core.SupervisorClock, std.tasks.PoolTasks } {
                 return desktop(args) catch {
                     gui.WindowError { reason } => { std.sys.Stdio.eprintln(reason); 1 },
                     OwnerError { message } => { std.sys.Stdio.eprintln(message); 1 },

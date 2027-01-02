@@ -7,7 +7,7 @@ priv enum TrialReply {
 }
 
 priv fn trial_job(mut state: Option<core.Inspection>, library: core.Library, choice: core.TrialChoice,
-    gate: core.TransferGate, work: core.Work) -> TrialReply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    gate: core.TransferGate, work: core.Work) -> TrialReply needs { std.sys.Fs, std.sys.Clock, std.os.Libc, core.SupervisorClock } {
     let .Some(active) = std.mem.replace(mut state, .None) else { return .Gone("調査を開始してください") }
     let reply = try {
         let result = active.trial(library, choice, gate, work)?

@@ -1,0 +1,55 @@
+namespace core
+
+test "writer refuses a queued change when the desktop did not progress even if the supervisor is asleep" {
+    provide { std.sys.Host, SupervisorClock } {
+        let gate = transfer_gate()
+        let s = active_session()
+        let now = supervisor_now()
+        assert now > DEADLINE_NS
+        gate.start_supervision(now - DEADLINE_NS)
+        assert s.submit(0, .Manual) == .Accepted
+        let .Some(work) = s.dispatch(gate, 10) else { assert false; return }
+        // Work time can be less than its transfer deadline after system resume.
+        assert !gate.claim_live(work, 11)
+        let .Some(notice) = gate.pending_stop() else { assert false; return }
+        assert notice.reason == .Heartbeat && gate.stopped()
+        assert !gate.stop_confirmed(notice.ticket) && !gate.resume()
+        s.stop(gate, 12)
+        assert s.complete(gate, work.id, 13) == .Cancelled
+        assert gate.confirm_stop(notice.ticket) && gate.stop_confirmed(notice.ticket)
+        assert gate.stopped() && gate.request_stop(.Requested) == notice.ticket
+        gate.heartbeat(supervisor_now())
+        assert gate.resume()
+        assert !gate.stopped() && !gate.claim_live(work, 14)
+    }
+}
+
+test "display acknowledgements and hides affect only their corresponding faces" {
+    let gate = transfer_gate()
+    gate.start_supervision(1)
+    let first = gate.begin_display(.Main, 1)
+    gate.cancel_display(.Main)
+    let later = gate.begin_display(.Main, 2)
+    assert !gate.finish_display(.Main, first)
+    assert gate.finish_display(.Main, later)
+    let _ = gate.begin_display(.Panel, 4)
+    gate.heartbeat(500000000)
+    gate.supervise(1000000003)
+    assert !gate.stopped()
+    gate.supervise(1000000004)
+    let .Some(notice) = gate.pending_stop() else { assert false; return }
+    assert notice.reason == .PanelDisplay
+    assert gate.confirm_stop(notice.ticket) && gate.resume()
+    gate.control_failure()
+    let .Some(failure) = gate.pending_stop() else { assert false; return }
+    assert failure.reason == .ControlFailed
+    assert gate.confirm_stop(failure.ticket) && !gate.resume()
+}
+
+test "a stale supervisor observation cannot cancel a connection resumed after a newer stop" {
+    let gate = transfer_gate()
+    let ticket = gate.request_stop(.Requested)
+    assert gate.confirm_stop(ticket) && gate.resume()
+    assert stop_at(gate, 0, .Heartbeat).is_none()
+    assert !gate.stopped()
+}

@@ -1,0 +1,9 @@
+namespace gui
+
+// The session-lock monitor checks the compositor's peer credentials on this
+// live connection. The descriptor remains owned by the window.
+pub fn Window.connection_fd(w: Window) -> i32 { w.wire.fd }
+
+pub fn Window.panel_submitted(w: Window) -> bool {
+    w.panel.visible() && w.committed_mode == w.mode && w.panel.submitted_layout.is_some()
+}

@@ -1,0 +1,91 @@
+namespace bloodtrainer
+
+@derive(Copy)
+priv struct DesktopControl {
+    lock: LockState = .Unknown,
+    stopped: u64 = 0,
+    main_due: u64 = 0,
+    panel_due: u64 = 0,
+}
+
+priv fn stop_detail(reason: core.StopReason) -> str {
+    match reason {
+        .Requested => "全停止しました",
+        .Heartbeat => "画面の応答が1秒途絶えたため全停止しました",
+        .MainDisplay => "管理画面を再表示できなかったため全停止しました",
+        .PanelDisplay => "パネルを表示できなかったため全停止しました",
+        .InputLost => "入力手段を失ったため全停止しました",
+        .Locked => "デスクトップのロックを検出したため全停止しました",
+        .ControlFailed => "停止用ソケットを利用できません。アプリを再起動してください",
+        .ClockUnavailable => "応答時間を確認できないため全停止しました",
+    }
+}
+
+priv fn allow_reconnect(view: Desktop, gate: core.TransferGate) -> bool {
+    view.control.lock != .Locked && !view.probe.waiting && !view.pending &&
+        view.session.stopping == .Ready && gate.resume()
+}
+
+priv fn service_stop(mut view: Desktop, mut owner: Owner, gate: core.TransferGate,
+    definition: Option<core.Definition>, now: u64)
+    needs { OwnerIO, std.sys.Fs } fails { OwnerError } {
+    let .Some(notice) = gate.pending_stop() else { return }
+    if notice.ticket != view.control.stopped {
+        let frame = core.history_frame(view.session)
+        halt(mut view, gate, now, stop_detail(notice.reason))
+        if definition is .Some(def) { record_input(mut view, frame, def, false) }
+    }
+    owner_overlay_discard(mut owner)?
+    if view.session.active.is_none() && !view.pending && !view.probe.waiting &&
+        !(view.probe.next is .Some(.Close)) {
+        let _ = gate.confirm_stop(notice.ticket)
+    }
+}
+
+priv fn overlay_availability(view: Desktop, gate: core.TransferGate) -> OverlayAvailability {
+    if gate.pending_stop().is_some() || view.closing { return .Discarding }
+    if gate.stopped() || !panel_allowed(view) { return .Disconnected }
+    if !view.panel.available { return .Unsupported }
+    if view.panel.output == 0 { return .Unselected }
+    .Ready
+}
+
+priv fn overlay_commands(mut view: Desktop, mut owner: Owner, gate: core.TransferGate)
+    needs { OwnerIO } fails { OwnerError } {
+    let availability = overlay_availability(view, gate)
+    for command in owner_overlay_poll(mut owner, availability)? {
+        if gate.stopped() { break }
+        match command {
+            .Toggle => toggle_panel(mut view),
+            .Hide => display_panel(mut view, .Hidden),
+        }
+    }
+}
+
+priv fn display_watch(mut view: Desktop, window: gui.Window, gate: core.TransferGate, now: u64) {
+    if !window.main.visible() {
+        gate.cancel_display(.Main)
+        view.control.main_due = 0
+    }
+    if view.panel.mode == .Hidden {
+        gate.cancel_display(.Panel)
+        view.control.panel_due = 0
+    } else if view.control.panel_due == 0 && (window.mode != view.panel.mode ||
+        window.panel_output != view.panel.output) {
+        view.control.panel_due = gate.begin_display(.Panel, now)
+    }
+}
+
+priv fn panel_presented(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
+    if control.panel_due == 0 { return }
+    gate.supervise(core.supervisor_now())
+    let _ = gate.finish_display(.Panel, control.panel_due)
+    control.panel_due = 0
+}
+
+priv fn main_presented(mut control: DesktopControl, gate: core.TransferGate) needs { core.SupervisorClock } {
+    if control.main_due == 0 { return }
+    gate.supervise(core.supervisor_now())
+    let _ = gate.finish_display(.Main, control.main_due)
+    control.main_due = 0
+}
