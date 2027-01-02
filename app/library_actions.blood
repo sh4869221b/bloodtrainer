@@ -57,7 +57,7 @@ priv fn browser_session(mut view: Desktop, loaded: bool) {
 
 priv fn browser_panel(panel: Panel) -> LibraryPanel {
     let mode = match panel.mode { .Hidden => "非表示", .View => "閲覧", .Control => "操作" }
-    LibraryPanel { output: panel.caption.clone(), mode, shown: panel.shown.clone() }
+    LibraryPanel { output: panel_status(panel), mode, shown: panel.shown.clone() }
 }
 
 priv fn browser_history(view: Desktop) -> Option<str> {
@@ -117,7 +117,7 @@ priv fn browser_action(mut view: Desktop, mut window: gui.Window, gate: core.Tra
         .Output => {
             choose_output(mut view.panel, window.outputs, true)
             view.panel.redraw = true
-            view.browser.list.notice = view.panel.caption.clone()
+            view.browser.list.notice = panel_status(view.panel)
         },
         .Mode => {
             let mode: gui.PanelMode = match view.panel.mode { .Hidden => .Control, .Control => .View, .View => .Hidden }
