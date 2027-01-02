@@ -27,7 +27,8 @@ priv fn current_text(w: Window, surface: u32, field: u64) -> bool {
 }
 
 pub fn Window.cancel_text_input(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
-    if w.text_field != 0 { w.key_state.cancel_repeat() }
+    // The row list may keep repeating while its selected numeric field changes.
+    if w.text_field != 0 && w.repeat_field == w.text_field { w.key_state.cancel_repeat() }
     clipboard_cancel_paste(mut w.clipboard)
     w.text_field = 0
     w.text_surface = 0

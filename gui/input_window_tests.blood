@@ -45,3 +45,22 @@ test "a field or surface change cancels a pending paste and repeat" {
         assert !w.keyboard_focused()
     }
 }
+
+test "row movement repeats while focus follows the selected numeric field" {
+    provide { Native, std.Unsafe } {
+        let w = Window {
+            wire: Wire { fd: -1, scratch: 0 }, main: Surface { id: 8 },
+            keyboard: 3, keyboard_surface: 8, keyboard_active: true, text_field: 101, text_surface: 8,
+        }
+        defer close(move w)
+        w.key_state.repeat_info(20, 50)
+        assert w.key_state.note(108, true)
+        w.last_key = .Some(PhysicalKey { code: 108, key: 0xff54, shift: false, ctrl: false })
+        w.arm_repeat(1, .Row, 0)
+        w.text_focus(false, .Some(TextFocus { field: 102, edit: text_edit(""), ime: false,
+            rect: Rect { x: 1.0, y: 1.0, width: 20.0, height: 20.0 } }))?
+        assert w.key_state.repeat(1, 50000000).is_some()
+        w.repeat_context(102)
+        assert w.key_state.repeat(102, 100000000).is_none()
+    }
+}
