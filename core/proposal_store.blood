@@ -1,0 +1,135 @@
+namespace core
+
+pub struct SavedProposal {
+    pub id: i64,
+    pub proposal: Proposal,
+}
+
+priv const PROPOSAL_TABLE: str = "CREATE TABLE IF NOT EXISTS inspector_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    game_id TEXT NOT NULL,
+    game_name TEXT NOT NULL,
+    build TEXT NOT NULL,
+    meaning TEXT NOT NULL,
+    action TEXT NOT NULL,
+    value_route TEXT NOT NULL,
+    identity_route TEXT,
+    lower_bound TEXT,
+    upper_bound TEXT
+)"
+
+@derive(std.Json)
+priv struct StoredRoute {
+    module: str,
+    offset: u64,
+    pointer_offsets: Vec<i64>,
+    kind: str,
+}
+
+priv fn route_text(route: RelativeRoute) -> bsqlite.OwnedVal {
+    let fields = StoredRoute {
+        module: route.module.clone(), offset: route.offset, pointer_offsets: route.pointer_offsets.clone(),
+        kind: observation_kind_text(route.kind),
+    }
+    bsqlite.OwnedVal.text(std.json.encode(fields))
+}
+
+priv fn bound_text(value: Scalar) -> bsqlite.OwnedVal fails { ProposalError } {
+    let json = value.to_json_value() catch { e => fail ProposalError { message: e.message } }
+    bsqlite.OwnedVal.text(json.encode())
+}
+
+pub fn save_proposal(data_home: str, proposal: Proposal) -> i64 needs { std.sys.Fs } fails { ProposalError } {
+    validate_proposal(proposal)?
+    let ctx = proposal.context
+    let args = [
+        bsqlite.OwnedVal.text(ctx.project), bsqlite.OwnedVal.text(ctx.game_id),
+        bsqlite.OwnedVal.text(ctx.game_name), bsqlite.OwnedVal.text(ctx.build),
+        bsqlite.OwnedVal.text(proposal.meaning), bsqlite.OwnedVal.text(proposal.action),
+        route_text(proposal.value),
+        if proposal.identity is .Some(route) { route_text(route) } else { bsqlite.OwnedVal.Null },
+        if proposal.bounds is .Some(bounds) { bound_text(bounds.min)? } else { bsqlite.OwnedVal.Null },
+        if proposal.bounds is .Some(bounds) { bound_text(bounds.max)? } else { bsqlite.OwnedVal.Null },
+    ]
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> i64 {
+            let _ = tx.exec(LOCAL_TABLE_SQL)?
+            let _ = tx.exec(PROPOSAL_TABLE)?
+            let _ = tx.exec_params("INSERT INTO inspector_proposals (project, game_id, game_name, build, meaning,
+                action, value_route, identity_route, lower_bound, upper_bound) VALUES (?,?,?,?,?,?,?,?,?,?)", args)?
+            tx.last_insert_rowid()
+        })?
+    } catch { e => fail ProposalError { message: bsqlite.error_text(e) } }
+}
+
+priv fn proposals_present(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name='inspector_proposals'")?
+    !rows.rows.is_empty()
+}
+
+priv fn stored_route(value: bsqlite.OwnedVal) -> Option<RelativeRoute> {
+    let fields = std.json.decode<StoredRoute>(value.as_str()?) ?? return .None
+    let kind = target_kind(fields.kind, "kind") ?? return .None
+    .Some(RelativeRoute { module: fields.module, offset: fields.offset, pointer_offsets: fields.pointer_offsets, kind })
+}
+
+priv fn stored_bound(kind: ValueType, data: bsqlite.OwnedVal) -> Option<Scalar> {
+    let json = std.json.Value.parse(data.as_str()?) ?? return .None
+    try scalar_from_json(kind, json)
+}
+
+priv fn stored_proposal(row: bsqlite.OutRow, project: str) -> Option<SavedProposal> {
+    let id = row.vals[0].as_i64()?
+    if id <= 0 { return .None }
+    let context = ObservationContext {
+        project: project.clone(), game_id: row.vals[1].as_str()?, game_name: row.vals[2].as_str()?,
+        build: row.vals[3].as_str()?,
+    }
+    let value = stored_route(row.vals[6])?
+    let identity: Option<RelativeRoute> = if row.vals[7].is_null() { .None } else { .Some(stored_route(row.vals[7])?) }
+    let bounds: Option<Limits> = if row.vals[8].is_null() && row.vals[9].is_null() { .None } else {
+        .Some(Limits { min: stored_bound(value.kind, row.vals[8])?, max: stored_bound(value.kind, row.vals[9])? })
+    }
+    let proposal = Proposal {
+        context, value, identity, meaning: row.vals[4].as_str()?, action: row.vals[5].as_str()?, bounds,
+    }
+    if (try validate_proposal(proposal)) is .Err(_) { return .None }
+    .Some(SavedProposal { id, proposal })
+}
+
+priv fn proposal_database_exists(data_home: str, project: str) -> bool needs { std.sys.Fs } fails { ProposalError } {
+    if !absolute_path(project) { fail ProposalError { message: "プロジェクトの絶対パスを指定してください" } }
+    std.sys.Fs.exists(database_path(data_home)) catch { e => fail ProposalError { message: e.kind.message() } }
+}
+
+pub fn saved_proposals(data_home: str, project: str) -> Vec<SavedProposal>
+    needs { std.sys.Fs } fails { ProposalError } {
+    if !proposal_database_exists(data_home, project)? { return [] }
+    let rows = try {
+        let db = bsqlite.Database.open(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        if !proposals_present(mut db)? { return [] }
+        db.query_params("SELECT id, game_id, game_name, build, meaning, action, value_route, identity_route,
+            lower_bound, upper_bound FROM inspector_proposals WHERE project=? ORDER BY id",
+            [bsqlite.OwnedVal.text(project)])?
+    } catch { e => fail ProposalError { message: bsqlite.error_text(e) } }
+    let found: Vec<SavedProposal> = []
+    for row in rows.rows {
+        found.push(stored_proposal(row, project) ?? fail ProposalError { message: "保存した参照案の形式が正しくありません" })
+    }
+    found
+}
+
+pub fn delete_proposal(data_home: str, project: str, id: i64) -> bool needs { std.sys.Fs } fails { ProposalError } {
+    if !proposal_database_exists(data_home, project)? { return false }
+    try {
+        let db = open_storage_writer(data_home)?
+        defer bsqlite.Database.close(move db)
+        if !proposals_present(mut db)? { return false }
+        db.exec_params("DELETE FROM inspector_proposals WHERE project=? AND id=?",
+            [bsqlite.OwnedVal.text(project), bsqlite.OwnedVal.Int(id)])? != 0
+    } catch { e => fail ProposalError { message: bsqlite.error_text(e) } }
+}

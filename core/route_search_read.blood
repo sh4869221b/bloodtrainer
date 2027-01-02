@@ -1,0 +1,121 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub struct RouteSample {
+    pub value: Observation = .Missing,
+    pub comparison: ProposalMatch = .Missing,
+    priv address: u64 = 0,
+    priv writable: bool = false,
+}
+
+// Narrow the resolver's map before following any user-entered pointer. An
+// otherwise readable allocation outside the inspection must not be a hop.
+priv fn route_map(layout: InspectLayout, move module: GameModule, regions: [Mapping], fd: std.os.Fd)
+    -> GameMap needs { std.sys.Fs } {
+    let allowed: Vec<Mapping> = []
+    for area in layout.areas {
+        if !area_live(area, regions, fd) { continue }
+        let index = containing_region(regions, area.range.start) ?? continue
+        let part = regions[index].clone()
+        part.start = area.range.start
+        part.end = part.start + area.range.length
+        // Wine may back image sections with anonymous pages. They remain
+        // image data, not destinations for private-allocation offsets.
+        if area.image { part.path = layout.target.fields.executable.clone() }
+        allowed.push(part)
+    }
+    let modules = Map.new<str, GameModule>()
+    modules.insert(layout.target.fields.executable.clone(), move module)
+    GameMap { regions: allowed, modules }
+}
+
+priv fn sample_route(job: Inspection, map: GameMap, fd: std.os.Fd, route: RelativeRoute, watch: Option<u64>)
+    -> RouteSample needs { std.sys.Fs } {
+    let target = route.read_target()
+    target.module = job.layout.target.fields.executable.clone()
+    let site = locate(map, fd, target) ?? return RouteSample {}
+    let value = read_value(fd, site.address, route.kind)
+    if !site.path.is_empty() && locate(map, fd, target) != .Some(site.clone()) { return RouteSample {} }
+    let .Ok(actual) = value else { return RouteSample { value } }
+    let sample = RouteSample { value, address: site.address, writable: site.writable, comparison: .Pending }
+    let .Some(index) = watch else { return sample }
+    let selected = job.watches.rows[index]
+    if selected.expired || region_access(map.regions, selected.address, selected.kind.width(), false).is_none() {
+        return RouteSample { value }
+    }
+    let .Ok(expected) = selected.current else { return RouteSample { value } }
+    let same = site.address == selected.address && route.kind == selected.kind && actual.number_equal(expected)
+    sample.comparison = if same { .Match } else { .Mismatch }
+    sample
+}
+
+pub struct RouteReading {
+    pub value: RouteSample,
+    pub identity: RouteSample = RouteSample {},
+}
+
+priv fn route_for_game(route: RelativeRoute, target: InspectTarget) fails { InvalidNumber } {
+    if !valid_route(route) || !std.text.eq_ignore_ascii_case(target.fields.executable, route.module) {
+        fail InvalidNumber { message: "調査中のゲーム本体に対する相対参照を指定してください" }
+    }
+    if route.pointer_offsets.len() > INSPECTION_RESERVE / 64 { fail scan_limit() }
+}
+
+// Re-evaluation follows today's module and allocations, even after a load
+// replaces the collection of private data discovered on the first search.
+pub fn Inspection.evaluate_routes(job: Inspection, library: Library,
+    route: RelativeRoute, watch: Option<u64>, identity: Option<RelativeRoute>, identity_watch: Option<u64>,
+    cancel: std.sync.Atomic<u64>, ticket: u64) -> RouteReading
+    needs { std.sys.Fs } fails { GameError, InvalidNumber } {
+    let target = job.layout.target
+    if target.build.is_none() { fail InvalidNumber { message: "ゲームのビルドが未確認です" } }
+    route_for_game(route, target)?
+    if identity is .Some(id) { route_for_game(id, target)? }
+    for index in [watch, identity_watch] {
+        if index is .Some(i) && i >= job.watches.rows.len() { fail route_unavailable() }
+    }
+    route_budget(job.scan.memory(), route.module, 1)?
+    let current = if watch.is_none() { open_inspection(target, cancel, ticket)? } else { job.layout.clone() }
+    let regions = checked_regions(current, library)?
+    let module = inspection_module(target, regions) ?? fail ended()
+    let fd = game_file(target.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = route_map(current, move module, regions, fd)
+    let before = if identity is .Some(id) { sample_route(job, map, fd, id, identity_watch) } else { RouteSample {} }
+    let sample = sample_route(job, map, fd, route, watch)
+    let result = RouteReading { value: sample }
+    if identity is .Some(id) {
+        let after = sample_route(job, map, fd, id, identity_watch)
+        if after == before && !intersects(sample.address, route.kind.width(), before.address, id.kind.width()) {
+            result.identity = after
+        }
+    }
+    if cancel.load(.Acquire) != ticket { fail InvalidNumber { message: "照合を中止しました" } }
+    if !same_game(target.game) { fail ended() }
+    result
+}
+
+/// The author confirms an in-game action. A missing or conflicting live
+/// sample cannot be promoted to a match by an acknowledgement.
+pub fn ProposalCheck.record_reading(mut check: ProposalCheck, scene: ProposalScene, reading: RouteReading,
+    assessment: ProposalMatch, restarted: bool) fails { InvalidNumber } {
+    let sample = reading.value
+    let actual = if sample.comparison is .Missing | .Mismatch { sample.comparison } else { assessment }
+    if (scene == .Load && check.initial != .Match) ||
+        (scene == .Restart && (check.initial != .Match || check.load != .Match)) ||
+        ((scene is .A | .B | .ReturnA | .Reuse) && check.restart != .Match) {
+        fail InvalidNumber { message: "初回、ロード、再起動の順に参照を確認してください" }
+    }
+    if scene == .Reuse && actual == .Match && !check.scene_addresses.contains(sample.address) {
+        fail InvalidNumber { message: "対象A・Bで使われた位置の再利用をまだ観測していません" }
+    }
+    if !record_scene(mut check, scene, actual, reading.identity.value, restarted) {
+        fail InvalidNumber { message: "ゲームの再起動と照合の順序を確認してください" }
+    }
+    if actual != .Match { return }
+    if !sample.writable { check.read_only = true }
+    if check.proposal.identity.is_some() && !(reading.identity.value is .Ok(_)) { flag_identity(mut check, .Missing) }
+    if scene is .A | .B | .ReturnA {
+        if !check.scene_addresses.contains(sample.address) { check.scene_addresses.push(sample.address) }
+    }
+}
