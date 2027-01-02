@@ -24,6 +24,8 @@ Package {
             "cairo_surface_flush"
             "cairo_surface_destroy"
             "cairo_create"
+            "cairo_scale"
+            "cairo_set_operator"
             "cairo_status"
             "cairo_destroy"
             "cairo_set_source_rgb"

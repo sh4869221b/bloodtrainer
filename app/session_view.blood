@@ -91,6 +91,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
             let text = if id == HIDE_BUTTON { "F9    管理画面を隠す" } else { "Q     アプリを終了" }
             c.text(r.x + 16.0, r.y + 29.0, text, 15.0, 0.90, 0.94, 0.99)?
         }
+        if height > 390.0 {
+            watch_cell(c, 28.0, 307.0, width - 56.0, "F2  パネル開閉      ${view.panel.caption}", 14.0)?
+            watch_cell(c, 28.0, 332.0, width - 56.0, "選択したモニターに表示し、ゲームの移動やワークスペースには追従しません。", 13.0)?
+        }
         c.text(28.0, height - 17.0, "Esc   戻る", 13.0, 0.75, 0.80, 0.87)?
         return
     }
@@ -188,9 +192,9 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
             c.text(30.0, height - 53.0, label(detail, 90), 14.0, 0.70, 0.86, 0.90)?
             c.text(width - 220.0, height - 53.0, action, 14.0, 1.0, 0.74, 0.56)?
         }
-        let footer = if monitoring { "↑ ↓   項目選択       M   監視       I   Inspector       F12   全停止" }
+        let footer = if monitoring { "M 監視   I 調査   F2 パネル    ${view.panel.caption}" }
             else { "R   再検出        ${def.features.len()} 項目" }
-        c.text(30.0, height - 23.0, footer, 14.0, 0.68, 0.72, 0.79)?
+        watch_cell(c, 30.0, height - 23.0, width - (if width >= 680.0 { 275.0 } else { 60.0 }), footer, 12.0)?
         if !view.session.time.is_empty() && width >= 680.0 {
             c.text(width - 235.0, height - 23.0, "観測  ${view.session.time}", 12.0, 0.68, 0.72, 0.79)?
         }

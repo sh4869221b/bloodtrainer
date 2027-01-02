@@ -1,0 +1,162 @@
+namespace bloodtrainer
+
+priv struct Panel {
+    mode: gui.PanelMode = .Hidden,
+    output: u32 = 0,
+    output_lost: bool = false,
+    caption: str = "",
+    available: bool = false,
+    cursor: u64 = 0,
+    pointer: gui.Input = gui.input(),
+    redraw: bool = false,
+    note: str = "",
+}
+
+priv fn panel_mode(mut panel: Panel, mode: gui.PanelMode) {
+    panel.pointer.cancel()
+    panel.mode = mode
+    panel.redraw = mode != .Hidden
+}
+
+priv fn panel_allowed(view: Desktop) -> bool {
+    view.session.consent.is_some() && view.session.review.phase == .Idle &&
+        view.session.stopping == .Ready && !view.paused && !view.closing && !view.previous_exit
+}
+
+priv fn choose_output(mut panel: Panel, outputs: [gui.Output], advance: bool) {
+    let selected = for i in 0..outputs.len() {
+        if outputs[i].id == panel.output {
+            if advance { panel.output = outputs[(i + 1) % outputs.len()].id }
+            break true
+        }
+    } else { false }
+    if !selected {
+        if advance && !outputs.is_empty() { panel.output = outputs[0].id }
+        else if !panel.output_lost && outputs.len() == 1 { panel.output = outputs[0].id }
+        else { panel.output = 0 }
+    }
+    if advance { panel.output_lost = false }
+    panel.caption = "F3  表示先を選択"
+    if !panel.available { panel.caption = "Layer Shell v4 非対応"; return }
+    if outputs.is_empty() { panel.caption = "表示先なし"; return }
+    for output in outputs {
+        if output.id != panel.output { continue }
+        let (width, height) = output.dimensions()
+        panel.caption = "F3  ${output.name}   $width × $height"
+    }
+}
+
+priv fn display_panel(mut view: Desktop, mode: gui.PanelMode) {
+    if mode == .Hidden {
+        panel_mode(mut view.panel, .Hidden)
+    } else if !panel_allowed(view) {
+        view.message = "対象に接続し、確認中の操作を終えてください"
+    } else if !view.panel.available {
+        view.message = "この環境は Layer Shell v4 に対応していません"
+    } else if view.panel.output == 0 {
+        view.message = "F3 で表示先を選択してください"
+    } else {
+        panel_mode(mut view.panel, mode)
+        view.message = ""
+    }
+    view.redraw = true
+}
+
+priv fn toggle_panel(mut view: Desktop) {
+    let next = if view.panel.mode == .Control { gui.PanelMode.Hidden } else { gui.PanelMode.Control }
+    display_panel(mut view, next)
+}
+
+priv fn panel_failure(mut view: Desktop, window: gui.Window, gate: core.TransferGate, now: u64, reason: str) {
+    panel_mode(mut view.panel, .Hidden)
+    if window.manager_usable() {
+        view.message = reason.clone()
+        view.redraw = true
+    } else { halt(mut view, gate, now, reason) }
+}
+
+priv fn output_changed(mut view: Desktop, window: gui.Window, gate: core.TransferGate, event: gui.Event, now: u64) {
+    if event is .OutputRemoved(id) && view.panel.output == id {
+        view.panel.output = 0
+        view.panel.output_lost = true
+        panel_failure(mut view, window, gate, now, "表示先が取り外されました。F3 で再選択してください")
+    }
+    view.panel.available = window.layer_available()
+    choose_output(mut view.panel, window.outputs, false)
+    reset_pointer(mut view)
+    view.panel.pointer.cancel()
+    view.panel.redraw = true
+    view.redraw = true
+}
+
+priv fn panel_input(mut view: Desktop, window: gui.Window, gate: core.TransferGate, input: gui.Event, now: u64) {
+    if input is .FocusLost || input is .PointerLeft {
+        view.panel.pointer.cancel()
+        view.panel.redraw = true
+        return
+    }
+    if input is .LayoutDiscarded { .. } { view.panel.redraw = true; return }
+    if view.panel.mode != .Control { return }
+    let action: Option<u64> = .None
+    let count = view.session.items.len()
+    if input is .Button { x, y, button, pressed } && button == 0x110 {
+        let shown = window.panel_visibility(view.panel.pointer.revision())
+        if pressed { view.panel.pointer.press(x, y, shown); return }
+        if view.panel.pointer.release(x, y, shown) is .Some(click) {
+            match click {
+                .Activate(id) | .Select(id) => action = .Some(id),
+                .Confirm(_) => (),
+            }
+        }
+    }
+    let key = if input is .Key { key: symbol, pressed: true, .. } { symbol } else { 0u32 }
+    if key == 0xffc9 || action == .Some(STOP_BUTTON) {
+        halt(mut view, gate, now, "全停止しました")
+        return
+    }
+    if key == 0xff1b || action == .Some(PANEL_CLOSE) { display_panel(mut view, .Hidden); return }
+    if key == 'v' || action == .Some(PANEL_VIEW) { display_panel(mut view, .View); return }
+    if key == 'u' || action == .Some(RELEASE_BUTTON) {
+        view.session.release(gate, .None, now)
+        view.redraw = true
+    }
+    if action is .Some(id) && id >= FEATURE_ROW && id - FEATURE_ROW < count {
+        view.panel.cursor = id - FEATURE_ROW
+    }
+    if (key == 0xff52 || (input is .Scroll(delta) && delta < 0)) && view.panel.cursor != 0 {
+        view.panel.cursor -= 1
+    }
+    if (key == 0xff54 || (input is .Scroll(delta) && delta > 0)) && view.panel.cursor + 1 < count {
+        view.panel.cursor += 1
+    }
+    if key != 0 || action.is_some() || input is .Scroll(_) { view.panel.redraw = true }
+}
+
+priv fn update_panel(mut view: Desktop, mut window: gui.Window, gate: core.TransferGate,
+    definition: Option<core.Definition>, now: u64) needs { gui.Native, std.Unsafe } fails { gui.WindowError } {
+    if view.session.consent.is_none() || view.session.review.phase != .Idle || view.closing {
+        panel_mode(mut view.panel, .Hidden)
+    }
+    if window.mode != view.panel.mode || (window.panel.visible() && view.panel.redraw) {
+        if !window.set_panel(view.panel.output, view.panel.mode)? {
+            window.dismiss()?
+            panel_failure(mut view, window, gate, now, "表示先または停止操作に必要な寸法を確認できません")
+            return
+        }
+    }
+    if view.panel.mode == .Hidden || !view.panel.redraw { return }
+    let .Some(def) = definition else { return }
+    let width = window.panel.width.to_f64()
+    let height = window.panel.height.to_f64()
+    let layout = panel_layout(view.panel, def.features.len(), width, height)
+    let _ = view.panel.pointer.update(layout)
+    let .Some(canvas) = window.begin_panel()? else { return }
+    paint_panel(canvas, view, def, width, height, window.panel_focused()) catch { e => {
+        window.cancel(move canvas)
+        window.dismiss()?
+        panel_failure(mut view, window, gate, now, e.reason)
+        return
+    } }
+    window.present_panel(move canvas, view.panel.pointer.revision())?
+    view.panel.redraw = false
+}

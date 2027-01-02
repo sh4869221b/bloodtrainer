@@ -42,13 +42,15 @@ pub fn Window.begin(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe 
 priv fn begin_frame(mut wire: Wire, mut w: Surface, shm: u32) -> Option<Canvas> needs { Native, std.Unsafe } fails { WindowError } {
     if !w.configured || w.frame != 0 { return .None }
     if w.drawing != 0 { fail WindowError { reason: "A window frame is already being drawn" } }
+    let width = scaled_axis(w.width, w.scale)?
+    let height = scaled_axis(w.height, w.scale)?
 
     // Recycle only buffers released by the compositor. Old-sized busy buffers
     // remain mapped until their release arrives.
     let i = 0u64
     while i < w.buffers.len() {
         let b = w.buffers[i]
-        if !b.busy && (b.width != w.width || b.height != w.height) {
+        if !b.busy && (b.width != width || b.height != height) {
             request(wire, b.id, 0, [])?
             retire_id(mut wire, b.id, false)
             let _ = w.buffers.try_remove(i)
@@ -62,7 +64,7 @@ priv fn begin_frame(mut wire: Wire, mut w: Surface, shm: u32) -> Option<Canvas> 
     } else { .None }
     let b = if selected is .Some(b) { b } else {
         if w.buffers.len() >= 2 { return .None }
-        let b = allocate_buffer(mut wire, shm, w.width, w.height)?
+        let b = allocate_buffer(mut wire, shm, width, height)?
         w.buffers.push(b)
         b
     }
@@ -72,6 +74,7 @@ priv fn begin_frame(mut wire: Wire, mut w: Surface, shm: u32) -> Option<Canvas> 
         Native.paint_destroy(context)
         fail WindowError { reason: "Cairo context is invalid" }
     }
+    Native.paint_scale(context, width.to_f64() / w.width.to_f64(), height.to_f64() / w.height.to_f64())
     w.drawing = b.id
     .Some(Canvas { buffer: b.id, context })
 }
@@ -110,6 +113,7 @@ pub fn Window.cancel(mut w: Window, move canvas: Canvas) needs { Native } {
     let Canvas { buffer, context } = move canvas
     Native.paint_destroy(context)
     if w.main.drawing == buffer { w.main.drawing = 0 }
+    if w.panel.drawing == buffer { w.panel.drawing = 0 }
 }
 
 priv fn present_frame(mut wire: Wire, mut w: Surface, presentation: u32, move canvas: Canvas, revision: Option<u64>)
@@ -122,12 +126,13 @@ priv fn present_frame(mut wire: Wire, mut w: Surface, presentation: u32, move ca
     for i in 0..w.buffers.len() {
         let b = w.buffers[i]
         if b.id != buffer { continue }
-        if b.busy || b.width != w.width || b.height != w.height {
+        if b.busy || b.width != scaled_axis(w.width, w.scale)? || b.height != scaled_axis(w.height, w.scale)? {
             fail WindowError { reason: "Window frame was replaced during drawing" }
         }
         Native.image_flush(b.image)
+        set_buffer_scale(wire, w)?
         request(wire, w.id, 1, [b.id, 0, 0])? // wl_surface.attach
-        request(wire, w.id, 9, [0, 0, w.width, w.height])? // wl_surface.damage_buffer
+        request(wire, w.id, 9, [0, 0, b.width, b.height])? // wl_surface.damage_buffer
         request_layout_feedback(mut wire, mut w, presentation, revision)?
         w.frame = object_id(mut wire)?
         request(wire, w.id, 3, [w.frame])?

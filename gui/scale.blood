@@ -1,0 +1,51 @@
+namespace gui
+
+priv fn surface_scale_objects(mut wire: Wire, mut surface: Surface, viewporter: u32, manager: u32)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if viewporter == 0 || manager == 0 { return }
+    surface.viewport = object_id(mut wire)?
+    request(wire, viewporter, 1, [surface.viewport, surface.id])?
+    surface.fractional = object_id(mut wire)?
+    request(wire, manager, 1, [surface.fractional, surface.id])?
+}
+
+priv fn scaled_axis(logical: u32, scale: u32) -> u32 fails { WindowError } {
+    let pixels = (logical.to_u64() * scale.to_u64() + 60) / 120
+    if pixels == 0 || pixels > 8192 { fail WindowError { reason: "表示サイズと倍率が描画上限を超えています" } }
+    pixels.to_u32()
+}
+
+priv fn update_scale(mut surface: Surface, integer: u32) -> bool {
+    let scale = if surface.viewport != 0 && surface.preferred != 0 { surface.preferred }
+        else { 120 * std.num.max(1u32, std.num.min(64u32, integer)) }
+    if scale == surface.scale { return false }
+    surface.scale = scale
+    surface.submitted_layout = .None
+    surface.presented_layout = .None
+    true
+}
+
+priv fn set_buffer_scale(wire: Wire, surface: Surface) needs { Native, std.Unsafe } fails { WindowError } {
+    if surface.viewport != 0 {
+        request(wire, surface.id, 8, [1])?
+        request(wire, surface.viewport, 2, [surface.width, surface.height])?
+    } else { request(wire, surface.id, 8, [surface.scale / 120])? }
+}
+
+priv fn scaled_output(mut w: Window) {
+    let main = output_scale(w.outputs, w.main.entered)
+    let panel = output_scale(w.outputs, [w.panel_output])
+    let _ = update_scale(mut w.main, main)
+    let _ = update_scale(mut w.panel, panel)
+}
+
+test "fractional viewport uses nearest device pixels and integer fallback ignores a lone preference" {
+    let surface = Surface { preferred: 150 }
+    assert update_scale(mut surface, 2) && surface.scale == 240
+    assert scaled_axis(437, surface.scale)? == 874
+    surface.viewport = 20
+    assert update_scale(mut surface, 2) && surface.scale == 150
+    assert scaled_axis(437, surface.scale)? == 546
+    assert scaled_axis(438, surface.scale)? == 548
+    assert (try scaled_axis(8192, 240)) is .Err(_)
+}

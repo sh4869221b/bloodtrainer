@@ -1,0 +1,196 @@
+namespace gui
+
+@derive(Copy, Eq, Show)
+pub enum PanelMode { Hidden, Control, View }
+
+priv const PANEL_MARGIN: u32 = 12
+pub const PANEL_INSET: u32 = 4
+priv const PANEL_WIDTH: u32 = 464
+priv const PANEL_HEIGHT: u32 = 510
+
+priv fn bind_layer(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    if w.layer != 0 { return }
+    let .Some(global) = find_global(w.globals, "zwlr_layer_shell_v1", 4) else { return }
+    w.layer_global = global
+    w.layer = bind_global(mut w.wire, mut w.globals, "zwlr_layer_shell_v1", 4, false)?
+}
+
+pub fn Window.layer_available(w: Window) -> bool { w.layer != 0 }
+
+pub fn Window.panel_focused(w: Window) -> bool {
+    w.keyboard_active && w.panel.visible() && w.keyboard_surface == w.panel.id
+}
+
+priv fn accepts_input(w: Window, id: u32) -> bool {
+    id != 0 && (id == w.main.id ||
+        (id == w.panel.id && w.committed_mode == .Control && w.mode == .Control))
+}
+
+priv fn forget_focus(mut w: Window, id: u32) {
+    if w.keyboard_surface == id {
+        w.keyboard_surface = 0
+        w.keyboard_active = false
+    }
+    if w.pointer_surface == id {
+        w.pointer_surface = 0
+        w.pointer_active = false
+    }
+}
+
+priv fn preferred_axis(size: u32, preferred: u32) -> u32 {
+    if size == 0 { return preferred }
+    std.num.min(preferred, size - std.num.min(size, 2 * PANEL_MARGIN))
+}
+
+priv fn panel_dimensions(width: u32, height: u32, offered_w: u32, offered_h: u32) -> (u32, u32) {
+    let x = preferred_axis(width, PANEL_WIDTH)
+    let y = preferred_axis(height, PANEL_HEIGHT)
+    (if offered_w == 0 { x } else { std.num.min(x, offered_w) },
+        if offered_h == 0 { y } else { std.num.min(y, offered_h) })
+}
+
+priv fn usable_panel(width: u32, height: u32) -> bool { width >= 330 && height >= 246 }
+
+pub fn Window.output(w: Window, id: u32) -> Option<Output> {
+    for output in w.outputs {
+        if output.id == id { return .Some(output.clone()) }
+    }
+    .None
+}
+
+priv fn panel_input(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    let control = w.mode == .Control
+    // on_demand (2) asks for focus on interaction. A real empty region,
+    // unlike a null region, lets every pointer event pass through.
+    request(w.wire, w.layer_role, 4, [if control { 2u32 } else { 0u32 }])?
+    let input = object_id(mut w.wire)?
+    request(w.wire, w.compositor, 1, [input])?
+    if control {
+        request(w.wire, input, 1, [PANEL_INSET, PANEL_INSET,
+            w.panel.width - 2 * PANEL_INSET, w.panel.height - 2 * PANEL_INSET])?
+    }
+    request(w.wire, w.panel.id, 5, [input])?
+    destroy_object(mut w.wire, input)?
+}
+
+pub fn Window.dismiss(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    if w.layer_role != 0 {
+        request(w.wire, w.layer_role, 7, [])?
+        retire_id(mut w.wire, w.layer_role, false)
+        w.layer_role = 0
+    }
+    if w.panel.visible() {
+        let surface = w.panel.id
+        forget_focus(mut w, surface)
+        unmap(mut w.wire, mut w.panel)?
+    }
+    w.pending_serial = .None
+    w.committed_mode = .Hidden
+    w.mode = .Hidden
+    w.panel_output = 0
+}
+
+priv fn frame_blocked(surface: Surface) -> bool {
+    if surface.frame != 0 { return true }
+    if surface.buffers.len() < 2 { return false }
+    for buffer in surface.buffers { if !buffer.busy { return false } }
+    true
+}
+
+pub fn Window.set_panel(mut w: Window, output: u32, mode: PanelMode) -> bool
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if mode == .Hidden { w.dismiss()?; return true }
+    if w.layer == 0 { return false }
+    let selected = w.output(output) ?? return false
+    let (width, height) = selected.dimensions()
+    let (x, y) = panel_dimensions(width, height, 0, 0)
+    if !usable_panel(x, y) { return false }
+    if w.panel.visible() {
+        let same_size = x == w.panel.pending_width && y == w.panel.pending_height
+        if output == w.panel_output && same_size && mode == w.mode { return true }
+        if output == w.panel_output && same_size && !(mode == .View && frame_blocked(w.panel)) {
+            w.mode = mode
+            if mode == .View { forget_focus(mut w, w.panel.id) }
+            return true
+        }
+        w.dismiss()?
+    }
+    w.mode = mode
+    w.panel_output = output
+    w.panel.id = object_id(mut w.wire)?
+    w.layer_role = object_id(mut w.wire)?
+    w.panel.width = x
+    w.panel.height = y
+    w.panel.pending_width = x
+    w.panel.pending_height = y
+    request(w.wire, w.compositor, 0, [w.panel.id])?
+    let role = words([w.layer_role, w.panel.id, output, 3])
+    append_string(mut role, "bloodtrainer")
+    wire_send(w.wire, w.layer, 0, role, .None)?
+    surface_scale_objects(mut w.wire, mut w.panel, w.viewporter, w.scale_manager)?
+    let _ = update_scale(mut w.panel, selected.scale)
+    request(w.wire, w.layer_role, 0, [x, y])?
+    request(w.wire, w.layer_role, 1, [1 | 8])? // top and right
+    request(w.wire, w.layer_role, 2, [0])?
+    request(w.wire, w.layer_role, 3, [PANEL_MARGIN, PANEL_MARGIN, 0, 0])?
+    panel_input(mut w)?
+    request(w.wire, w.panel.id, 6, [])?
+    true
+}
+
+priv fn layer_event(mut w: Window, event: WireEvent) -> Option<Event>
+    needs { Native, std.Unsafe } fails { WindowError } {
+    if event.opcode == 1 {
+        w.dismiss()?
+        return .Some(.PanelClosed)
+    }
+    if event.opcode != 0 { return .None }
+    let serial = arg(event, 0)?
+    let offered_w = arg(event, 1)?
+    let offered_h = arg(event, 2)?
+    let .Some(output) = w.output(w.panel_output) else {
+        w.dismiss()?
+        return .Some(.PanelClosed)
+    }
+    let (width, height) = output.dimensions()
+    let (x, y) = panel_dimensions(width, height, offered_w, offered_h)
+    if !usable_panel(x, y) || (width == 0 && offered_w == 0) || (height == 0 && offered_h == 0) {
+        w.dismiss()?
+        return .Some(.PanelClosed)
+    }
+    w.panel.width = x
+    w.panel.height = y
+    w.panel.configured = true
+    w.pending_serial = .Some(serial)
+    .Some(.PanelResize)
+}
+
+pub fn Window.panel_visibility(w: Window, revision: u64) -> LayoutVisibility {
+    if w.mode != .Control || w.committed_mode != .Control { return .Pending }
+    surface_visibility(w.panel, w.presentation, revision)
+}
+
+pub fn Window.begin_panel(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe } fails { WindowError } {
+    let .Some(canvas) = begin_frame(mut w.wire, mut w.panel, w.shm)? else { return .None }
+    // Clear even previously painted pixels outside the new panel rectangle.
+    Native.paint_operator(canvas.context, 0)
+    Native.paint_all(canvas.context)
+    Native.paint_operator(canvas.context, 2)
+    .Some(canvas)
+}
+
+pub fn Window.present_panel(mut w: Window, move canvas: Canvas, revision: u64)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    try {
+        if w.pending_serial is .Some(serial) {
+            request(w.wire, w.layer_role, 6, [serial])?
+            w.pending_serial = .None
+        }
+        panel_input(mut w)?
+    } catch { e => {
+        w.cancel(move canvas)
+        fail e
+    } }
+    present_frame(mut w.wire, mut w.panel, w.presentation, move canvas, .Some(revision))?
+    w.committed_mode = w.mode
+}

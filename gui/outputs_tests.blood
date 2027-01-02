@@ -1,0 +1,140 @@
+namespace gui
+
+priv fn output_words(object: u32, opcode: u32, body: [u32]) -> WireEvent {
+    WireEvent { object, opcode, data: [byte for byte in words(body).view_of()] }
+}
+
+priv fn output_string(object: u32, opcode: u32, name: str) -> WireEvent {
+    let body = words([])
+    append_string(mut body, name)
+    WireEvent { object, opcode, data: [byte for byte in body.view_of()] }
+}
+
+priv fn output_geometry(object: u32, transform: u32) -> WireEvent {
+    let body = words([0, 0, 600, 340, 0])
+    append_string(mut body, "maker")
+    append_string(mut body, "model")
+    body.push_u32_le(transform)
+    WireEvent { object, opcode: 0, data: [byte for byte in body.view_of()] }
+}
+
+test "output mode, scale and rotation change together at wl_output.done" {
+    let output = Output { id: 10, global: 41, version: 4 }
+    assert !core_output_event(mut output, output_words(10, 1, [1, 3840, 2160, 60000]))?
+    assert !core_output_event(mut output, output_words(10, 1, [2, 1024, 768, 60000]))?
+    assert !core_output_event(mut output, output_geometry(10, 1))?
+    assert !core_output_event(mut output, output_words(10, 3, [2]))?
+    assert !core_output_event(mut output, output_string(10, 4, "DP-1"))?
+    assert output.dimensions() == (0u32, 0u32) && output.name == "" && output.scale == 1 && !output.ready
+    assert core_output_event(mut output, output_words(10, 2, []))?
+    assert output.dimensions() == (1080u32, 1920u32) && output.scale == 2 && output.name == "DP-1" && output.ready
+    assert !core_output_event(mut output, output_words(10, 2, []))?
+    assert !core_output_event(mut output, output_geometry(10, 6))?
+    assert output.dimensions() == (1080u32, 1920u32)
+    assert core_output_event(mut output, output_words(10, 2, []))?
+    assert output.dimensions() == (1920u32, 1080u32)
+    assert (try core_output_event(mut output, output_words(10, 3, [0]))) is .Err(_)
+    assert (try core_output_event(mut output, output_geometry(10, 8))) is .Err(_)
+}
+
+test "xdg-output logical size takes precedence and v3 updates wait for wl_output.done" {
+    let output = Output { id: 10, global: 41, version: 2, xdg: 15, xdg_version: 3 }
+    assert !core_output_event(mut output, output_words(10, 1, [1, 3840, 2160, 60000]))?
+    assert !core_output_event(mut output, output_words(10, 3, [2]))?
+    assert core_output_event(mut output, output_words(10, 2, []))?
+    assert output.dimensions() == (1920u32, 1080u32) && !output.ready
+    assert !xdg_output_event(mut output, output_string(15, 3, "HDMI-A-1"))?
+    assert !xdg_output_event(mut output, output_words(15, 1, [2560, 1440]))?
+    assert !xdg_output_event(mut output, output_words(15, 2, []))?
+    assert output.name == "output 41" && output.dimensions() == (1920u32, 1080u32)
+    assert core_output_event(mut output, output_words(10, 2, []))?
+    assert output.name == "HDMI-A-1" && output.dimensions() == (2560u32, 1440u32) && output.ready
+
+    let older = Output { id: 20, global: 42, version: 2, xdg: 25, xdg_version: 2 }
+    assert !core_output_event(mut older, output_words(20, 1, [1, 1200, 800, 60000]))?
+    assert core_output_event(mut older, output_words(20, 2, []))?
+    assert !xdg_output_event(mut older, output_words(25, 1, [600, 0]))?
+    assert !older.ready
+    assert xdg_output_event(mut older, output_words(25, 2, []))?
+    assert older.ready && older.dimensions() == (600u32, 800u32)
+}
+
+test "output binding and hotplug preserve per-surface output membership and respect destructor versions" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let server = Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) }
+        defer close_wire(server)
+        let w = Window {
+            wire: Wire { fd: std.os.into_raw(move b), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 10 },
+            globals: Globals { registry: 4, entries: [
+                Global { id: 21, name: "wl_output", version: 4 },
+                Global { id: 22, name: "wl_output", version: 2 },
+                Global { id: 23, name: "wl_output", version: 1 },
+                Global { id: 24, name: "zxdg_output_manager_v1", version: 5 },
+            ] },
+            main: Surface { id: 5 },
+            panel: Surface { id: 6 },
+        }
+        defer close(move w)
+        assert server.scratch != 0 && w.wire.scratch != 0
+        bind_outputs(mut w)?
+        assert w.outputs.len() == 2 && w.xdg_output_version == 3
+        let manager = w.xdg_output_manager
+        let first = w.outputs[0].id
+        let first_xdg = w.outputs[0].xdg
+        let second = w.outputs[1].id
+        let second_xdg = w.outputs[1].xdg
+        assert manager != first && first != second && first_xdg != second_xdg
+
+        let manager_bind = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing manager bind" }
+        assert manager_bind.object == 4 && arg(manager_bind, 0)? == 24
+        assert read_string(manager_bind, 1)? == "zxdg_output_manager_v1"
+        let first_bind = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing output bind" }
+        assert first_bind.object == 4 && arg(first_bind, 0)? == 21
+        assert read_string(first_bind, 1)? == "wl_output"
+        let first_info = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing xdg output object" }
+        assert first_info.object == manager && first_info.opcode == 1
+        assert arg(first_info, 0)? == first_xdg && arg(first_info, 1)? == first
+        let second_bind = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing second output bind" }
+        assert second_bind.object == 4 && arg(second_bind, 0)? == 22
+        let second_info = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing second xdg output object" }
+        assert second_info.object == manager && arg(second_info, 0)? == second_xdg
+        assert next_event(mut server, 0)?.is_none()
+
+        let _ = output_event(mut w, output_words(first, 3, [2]))?
+        let _ = output_event(mut w, output_words(first, 2, []))?
+        let _ = output_event(mut w, output_words(second, 3, [3]))?
+        let _ = output_event(mut w, output_words(second, 2, []))?
+        assert output_event(mut w, output_words(5, 0, [first]))? is .Some(.Outputs)
+        assert output_event(mut w, output_words(5, 0, [second]))? is .Some(.Outputs)
+        assert output_event(mut w, output_words(5, 0, [second]))?.is_none()
+        assert output_event(mut w, output_words(6, 0, [first]))? is .Some(.Outputs)
+        assert output_scale(w.outputs, w.main.entered) == 3 && output_scale(w.outputs, w.panel.entered) == 2
+        assert output_event(mut w, output_words(5, 1, [second]))? is .Some(.Outputs)
+        assert output_scale(w.outputs, w.main.entered) == 2
+
+        let gone = removed(21)
+        update_registry(mut w.globals, gone)?
+        let removal = output_registry(mut w, gone)?
+        assert removal is .Some(.OutputRemoved(id)) && id == first
+        assert w.main.entered.is_empty() && w.panel.entered.is_empty()
+        assert output_scale(w.outputs, w.panel.entered) == 1
+        let destroy_info = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing xdg output destroy" }
+        assert destroy_info.object == first_xdg && destroy_info.opcode == 0
+        let release_output = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing wl_output.release" }
+        assert release_output.object == first && release_output.opcode == 0
+
+        let other = removed(22)
+        update_registry(mut w.globals, other)?
+        assert output_registry(mut w, other)? is .Some(.OutputRemoved(id)) && id == second
+        let destroy_old = next_event(mut server, 1000)? ?? fail WindowError { reason: "missing older xdg output destroy" }
+        assert destroy_old.object == second_xdg && destroy_old.opcode == 0
+        assert next_event(mut server, 0)?.is_none()
+        assert w.outputs.is_empty()
+
+        let added = advertised(25, "wl_output", 4)
+        update_registry(mut w.globals, added)?
+        assert output_registry(mut w, added)? is .Some(.Outputs)
+        assert w.outputs.len() == 1 && w.outputs[0].id != first && w.outputs[0].id != second
+    }
+}

@@ -1,0 +1,99 @@
+namespace gui
+
+priv fn layer_message(mut wire: Wire) -> WireEvent needs { Native, std.Unsafe } fails { WindowError } {
+    next_event(mut wire, 500)? ?? fail WindowError { reason: "Missing layer-shell request" }
+}
+
+test "layer v4 first commit has a real pointer region, no buffer and a cancellable role" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let server = Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) }
+        defer close_wire(server)
+        let w = Window {
+            wire: Wire { fd: std.os.into_raw(move b), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 10 },
+            globals: Globals { registry: 4, entries: [Global { id: 9, name: "zwlr_layer_shell_v1", version: 3 }] },
+            compositor: 2, shm: 3, main: Surface { id: 5, configured: true },
+            outputs: [Output { id: 6, global: 30, version: 4, logical: LogicalOutput { width: 800, height: 420 } }],
+        }
+        defer close(move w)
+        bind_layer(mut w)?
+        assert !w.layer_available() && !w.set_panel(6, .Control)? && w.main.configured
+        w.globals.entries[0].version = 5
+        bind_layer(mut w)?
+        let advertised = layer_message(mut server)?
+        assert arg(advertised, advertised.data.len() / 4 - 2)? == 4
+        assert w.set_panel(6, .Control)?
+        let role = w.layer_role
+        let panel = w.panel.id
+        assert panel != w.main.id && !w.panel.configured && w.panel.height == 396
+        let _ = layer_message(mut server)?
+        let create = layer_message(mut server)?
+        assert create.object == w.layer && arg(create, 1)? == panel && arg(create, 2)? == 6
+        assert arg(create, 3)? == 3 && read_string(create, 4)? == "bloodtrainer"
+        let size = layer_message(mut server)?
+        assert size.opcode == 0 && arg(size, 0)? > 0 && arg(size, 1)? > 0
+        assert arg(layer_message(mut server)?, 0)? == 9
+        assert arg(layer_message(mut server)?, 0)? == 0
+        let _ = layer_message(mut server)?
+        assert arg(layer_message(mut server)?, 0)? == 2
+        let input = arg(layer_message(mut server)?, 0)?
+        let add = layer_message(mut server)?
+        assert add.object == input && add.opcode == 1 && arg(add, 0)? == PANEL_INSET
+        let assignment = layer_message(mut server)?
+        assert assignment.object == panel && assignment.opcode == 5 && arg(assignment, 0)? == input
+        let _ = layer_message(mut server)?
+        let initial = layer_message(mut server)?
+        assert initial.object == panel && initial.opcode == 6 && next_event(mut server, 0)?.is_none()
+        w.dismiss()?
+        let destroy = layer_message(mut server)?
+        assert destroy.object == role && destroy.opcode == 7
+        assert layer_message(mut server)?.object == panel
+        assert dispatch(mut w, output_words(role, 0, [1, 410, 300]))?.is_none()
+        assert !w.panel.visible() && w.main.configured
+        assert w.set_panel(6, .View)?
+        let next_role = w.layer_role
+        assert next_role != role && w.panel.id != panel
+        assert dispatch(mut w, output_words(next_role, 0, [2, 0, 300]))? is .Some(.PanelResize)
+        assert w.panel.width == PANEL_WIDTH && w.panel.height == 300
+        assert dispatch(mut w, output_words(next_role, 0, [3, 400, 0]))? is .Some(.PanelResize)
+        assert w.pending_serial == .Some(3) && w.panel.width == 400 && w.panel.height == 396
+        assert dispatch(mut w, output_words(next_role, 1, []))? is .Some(.PanelClosed)
+        assert !w.panel.visible() && w.main.configured && w.pending_serial.is_none()
+    }
+}
+
+test "view mode supplies an empty non-null input region, and a busy control surface is replaced" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let server = Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) }
+        defer close_wire(server)
+        let w = Window {
+            wire: Wire { fd: std.os.into_raw(move b), scratch: Native.malloc(DATA_OFFSET + IO_BYTES), next_id: 20 },
+            globals: Globals { registry: 4 }, compositor: 2, layer: 3, layer_role: 5, panel_output: 6, panel: Surface { id: 7, frame: 11 },
+            outputs: [Output { id: 6, global: 30, version: 4 }], mode: .Control, committed_mode: .Control,
+            pointer_surface: 7, pointer_active: true, keyboard_surface: 7, keyboard_active: true,
+        }
+        defer close(move w)
+        assert w.set_panel(6, .View)? && w.panel.id != 7
+        assert !w.pointer_active && !w.keyboard_active && !accepts_input(w, w.panel.id)
+        let added = false
+        let input = 0u32
+        let keyboard = 9u32
+        while next_event(mut server, 0)? is .Some(event) {
+            if event.object == w.layer_role && event.opcode == 4 { keyboard = arg(event, 0)? }
+            if event.object == w.compositor && event.opcode == 1 { input = arg(event, 0)? }
+            if event.object == input && event.opcode == 1 { added = true }
+            if event.object == w.panel.id && event.opcode == 5 { assert input != 0 && arg(event, 0)? == input }
+        }
+        assert keyboard == 0 && input != 0 && !added
+        assert !usable_panel(320, 240)
+        let wide = w.panel.id
+        w.outputs[0].logical = LogicalOutput { width: 380, height: 300 }
+        assert w.set_panel(6, .View)? && w.panel.id != wide
+        assert w.panel.width == 356 && w.panel.height == 276
+        let resized = w.panel.id
+        assert w.set_panel(6, .View)? && w.panel.id == resized
+        assert dispatch(mut w, removed(30))? is .Some(.OutputRemoved(6))
+        assert !w.panel.visible() && w.mode == .Hidden
+    }
+}
