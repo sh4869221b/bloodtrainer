@@ -1,0 +1,285 @@
+namespace bloodtrainer
+
+priv struct PendingHistory {
+    row: i64 = 0,
+    item: u64,
+    work: Option<u64>,
+    hold: Option<core.HistoryHold> = .None,
+}
+
+priv struct HistoryWrite {
+    entry: core.HistoryEntry,
+    pending: Option<PendingHistory> = .None,
+}
+
+priv struct HistoryLog {
+    source: Option<core.HistorySource> = .None,
+    pending: Vec<PendingHistory> = [],
+    hold_origins: Map<u64, core.HistoryOrigin> = Map.new<u64, core.HistoryOrigin>(),
+    review_origin: core.HistoryOrigin = .Manager,
+    notice: str = "",
+    all_released: bool = false,
+}
+
+priv fn history_connect(mut log: HistoryLog, move source: core.HistorySource) {
+    log = HistoryLog { source: .Some(source), notice: log.notice.clone() }
+}
+
+priv fn history_session(log: HistoryLog) -> Option<i64> {
+    if log.source is .Some(source) { source.session_id() } else { .None }
+}
+
+priv fn write_history(mut log: HistoryLog, data: str, records: [HistoryWrite])
+    needs { std.sys.Fs, std.sys.Clock } {
+    if records.is_empty() { return }
+    let .Some(source) = std.mem.replace(mut log.source, .None) else {
+        log.notice = "操作履歴の接続先を確認できません"
+        return
+    }
+    let result = try core.save_history(data, mut source, [record.entry.clone() for record in records])
+    log.source = .Some(source)
+    match result {
+        .Ok(ids) => {
+            for i in 0..ids.len() {
+                if records[i].pending is .Some(record) {
+                    log.pending.push(PendingHistory { row: ids[i], ..record })
+                }
+            }
+        },
+        .Err(e) => log.notice = "操作履歴を保存できません  ${e.message}",
+    }
+}
+
+priv fn finish_history_record(mut log: HistoryLog, data: str, index: u64,
+    result: core.HistoryResult, reason: core.HistoryReason) needs { std.sys.Fs } {
+    let pending = log.pending.try_remove(index) ?? return
+    let _ = core.finish_history(data, pending.row, result, reason) catch { e => {
+        log.notice = "操作履歴の結果を保存できません  ${e.message}"
+        false
+    } }
+}
+
+priv fn outcome_reason(result: core.HistoryResult, done: core.Completion) -> core.HistoryReason {
+    if done == .Expired { return .Timeout }
+    if done == .Cancelled { return .Cancelled }
+    match result {
+        .Denied => .PermissionLost,
+        .Replaced => .TargetChanged,
+        .Partial | .Unknown | .Mismatch | .HoldFailed => .TransferFailed,
+        .Cancelled => .Cancelled,
+        _ => .None,
+    }
+}
+
+priv fn history_work_completed(mut log: HistoryLog, data: str, id: u64,
+    result: core.HistoryResult, done: core.Completion) needs { std.sys.Fs } {
+    if done == .Obsolete { return }
+    for i in 0..log.pending.len() {
+        if log.pending[i].work == .Some(id) {
+            finish_history_record(mut log, data, i, result, outcome_reason(result, done))
+            return
+        }
+    }
+}
+
+/// Called before the GUI discards the transfer report. The pending row already
+/// has the source that admitted the operation, even after the panel was hidden.
+priv fn history_completed(mut log: HistoryLog, data: str, id: u64, effect: core.Effect, done: core.Completion)
+    needs { std.sys.Fs } {
+    history_work_completed(mut log, data, id, core.history_result(effect, done), done)
+}
+
+priv fn history_manual_present(frame: core.HistoryFrame, id: u64) -> bool {
+    for work in frame.manual { if work.id == id { return true } }
+    false
+}
+
+priv fn history_hold(frame: core.HistoryFrame, index: u64) -> Option<core.HistoryHold> {
+    if index < frame.holds.len() { frame.holds[index] } else { .None }
+}
+
+priv fn history_stopped(session: core.Session, current: core.HistoryFrame, index: u64, reason: core.HistoryReason)
+    -> (core.HistoryResult, core.HistoryReason) {
+    if reason is .User | .AllRelease { return (.Released, reason) }
+    if reason != .None { return (.Stopped, reason) }
+    if current.expired_work.is_some() && current.active is .Some(work) && work.item == index {
+        return (.Unknown, .Timeout)
+    }
+    if session.stopping == .Unconfirmed || session.items.len() <= index || session.consent.is_none() {
+        return (.Stopped, if session.stopping == .Unconfirmed { .Timeout } else { .ConnectionLost })
+    }
+    let row = session.items[index]
+    if row.uncertain { return (.Unknown, .TransferFailed) }
+    if row.last is .Some(result) && !(result.effect is .Applied | .Unchanged) {
+        let outcome = core.history_result(result.effect, .Current)
+        return (outcome, outcome_reason(outcome, .Current))
+    }
+    if row.access != .Writable || row.current().is_none() { return (.Replaced, .TargetChanged) }
+    (.Stopped, .Unavailable)
+}
+
+priv fn cancel_unstarted_hold(mut log: HistoryLog, data: str, index: u64, reason: core.HistoryReason)
+    needs { std.sys.Fs } {
+    for i in 0..log.pending.len() {
+        let prior = log.pending[i]
+        if prior.item == index && prior.hold.is_some() && prior.work.is_none() {
+            finish_history_record(mut log, data, i, .Cancelled, if reason == .None { .Cancelled } else { reason })
+            return
+        }
+    }
+}
+
+priv fn add_hold_history(mut log: HistoryLog, data: str, mut records: Vec<HistoryWrite>,
+    before: core.HistoryFrame, current: core.HistoryFrame, session: core.Session, features: [core.Feature],
+    origin: core.HistoryOrigin, reason: core.HistoryReason) needs { std.sys.Fs } {
+    for index in 0..features.len() {
+        let prior = history_hold(before, index)
+        let next = history_hold(current, index)
+        if prior == next { continue }
+        cancel_unstarted_hold(mut log, data, index, reason)
+        if next is .Some(hold) {
+            log.hold_origins.insert(index, origin)
+            let pending = PendingHistory { item: index, work: .None, hold: .Some(hold) }
+            records.push(HistoryWrite {
+                entry: core.HistoryEntry { origin, item_id: features[index].id.clone(),
+                    action: if prior.is_some() { .HoldGoal } else { .HoldStart },
+                    requested: .Some(hold.target), result: .Pending, reason: .User,
+                },
+                pending: .Some(pending),
+            })
+        } else if prior is .Some(hold) {
+            let source = if reason == .None { log.hold_origins.get(index) ?? origin } else { origin }
+            let _ = log.hold_origins.remove(index)
+            let (result, why) = history_stopped(session, current, index, reason)
+            records.push(HistoryWrite {
+                entry: core.HistoryEntry { origin: source, item_id: features[index].id.clone(),
+                    action: if result == .Released { .HoldRelease } else { .HoldStop },
+                    requested: .Some(hold.target), result, reason: why,
+                },
+            })
+        }
+    }
+}
+
+priv fn reconcile_history_work(mut log: HistoryLog, data: str, before: core.HistoryFrame,
+    current: core.HistoryFrame) needs { std.sys.Fs } {
+    let index = log.pending.len()
+    while index > 0 {
+        index -= 1
+        let pending = log.pending[index]
+        let .Some(id) = pending.work else { continue }
+        if current.expired_work == .Some(id) {
+            finish_history_record(mut log, data, index, .Unknown, .Timeout)
+            continue
+        }
+        // A queued manual request can disappear when a stop invalidates its
+        // reference. Active requests are finalized by history_completed.
+        if history_manual_present(before, id) && !history_manual_present(current, id) {
+            let was_active = before.active is .Some(work) && work.id == id
+            finish_history_record(mut log, data, index, if was_active { .Unknown } else { .Cancelled }, .Cancelled)
+        }
+    }
+}
+
+priv fn bind_hold_history(mut log: HistoryLog, before: core.HistoryFrame, current: core.HistoryFrame) {
+    let .Some(active) = current.active else { return }
+    if active.kind != .Freeze || (before.active is .Some(previous) && previous.id == active.id) { return }
+    for index in 0..log.pending.len() {
+        let row = log.pending[index]
+        if row.item == active.item && row.work.is_none() && row.hold is .Some(hold) &&
+            hold.target == active.requested && active.goal == .Some(hold.goal) {
+            log.pending[index].work = .Some(active.id)
+            return
+        }
+    }
+}
+
+/// Compare lightweight operation metadata around a GUI input or engine update.
+/// Normal reads and periodic hold reapplications never perform SQLite writes.
+priv fn history_update(mut log: HistoryLog, data: str, before: core.HistoryFrame, session: core.Session,
+    features: [core.Feature], origin: core.HistoryOrigin, reason: core.HistoryReason)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if log.source.is_none() { return }
+    let current = core.history_frame(session)
+    if before.review != .Applying && current.review == .Applying { log.review_origin = origin }
+    reconcile_history_work(mut log, data, before, current)
+    let records: Vec<HistoryWrite> = []
+    for work in current.manual {
+        if history_manual_present(before, work.id) || work.item >= features.len() { continue }
+        let source = if work.action == .Restore { log.review_origin } else { origin }
+        records.push(HistoryWrite {
+            entry: core.HistoryEntry { origin: source, item_id: features[work.item].id.clone(),
+                action: work.action, requested: .Some(work.requested), result: .Pending, reason: .User,
+            },
+            pending: .Some(PendingHistory { item: work.item, work: .Some(work.id) }),
+        })
+    }
+    add_hold_history(mut log, data, mut records, before, current, session, features, origin, reason)
+    if before.consent.is_some() && current.consent.is_none() {
+        records.push(HistoryWrite {
+            entry: core.HistoryEntry { origin, item_id: "session", action: .Stop,
+                result: .Stopped, reason: if reason == .None { .ConnectionLost } else { reason },
+            },
+        })
+    }
+    write_history(mut log, data, records)
+    bind_hold_history(mut log, before, current)
+}
+
+priv fn history_trial_started(mut log: HistoryLog, data: str, work: core.Work, choice: core.TrialChoice)
+    needs { std.sys.Fs, std.sys.Clock } {
+    write_history(mut log, data, [HistoryWrite {
+        entry: core.HistoryEntry { origin: .Inspector, item_id: "trial",
+            action: if choice.restoring { .Restore } else { .Trial },
+            requested: .Some(choice.requested), result: .Pending, reason: .User,
+        },
+        pending: .Some(PendingHistory { item: work.item, work: .Some(work.id) }),
+    }])
+}
+
+priv fn history_trial_completed(mut log: HistoryLog, data: str, id: u64, reply: TrialReply, done: core.Completion)
+    needs { std.sys.Fs } {
+    let result: core.HistoryResult = match reply {
+        .Done(change, _) => core.history_result(change.effect, done),
+        .Rejected(_) if done == .Current => .Refused,
+        .Rejected(_) if done == .Cancelled => .Cancelled,
+        _ => .Unknown,
+    }
+    history_work_completed(mut log, data, id, result, done)
+}
+
+priv fn release_all(mut view: Desktop, gate: core.TransferGate, now: u64) {
+    view.history.all_released = true
+    view.session.release(gate, .None, now)
+}
+
+priv fn history_destination(destination: core.Destination) -> core.HistoryReason {
+    match destination { .Item(_) => .Restore, .Switch => .Switch, .Exit => .Exit }
+}
+
+priv fn record_input(mut view: Desktop, before: core.HistoryFrame, def: core.Definition, panel: bool)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if before.consent.is_none() && view.session.consent.is_some() && view.session.selected is .Some(selection) {
+        history_connect(mut view.history, core.history_source(core.history_game_id(def.game),
+            def.trainer.id, selection.build))
+    }
+    let reason: core.HistoryReason = if view.closing { .Exit }
+        else if view.paused { .AllStop }
+        else if view.history.all_released { .AllRelease }
+        else if view.session.review.phase != .Idle { history_destination(view.session.review.destination) }
+        else { .User }
+    view.history.all_released = false
+    history_update(mut view.history, view.data_home, before, view.session, def.features,
+        if panel { .Panel } else { .Manager }, reason)
+}
+
+priv fn stop_desktop(mut view: Desktop, gate: core.TransferGate, definition: Option<core.Definition>)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let frame = core.history_frame(view.session)
+    let reason = if frame.review == .Done { history_destination(view.session.review.destination) }
+        else { core.HistoryReason.ConnectionLost }
+    view.session.stop(gate, std.sys.Clock.now())
+    if definition is .Some(def) {
+        history_update(mut view.history, view.data_home, frame, view.session, def.features, .Manager, reason)
+    }
+}

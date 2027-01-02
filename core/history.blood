@@ -1,0 +1,116 @@
+namespace core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HistoryOrigin { Manager, Panel, Inspector, Studio }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HistoryAction { Change, Restore, HoldStart, HoldGoal, HoldRelease, HoldStop, Stop, Trial }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HistoryResult {
+    Pending, Applied, Unchanged, ChangedSinceDisplay, Mismatch, Denied, Refused, Partial,
+    Unknown, Replaced, Cancelled, HoldFailed, RestoreWarning, Released, Stopped,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HistoryReason {
+    None, User, AllRelease, AllStop, Switch, Exit, Restore, ConnectionLost, TargetChanged,
+    PermissionLost, Timeout, Unavailable, TransferFailed, Cancelled,
+}
+
+pub struct HistoryEntry {
+    pub origin: HistoryOrigin,
+    pub item_id: str,
+    pub action: HistoryAction,
+    pub requested: Option<Scalar> = .None,
+    pub result: HistoryResult,
+    pub reason: HistoryReason = .None,
+}
+
+pub struct HistorySource {
+    priv game_id: str,
+    priv definition_id: str,
+    priv build: str,
+    priv session: Option<i64> = .None,
+}
+
+pub struct HistoryRow {
+    pub id: i64,
+    pub source_session: i64,
+    pub game_id: str,
+    pub definition_id: str,
+    pub build: str,
+    pub time: str,
+    pub entry: HistoryEntry,
+}
+
+@derive(Show)
+pub struct HistoryError { pub message: str }
+
+pub fn history_game_id(fields: BuildFields) -> str {
+    if fields.steam_app_id is .Some(id) { "steam:$id" }
+    else { "local:${fields.local_id ?? ""}" }
+}
+
+/// The first committed row allocates this connection's persistent session ID.
+/// A new connection gets a new source even if its game and build are unchanged.
+pub fn history_source(game_id: str, definition_id: str, build: str) -> HistorySource {
+    HistorySource { game_id: game_id.clone(), definition_id: definition_id.clone(), build: build.clone() }
+}
+
+pub fn HistorySource.session_id(source: HistorySource) -> Option<i64> { source.session }
+
+pub fn history_result(effect: Effect, done: Completion) -> HistoryResult {
+    if effect == .Partial { return .Partial }
+    if done == .Expired { return .Unknown }
+    if done == .Cancelled && !(effect is .Denied | .Refused | .Cancelled) { return .Unknown }
+    match effect {
+        .Applied => .Applied,
+        .Unchanged => .Unchanged,
+        .ChangedSinceDisplay => .ChangedSinceDisplay,
+        .Mismatch => .Mismatch,
+        .Denied => .Denied,
+        .Refused => .Refused,
+        .Partial => .Partial,
+        .Unknown => .Unknown,
+        .Replaced => .Replaced,
+        .Cancelled => .Cancelled,
+        .HoldFailed => .HoldFailed,
+        .RestoreWarning => .RestoreWarning,
+    }
+}
+
+pub fn HistoryOrigin.label(value: HistoryOrigin) -> str {
+    match value {
+        .Manager => "管理画面", .Panel => "パネル", .Inspector => "Inspector", .Studio => "Studio 試験",
+    }
+}
+
+pub fn HistoryAction.label(value: HistoryAction) -> str {
+    match value {
+        .Change => "一回変更", .Restore => "復元", .HoldStart => "固定開始",
+        .HoldGoal => "固定目標変更", .HoldRelease => "固定解除", .HoldStop => "固定停止",
+        .Stop => "全停止", .Trial => "試験変更",
+    }
+}
+
+pub fn HistoryResult.label(value: HistoryResult) -> str {
+    match value {
+        .Pending => "結果未確認", .Applied => "反映確認済み", .Unchanged => "変更なし",
+        .ChangedSinceDisplay => "実測値変化のため未実行", .Mismatch => "転送完了・反映未確認",
+        .Denied => "OS が拒否", .Refused => "変更前に中止", .Partial => "結果不明・一部変更あり",
+        .Unknown => "結果不明", .Replaced => "参照先変更", .Cancelled => "取消",
+        .HoldFailed => "3周期連続で不一致", .RestoreWarning => "復元条件を再確認",
+        .Released => "解除", .Stopped => "停止",
+    }
+}
+
+pub fn HistoryReason.label(value: HistoryReason) -> str {
+    match value {
+        .None => "", .User => "利用者の操作", .AllRelease => "全固定解除", .AllStop => "全停止",
+        .Switch => "定義切り替え", .Exit => "終了", .Restore => "復元前の停止",
+        .ConnectionLost => "接続終了", .TargetChanged => "対象変化・取得不能",
+        .PermissionLost => "操作許可喪失", .Timeout => "応答期限超過",
+        .Unavailable => "実行不能", .TransferFailed => "反映失敗", .Cancelled => "保留操作の取消",
+    }
+}

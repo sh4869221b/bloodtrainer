@@ -3,6 +3,9 @@ namespace bloodtrainer
 bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
 priv struct Desktop {
+    data_home: str = "",
+    history: HistoryLog = HistoryLog {},
+    history_list: HistoryList = HistoryList {},
     panel: Panel = Panel {},
     probe: Inspector = Inspector {},
     pointer: gui.Input = gui.input(),
@@ -29,6 +32,7 @@ priv struct Desktop {
 }
 
 priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    view.history_list.visible = false
     panel_mode(mut view.panel, .Hidden)
     view.menu = false
     close_inspector(mut view, gate, reason)
@@ -66,7 +70,8 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     }
 }
 
-priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core.Definition>, now: u64) {
+priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core.Definition>, now: u64)
+    needs { std.sys.Fs, std.sys.Clock } {
     let before = view.session.stopping
     view.session.check_time(engine.gate, now)
     if before != view.session.stopping { view.redraw = true }
@@ -81,7 +86,10 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
                     .Some("${outcome(report.result)}   ${error.reason}")
                 } else { .None }
                 let index = report.work.item
+                let work_id = report.work.id
+                let effect = report.result.effect
                 let done = view.session.finished_change(engine.gate, def.features, move report, now)
+                history_completed(mut view.history, view.data_home, work_id, effect, done)
                 if done != .Obsolete && !view.paused {
                     if failure is .Some(reason) { halt(mut view, engine.gate, now, reason) }
                     else if index == view.cursor { view.message = "" }
@@ -158,7 +166,7 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, def: core.Defini
         return
     }
     if key == 'u' && view.session.consent.is_some() {
-        view.session.release(gate, .None, now)
+        release_all(mut view, gate, now)
         clear_input(mut view)
         view.message = if view.session.stopping == .Ready { "全固定を解除しました" } else { "全固定を解除中" }
         return
@@ -217,6 +225,7 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
     input: gui.Event, now: u64, data: str) needs { DesktopIO, std.os.Libc } fails { gui.WindowError } {
     if input is .Resize { view.redraw = true }
     if input is .FocusLost || input is .Close {
+        history_cancel(mut view.history_list)
         clear_input(mut view)
         reset_pointer(mut view)
         view.probe.saving = .None
@@ -246,7 +255,24 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
         } else if view.menu {
             if key == 0xff1b { toggle_menu(mut view) }
             if key == 'q' { view.menu = false; exiting = true }
-            if key == 'u' { view.session.release(engine.gate, .None, now) }
+            if key == 'u' { release_all(mut view, engine.gate, now) }
+        } else if key == 0xffc1 && menu_available(view) {
+            reset_pointer(mut view)
+            clear_input(mut view)
+            view.probe.trial = .None
+            view.probe.saving = .None
+            if view.history_list.visible { view.history_list.visible = false }
+            else {
+                let scope_game: Option<str> = if definition is .Some(def) { .Some(core.history_game_id(def.game)) }
+                    else if view.probe.subject is .Some(target) { .Some(core.history_game_id(target.fields)) }
+                    else { .None }
+                open_history(mut view.history_list, data, scope_game, history_session(view.history))
+                if !view.history.notice.is_empty() { view.history_list.notice = view.history.notice.clone() }
+            }
+            view.redraw = true
+        } else if view.history_list.visible {
+            let _ = history_key(mut view.history_list, data, key)
+            view.redraw = true
         } else if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
             (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
             view.probe.browsing || view.probe.saving.is_some() || view.probe.watching || view.probe.routes.mode != .Closed) {
@@ -277,6 +303,7 @@ priv fn manager_event(mut view: Desktop, mut window: gui.Window, engine: Engine,
         }
     }
     if view.hide_requested {
+        history_cancel(mut view.history_list)
         view.menu = false
         view.hide_requested = false
         view.probe.trial = .None
@@ -300,13 +327,13 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
     needs { DesktopIO, std.os.Libc } fails { gui.WindowError, OwnerError } {
     let window = gui.open()?
     defer gui.close(move window)
-    let view = Desktop { has_next, probe }
+    let view = Desktop { has_next, probe, data_home: data.clone() }
     view.panel.available = window.layer_available()
     choose_output(mut view.panel, window.outputs, false)
     view.previous_exit = core.has_unconfirmed_exit(data) catch { e =>
         fail OwnerError { message: "Could not read the previous session status: $e" }
     }
-    defer view.session.stop(engine.gate, std.sys.Clock.now())
+    defer stop_desktop(mut view, engine.gate, definition)
     defer { let _ = engine.gate.search.fetch_add(1u64, .AcqRel) }
     if view.probe.archive_only { show_archive(mut view.probe, data) }
     if definition.is_some() { view.session.connection = .Waiting }
@@ -321,6 +348,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         let event = window.poll(wait)?
         let now = std.sys.Clock.now()
         if event is .Some(input) {
+            let frame = core.history_frame(view.session)
             if input is .Outputs | .OutputRemoved(_) {
                 output_changed(mut view, window, engine.gate, input, now)
             } else if input is .PanelClosed {
@@ -335,9 +363,16 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             } else {
                 manager_event(mut view, mut window, engine, definition, input, now, data)?
             }
+            if definition is .Some(def) { record_input(mut view, frame, def, window.panel_event) }
         }
         let selected = view.session.selected.is_some()
-        if !view.previous_exit { update_engine(mut view, engine, definition, now) }
+        if !view.previous_exit {
+            let frame = core.history_frame(view.session)
+            update_engine(mut view, engine, definition, now)
+            if definition is .Some(def) {
+                history_update(mut view.history, data, frame, view.session, def.features, .Manager, .None)
+            }
+        }
         if !selected && view.session.selected.is_some() { choose_output(mut view.panel, window.outputs, false) }
         if view.closing && view.session.stopping == .Ready { window.dismiss()?; return false }
         if view.session.review.phase == .Done { window.dismiss()?; return view.session.review.destination == .Switch }
@@ -351,7 +386,8 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
-            if view.probe.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
+            if view.history_list.visible && !view.menu { history_drawn(mut view.history_list) }
+            if view.probe.visible && !view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
                 trial_drawn(mut view.probe)
                 if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
             }
@@ -400,6 +436,7 @@ priv fn desktop(command: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks, std
         definitions.push(parsed)
     }
     let data = paths.data_home
+    core.prune_history(data) catch { e => std.sys.Stdio.eprintln("古い操作履歴を削除できません  ${e.message}") }
     let index = 0u64
     loop {
         let definition: Option<core.Definition> = if definitions.is_empty() { .None }

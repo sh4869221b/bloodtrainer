@@ -20,22 +20,24 @@ priv fn trial_job(mut state: Option<core.Inspection>, library: core.Library, cho
     reply
 }
 
-priv fn send_trial(mut view: Desktop, engine: Engine, choice: core.TrialChoice, now: u64) {
+priv fn send_trial(mut view: Desktop, engine: Engine, choice: core.TrialChoice, now: u64) needs { std.sys.Fs, std.sys.Clock } {
     if view.paused || view.probe.standalone.is_none() || view.probe.layout.is_none() { return }
     let .Some(work) = view.session.begin_trial(engine.gate, choice.index, now) else {
         view.probe.message = "別の操作が進行中です。完了後に再確認してください"
         return
     }
     let id = work.id
-    if engine.requests.try_send(.Trial { work, choice: choice.clone() }).is_err() {
+    if engine.requests.try_send(.Trial { work: work.clone(), choice: choice.clone() }).is_err() {
         let _ = view.session.complete(engine.gate, id, now)
         halt(mut view, engine.gate, now, "試験変更を開始できませんでした")
-    }
+    } else { history_trial_started(mut view.history, view.data_home, work, choice) }
 }
 
-priv fn trial_done(mut view: Desktop, gate: core.TransferGate, id: u64, move reply: TrialReply, now: u64) {
+priv fn trial_done(mut view: Desktop, gate: core.TransferGate, id: u64, move reply: TrialReply, now: u64) needs { std.sys.Fs } {
     view.redraw = true
-    match view.session.complete(gate, id, now) {
+    let done = view.session.complete(gate, id, now)
+    history_trial_completed(mut view.history, view.data_home, id, reply, done)
+    match done {
         .Expired => { halt(mut view, gate, now, "試験変更の結果不明。再接続して値を確認してください"); return },
         .Obsolete | .Cancelled => return,
         .Current => (),

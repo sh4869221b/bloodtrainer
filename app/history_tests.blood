@@ -1,0 +1,146 @@
+namespace bloodtrainer
+
+priv fn log_dispatch(mut log: HistoryLog, data: str, mut session: core.Session, gate: core.TransferGate,
+    features: [core.Feature], now: u64) -> core.Work
+    needs { std.sys.Fs, std.sys.Clock } fails { core.InvalidNumber } {
+    let previous = core.history_frame(session)
+    session.schedule(false, now)
+    let work = session.dispatch(gate, now) ?? fail core.InvalidNumber { message: "not scheduled" }
+    history_update(mut log, data, previous, session, features, .Manager, .None)
+    work
+}
+
+priv fn log_reply(mut log: HistoryLog, data: str, mut session: core.Session, gate: core.TransferGate,
+    features: [core.Feature], work: core.Work, effect: core.Effect, now: u64)
+    needs { std.sys.Fs, std.sys.Clock } {
+    let previous = core.history_frame(session)
+    let report = core.history_test_report(work, effect)
+    let outcome = session.finished_change(gate, features, report.clone(), now)
+    history_completed(mut log, data, report.work.id, report.result.effect, outcome)
+    history_update(mut log, data, previous, session, features, .Manager, .None)
+}
+
+test "one fixed operation creates one start result and one stop result, not a row per adjustment cycle" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtrainer-history-loop")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        let features = core.history_test_features()
+        let session = core.history_test_session(features)
+        let gate = core.transfer_gate()
+        let log = HistoryLog {}
+        history_connect(mut log, core.history_source("local:relay", "test", "1"))
+        let before = core.history_frame(session)
+        assert session.begin_hold(gate, features, 0, .Preset, 10) == .Accepted
+        history_update(mut log, data, before, session, features, .Panel, .User)
+        let first = log_dispatch(mut log, data, mut session, gate, features, 11)?
+        log_reply(mut log, data, mut session, gate, features, first, .Applied, 12)
+        let next = log_dispatch(mut log, data, mut session, gate, features, 50000012)?
+        log_reply(mut log, data, mut session, gate, features, next, .Applied, 50000013)
+        let repeated = log_dispatch(mut log, data, mut session, gate, features, 100000013)?
+        log_reply(mut log, data, mut session, gate, features, repeated, .Denied, 100000014)
+        let history = core.history_rows(data, .None, .None, 20)?
+        assert history.len() == 2 && history[0].source_session == history[1].source_session
+        assert history[1].entry.action == .HoldStart && history[1].entry.result == .Applied
+        assert history[0].entry.action == .HoldStop && history[0].entry.result == .Denied
+        assert history[0].entry.reason == .PermissionLost
+        assert history[0].entry.origin == .Panel && history[1].entry.origin == .Panel
+        assert log.pending.is_empty() && log.notice.is_empty()
+    }
+}
+
+test "holding retargeted while a previous cycle drains cannot be completed by the superseded request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtrainer-history-retarget")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        let features = core.history_test_features()
+        let session = core.history_test_session(features)
+        let gate = core.transfer_gate()
+        let log = HistoryLog {}
+        history_connect(mut log, core.history_source("local:relay", "test", "1"))
+        let before = core.history_frame(session)
+        assert session.begin_hold(gate, features, 0, .Current, 10) == .Accepted
+        history_update(mut log, data, before, session, features, .Manager, .User)
+        let old = log_dispatch(mut log, data, mut session, gate, features, 11)?
+        let before = core.history_frame(session)
+        assert session.begin_hold(gate, features, 0, .Preset, 12) == .Accepted
+        history_update(mut log, data, before, session, features, .Panel, .User)
+        log_reply(mut log, data, mut session, gate, features, old, .Cancelled, 13)
+        let history = core.history_rows(data, .None, .None, 20)?
+        assert history.len() == 2 && history[0].entry.action == .HoldGoal && history[0].entry.result == .Pending
+        assert history[0].entry.requested is .Some(goal) && goal.bits == 50
+        assert history[1].entry.action == .HoldStart && history[1].entry.result == .Cancelled
+        let next = log_dispatch(mut log, data, mut session, gate, features, 14)?
+        log_reply(mut log, data, mut session, gate, features, next, .Applied, 15)
+        let before = core.history_frame(session)
+        session.release(gate, .None, 16)
+        history_update(mut log, data, before, session, features, .Manager, .AllRelease)
+        let history = core.history_rows(data, .None, .None, 20)?
+        assert history.len() == 3
+        assert history[0].entry.action == .HoldRelease && history[0].entry.reason == .AllRelease
+        assert history[0].entry.origin == .Manager
+        assert history[1].entry.action == .HoldGoal && history[1].entry.result == .Applied
+        assert history[1].entry.origin == .Panel && history[2].entry.origin == .Manager
+        assert log.pending.is_empty() && log.notice.is_empty()
+    }
+}
+
+test "queued and delayed manual changes preserve the admission source across stop and report only unknown late effects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtrainer-history-cancel")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        let features = core.history_test_features()
+        let session = core.history_test_session(features)
+        let gate = core.transfer_gate()
+        let log = HistoryLog {}
+        history_connect(mut log, core.history_source("local:game", "test", "1"))
+        let before = core.history_frame(session)
+        assert session.change(features, 1, .Apply)? == .Accepted
+        history_update(mut log, data, before, session, features, .Panel, .User)
+        let active = log_dispatch(mut log, data, mut session, gate, features, 11)?
+        let before = core.history_frame(session)
+        assert session.change(features, 0, .Set(core.Scalar { kind: .I32, bits: 26 }))? == .Accepted
+        history_update(mut log, data, before, session, features, .Manager, .User)
+        let before = core.history_frame(session)
+        session.stop(gate, 14)
+        history_update(mut log, data, before, session, features, .Manager, .AllStop)
+        log_reply(mut log, data, mut session, gate, features, active, .Applied, 1000000015)
+        let rows = core.history_rows(data, .None, .None, 20)?
+        assert rows.len() == 3 && rows[0].entry.action == .Stop && rows[0].entry.reason == .AllStop
+        assert rows[1].entry.action == .Change && rows[1].entry.result == .Cancelled && rows[1].entry.origin == .Manager
+        assert rows[2].entry.action == .Change && rows[2].entry.result == .Unknown && rows[2].entry.origin == .Panel
+        assert log.pending.is_empty() && log.notice.is_empty()
+    }
+}
+
+test "Inspector history keeps the admitted trial request without candidate locations or observations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtrainer-trial-history")?
+        defer std.r#test.TempDir.close(move dir)?
+        let data = dir.join("data")?
+        let session = core.session()
+        let gate = core.transfer_gate()
+        let log = HistoryLog {}
+        history_connect(mut log, core.history_source("local:relay", "inspector", "1"))
+        let choice = core.TrialChoice {
+            index: 5, address: 0x7fff7654, kind: .I32,
+            observed: core.Scalar { kind: .I32, bits: 123456 },
+            requested: core.Scalar { kind: .I32, bits: 250 },
+            bounds: core.Limits { min: core.Scalar { kind: .I32, bits: 0 },
+                max: core.Scalar { kind: .I32, bits: 32767 } },
+            allow_restore: false,
+        }
+        let work = session.begin_trial(gate, choice.index, 10) ?? fail core.InvalidNumber { message: "trial failed" }
+        history_trial_started(mut log, data, work, choice)
+        let reply = TrialReply.Done(core.ChangeResult { requested: choice.requested,
+            observed: .Ok(choice.observed), effect: .Mismatch, reason: "address 0x7fff7654 123456" }, core.WatchList {})
+        history_trial_completed(mut log, data, work.id, reply, session.complete(gate, work.id, 11))
+        let rows = core.history_rows(data, .None, .None, 10)?
+        assert rows.len() == 1
+        assert rows[0].entry.origin == .Inspector && rows[0].entry.item_id == "trial"
+        assert rows[0].entry.requested == .Some(choice.requested) && rows[0].entry.result == .Mismatch
+        assert rows[0].entry.reason == .TransferFailed && rows[0].definition_id == "inspector"
+    }
+}
