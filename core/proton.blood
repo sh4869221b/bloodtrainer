@@ -42,9 +42,10 @@ priv fn wine_loader(dir: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn proton_version(loader: str) -> Option<str> needs { std.sys.Fs } {
+priv fn proton_version(dir: str, loader: str) -> Option<str> needs { std.sys.Fs } {
     let tools = std.text.rsplit_once(loader, "/files/") ?? return .None
-    let version = proc_text("${tools.before}/version", 4096)?
+    // Steam Runtime may expose a tool at a different path inside the game.
+    let version = proc_text("$dir/root${tools.before}/version", 4096)?
     let parts = std.text.split_whitespace(version)
     if parts.len() != 2 || (std.num.parse_u64(parts[0]) ?? 0) == 0 { return .None }
     .Some(parts[1].clone())
@@ -99,7 +100,7 @@ priv struct Launch {
 // command line or environment in diagnostics.
 priv fn launch_for(dir: str, loader: str, parent: u64, app_id: Option<u64>)
     -> Option<Launch> needs { std.sys.Fs } {
-    let launch = Launch { proton: proton_version(loader) }
+    let launch = Launch { proton: proton_version(dir, loader) }
     let os = proc_text("$dir/root/etc/os-release", 65536)
     let platform = setting(os ?? "", "ID")
     if platform == .Some("steamrt") {

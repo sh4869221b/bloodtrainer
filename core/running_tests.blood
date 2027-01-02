@@ -106,6 +106,20 @@ test "steam launch tracks the game's app ID separately from runtime and configur
     }
 }
 
+test "a runtime loader identifies Proton in the game mount namespace only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let _ = test_library()?
+        let dir = "/proc/44"
+        let loader = "/tools/Proton/files/bin/wine64"
+        std.sys.Fs.make_dir_all("$dir/root/tools/Proton")?
+        let .Some(unknown) = launch_for(dir, loader, 1, .None) else { assert false; return }
+        assert unknown.proton.is_none()
+        std.sys.write_text("$dir/root/tools/Proton/version", "456 runtime-11\n")?
+        let .Some(launch) = launch_for(dir, loader, 1, .None) else { assert false; return }
+        assert launch.proton == .Some("runtime-11")
+    }
+}
+
 test "runtime evidence comes from the game, and missing metadata stays unknown" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let library = test_library()?
