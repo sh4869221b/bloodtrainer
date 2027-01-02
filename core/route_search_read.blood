@@ -95,6 +95,24 @@ pub fn Inspection.evaluate_routes(job: Inspection, library: Library,
     result
 }
 
+// A failed re-read must revoke the prior result even if the author leaves
+// the screen without answering the comparison prompt.
+pub fn ProposalCheck.note_route_loss(mut check: ProposalCheck, scene: ProposalScene, reading: RouteReading) {
+    if check.proposal.identity.is_some() && (!(reading.identity.value is .Ok(_)) ||
+        !(reading.identity.comparison is .Match | .Pending)) { flag_identity(mut check, .Missing) }
+    if reading.value.value is .Ok(_) && !reading.value.writable { check.read_only = true }
+    if reading.value.comparison != .Missing { return }
+    match scene {
+        .Initial => check.initial = .Missing,
+        .Load => check.load = .Missing,
+        .Restart => check.restart = .Missing,
+        .A => check.a = .Missing,
+        .B => check.b = .Missing,
+        .ReturnA => check.return_a = .Missing,
+        .Reuse => check.reuse = .Missing,
+    }
+}
+
 /// The author confirms an in-game action. A missing or conflicting live
 /// sample cannot be promoted to a match by an acknowledgement.
 pub fn ProposalCheck.record_reading(mut check: ProposalCheck, scene: ProposalScene, reading: RouteReading,
@@ -119,7 +137,5 @@ pub fn ProposalCheck.record_reading(mut check: ProposalCheck, scene: ProposalSce
     if actual != .Match { return }
     if !sample.writable { check.read_only = true }
     if check.proposal.identity.is_some() && !(identity is .Ok(_)) { flag_identity(mut check, .Missing) }
-    if scene is .A | .B | .ReturnA {
-        if !check.scene_addresses.contains(sample.address) { check.scene_addresses.push(sample.address) }
-    }
+    if scene is .A | .B | .ReturnA { check.scene_addresses.push(sample.address) }
 }

@@ -1,0 +1,71 @@
+namespace bloodtrainer
+
+test "hand-entered routes use a nonnegative module offset and signed decimal or hexadecimal steps" {
+    let direct = route_path("8192", "HarborRelay.exe", .I32)?
+    assert direct.offset == 8192 && direct.pointer_offsets.is_empty()
+    assert direct.module == "HarborRelay.exe" && direct.kind == .I32
+    let route = route_path(" 0x8020, 0, -0X4, +16, -0x8000000000000000, 0x7fffffffffffffff ",
+        "HarborRelay.exe", .U64)?
+    assert route.offset == 0x8020 && route.pointer_offsets == [0i64, -4, 16, std.i64.MIN, std.i64.MAX]
+    let description = route_text(route)
+    assert description.contains("HarborRelay.exe") && description.contains("0x8020") &&
+        description.contains("-4") && description.contains("u64")
+    let invalid: Vec<str> = ["", "0x", "-1", "-0", "0x8000000000000000", "32,", "32,,4",
+        "32,0x+4", "32,1.5", "32,-0x8000000000000001", "32,0x8000000000000000"]
+    for text in invalid { assert (try route_path(text, "HarborRelay.exe", .I32)) is .Err(_) }
+}
+
+test "a route's optional bounds must be complete, ordered and of the selected type" {
+    let form = RouteForm {}
+    assert route_bounds(form, .U64)?.is_none()
+    form.min = " 0 "
+    assert (try route_bounds(form, .U64)) is .Err(_)
+    form.max = "18446744073709551615"
+    let bounds = route_bounds(form, .U64)? ?? fail core.InvalidNumber { message: "missing bounds" }
+    assert bounds.min.bits == 0 && bounds.max.bits == std.u64.MAX
+    form.min = "4"
+    form.max = "3"
+    assert (try route_bounds(form, .U64)) is .Err(_)
+    form.min = "-1.5"
+    form.max = "2e2"
+    let floats = route_bounds(form, .F32)? ?? fail core.InvalidNumber { message: "missing bounds" }
+    assert floats.min.as_float() == -1.5 && floats.max.as_float() == 200.0
+    form.max = "1e300"
+    assert (try route_bounds(form, .F32)) is .Err(_)
+}
+
+test "route form navigates all five fields and edits text at UTF-8 boundaries" {
+    let form = RouteForm { meaning: "所持金" }
+    route_form_key(mut form, 0xff57, false)
+    route_form_key(mut form, 0xff08, false)
+    assert form.meaning == "所持"
+    route_form_key(mut form, ' ', false)
+    route_form_key(mut form, 'A', true)
+    assert form.meaning == "所持 A"
+    route_form_key(mut form, 0xff09, false)
+    assert form.focus == .Action
+    let action: Vec<u32> = ['B', 'u', 'y', ' ', '1', '0', '0', '!']
+    for key in action { route_form_key(mut form, key, false) }
+    assert form.action == "Buy 100!"
+    route_form_key(mut form, 0xff51, false)
+    route_form_key(mut form, 0xffff, false)
+    assert form.action == "Buy 100"
+    route_form_key(mut form, 0xff09, false)
+    assert form.focus == .Min
+    route_form_key(mut form, '0', false)
+    route_form_key(mut form, 0xff09, false)
+    assert form.focus == .Max
+    route_form_key(mut form, '9', false)
+    route_form_key(mut form, 0xff09, false)
+    assert form.focus == .Path
+    let path: Vec<u32> = ['0', 'x', '2', '0', ',', ' ', '-', '4']
+    for key in path { route_form_key(mut form, key, false) }
+    assert form.path == "0x20, -4"
+    assert route_path(form.path, "Game.exe", .I32)?.pointer_offsets == [-4i64]
+    route_form_key(mut form, 0xfe20, true)
+    assert form.focus == .Max
+    route_form_key(mut form, 0xff09, true)
+    assert form.focus == .Min
+    route_form_key(mut form, 0xff0d, false)
+    assert form.min == "0"
+}

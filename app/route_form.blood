@@ -1,0 +1,194 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum RouteField { Meaning, Action, Min, Max, Path }
+
+priv struct RouteForm {
+    meaning: str = "",
+    action: str = "",
+    min: str = "",
+    max: str = "",
+    path: str = "",
+    focus: RouteField = .Meaning,
+    caret: u64 = 0,
+}
+
+priv fn route_field_text(form: RouteForm) -> str {
+    match form.focus {
+        .Meaning => form.meaning.clone(),
+        .Action => form.action.clone(),
+        .Min => form.min.clone(),
+        .Max => form.max.clone(),
+        .Path => form.path.clone(),
+    }
+}
+
+priv fn route_form_key(mut form: RouteForm, key: u32, shift: bool) {
+    if key == 0xff09 || key == 0xfe20 {
+        let fields: Vec<RouteField> = [.Meaning, .Action, .Min, .Max, .Path]
+        form.focus = fields[search_index(fields, form.focus, !shift && key != 0xfe20)]
+        form.caret = route_field_text(form).len()
+        return
+    }
+    let text = route_field_text(form)
+    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
+    if key == 0xff51 {
+        form.caret = if at == 0 { 0 } else { std.text.prev_grapheme(text, at) }
+        return
+    }
+    if key == 0xff53 {
+        form.caret = if at == text.len() { at } else { std.text.next_grapheme(text, at) }
+        return
+    }
+    if key == 0xff50 { form.caret = 0; return }
+    if key == 0xff57 { form.caret = text.len(); return }
+    if key == 0xff08 {
+        if at == 0 { return }
+        let previous = std.text.prev_grapheme(text, at)
+        text = "${text[0..previous]}${text[at..text.len()]}"
+        form.caret = previous
+    } else if key == 0xffff {
+        if at == text.len() { return }
+        let after = std.text.next_grapheme(text, at)
+        text = "${text[0..at]}${text[after..text.len()]}"
+        form.caret = at
+    } else {
+        let inserted = if key >= 32 && key <= 126 { std.text.from_scalar(key) }
+            else { numeric_key(key) ?? return }
+        text = "${text[0..at]}$inserted${text[at..text.len()]}"
+        form.caret = at + inserted.len()
+    }
+    match form.focus {
+        .Meaning => form.meaning = text,
+        .Action => form.action = text,
+        .Min => form.min = text,
+        .Max => form.max = text,
+        .Path => form.path = text,
+    }
+}
+
+priv fn route_bounds(form: RouteForm, kind: core.ValueType) -> Option<core.Limits>
+    fails { core.InvalidNumber } {
+    let lower = form.min.trim()
+    let upper = form.max.trim()
+    if lower.is_empty() && upper.is_empty() { return .None }
+    if lower.is_empty() || upper.is_empty() {
+        fail core.InvalidNumber { message: "許容範囲を指定するときは下限と上限の両方を入力してください" }
+    }
+    let min = core.scan_number(kind, lower)?
+    let max = core.scan_number(kind, upper)?
+    let bounds = core.Limits { min, max }
+    if !bounds.contains(min) {
+        fail core.InvalidNumber { message: "許容範囲の下限が上限を超えています" }
+    }
+    .Some(bounds)
+}
+
+priv fn invalid_route_path() -> core.InvalidNumber {
+    core.InvalidNumber { message: "経路を「相対位置, オフセット…」で指定してください（例 0x8020, 0, -0x4）" }
+}
+
+priv fn route_number(token: str) -> i64 fails { core.InvalidNumber } {
+    let text = token.trim()
+    let sign = if text.starts_with("-") { "-" } else if text.starts_with("+") { "+" } else { "" }
+    let body = text[sign.len()..text.len()].clone()
+    if body.starts_with("0x") || body.starts_with("0X") {
+        let digits = body[2..body.len()].clone()
+        if digits.is_empty() || digits.starts_with("-") || digits.starts_with("+") {
+            fail invalid_route_path()
+        }
+        return std.num.parse_i64_radix("$sign$digits", 16) ?? fail invalid_route_path()
+    }
+    std.num.parse_i64(text) ?? fail invalid_route_path()
+}
+
+/// The first comma-separated integer is the module-relative location. Each
+/// following signed integer adds an offset after a pointer dereference.
+priv fn route_path(text: str, module: str, kind: core.ValueType) -> core.RelativeRoute
+    fails { core.InvalidNumber } {
+    let parts = std.text.split(text, ",")
+    let first = parts[0].trim()
+    let offset = route_number(first)?
+    if first.starts_with("-") || offset < 0 { fail invalid_route_path() }
+    let pointers: Vec<i64> = []
+    for i in 1..parts.len() {
+        pointers.push(route_number(parts[i])?)
+    }
+    core.RelativeRoute {
+        module: module.clone(), offset: offset.to_u64(), pointer_offsets: pointers, kind,
+    }
+}
+
+priv fn route_text(route: core.RelativeRoute) -> str {
+    let text = "${route.module} + ${location(route.offset)}"
+    for delta in route.pointer_offsets {
+        if delta < 0 { text.push(" → * $delta") }
+        else { text.push(" → * + $delta") }
+    }
+    text.push("    (${type_label(route.kind)})")
+    text
+}
+
+priv fn route_field_display(form: RouteForm, field: RouteField, text: str, width: f64) -> str {
+    if form.focus != field { return text.clone() }
+    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
+    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
+    let start = std.text.floor_char_boundary(text, if at < chars { 0u64 } else { at + 1 - chars })
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), std.num.max(at, start + chars - 1)))
+    "${text[start..at]}▏${text[at..end]}"
+}
+
+priv fn route_field(c: gui.Canvas, form: RouteForm, field: RouteField, r: gui.Rect, name: str, value: str,
+    compact: bool) needs { gui.Native } fails { gui.WindowError } {
+    let focused = form.focus == field
+    let text = route_field_display(form, field, value, r.width)
+    if !compact {
+        search_form_field(c, r, name, text, focused, true)?
+        return
+    }
+    c.fill(r.x, r.y, r.width, r.height, 0.16, 0.18, 0.22)
+    if focused { c.fill(r.x, r.y, 3.0, r.height, 1.0, 0.36, 0.32) }
+    c.clip(r)
+    defer c.unclip()
+    c.text(r.x + 9.0, r.y + 10.0, name, 10.0, 0.64, 0.70, 0.78)?
+    c.text(r.x + 9.0, r.y + 24.0, text, 13.0, 0.93, 0.95, 0.98)?
+}
+
+priv fn paint_route_form(c: gui.Canvas, form: RouteForm, route: Option<core.RelativeRoute>,
+    identity: Option<core.RelativeRoute>, message: str, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let compact = height < 420.0
+    c.text(30.0, 143.0, "再利用する参照案", 19.0, 0.95, 0.97, 0.99)?
+    let existing = if route is .Some(value) { route_text(value) } else { "候補未選択（経路を手入力）" }
+    let actor = if identity is .Some(value) { route_text(value) } else { "未指定" }
+    watch_cell(c, 30.0, if compact { 159.0 } else { 170.0 }, width - 60.0, "対象  $existing", 13.0)?
+    watch_cell(c, 30.0, if compact { 175.0 } else { 191.0 }, width - 60.0, "識別  $actor", 12.0)?
+    let field_y = if compact { 180.0 } else { 205.0 }
+    let field_height = if compact { 28.0 } else { 36.0 }
+    let gap = if compact { 3.0 } else { 8.0 }
+    let half = (width - 64.0) / 2.0
+    route_field(c, form, .Meaning, gui.Rect { x: 28.0, y: field_y, width: half, height: field_height },
+        "値の意味", form.meaning, compact)?
+    route_field(c, form, .Action, gui.Rect { x: 36.0 + half, y: field_y, width: half, height: field_height },
+        "確認した操作", form.action, compact)?
+    let second = field_y + field_height + gap
+    route_field(c, form, .Min, gui.Rect { x: 28.0, y: second, width: half, height: field_height },
+        "許容下限（任意）", form.min, compact)?
+    route_field(c, form, .Max, gui.Rect { x: 36.0 + half, y: second, width: half, height: field_height },
+        "許容上限（任意）", form.max, compact)?
+    let third = second + field_height + gap
+    route_field(c, form, .Path, gui.Rect { x: 28.0, y: third, width: width - 56.0, height: field_height },
+        if route.is_some() { "手入力経路（空欄は選択候補）" } else { "手入力経路（本体モジュール）" },
+        form.path, compact)?
+    let instruction = if compact { "経路例 0x8020, 0, -0x4  （相対位置, 間接オフセット…）" }
+        else { "経路  相対位置, 逆参照後のオフセット…    例 0x8020, 0, -0x4" }
+    watch_cell(c, 30.0, third + field_height + (if compact { 13.0 } else { 22.0 }), width - 60.0, instruction, 12.0)?
+    if !compact {
+        c.text(30.0, third + field_height + 46.0, "十進・0x十六進を使用できます。直接参照は最初の位置だけを入力。", 12.0, 0.68, 0.76, 0.84)?
+    }
+    if !message.is_empty() {
+        watch_cell(c, 30.0, height - 25.0, width - 60.0, message, 12.0)?
+    }
+    watch_cell(c, 30.0, height - 8.0, width - 60.0,
+        "Tab / Shift+Tab 欄移動    Enter 照合へ    Esc 取消    F12 全停止", 12.0)?
+}

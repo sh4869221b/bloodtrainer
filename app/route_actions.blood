@@ -1,0 +1,91 @@
+namespace bloodtrainer
+
+priv fn prepare_handoff(mut ui: Inspector, data: str) needs { std.sys.Fs } fails { core.DraftError } {
+    let .Some(target) = ui.subject else { return }
+    let check = ui.routes.history[ui.routes.active].check
+    let options = handoff_options(ui.routes.handoff, check, target.fields)?
+    let text = core.handoff_definition(check, target.fields, options)?
+    let base = core.current_draft(data, ui.project)?
+    if base is .Some(saved) && saved.state != .Applied {
+        fail core.DraftError { message: "外部変更または未反映の下書きがあります。復旧後に再確認してください" }
+    }
+    if (base is .Some(saved) && !saved.files.is_empty()) || !core.draft_files(ui.project)?.is_empty() {
+        fail core.DraftError { message: "既存の定義、説明、翻訳、試験を保護するため、空のプロジェクトで作成してください" }
+    }
+    ui.routes.files = [
+        core.DraftFile { name: "trainer.toml", content: text },
+        core.DraftFile { name: "README.md", content: core.handoff_description(check) },
+    ]
+    ui.routes.base = base
+    ui.routes.mode = .Approve
+    ui.routes.drawn = false
+}
+
+priv fn commit_handoff(mut ui: Inspector, data: str) needs { std.sys.Fs } fails { core.DraftError } {
+    if !ui.routes.drawn || ui.routes.files.is_empty() { return }
+    let base = if ui.routes.base is .Some(saved) { saved.clone() } else { core.register_draft(data, ui.project, [])? }
+    let draft = core.save_draft(data, base, ui.routes.files)?
+    ui.routes.base = .None
+    ui.routes.files.clear()
+    ui.routes.mode = .Check
+    ui.message = if draft.state == .Applied { "下書き 第${draft.revision}版を保存しました。Studio 試験は未実施です" }
+        else { "保存済み・ファイル未反映   ${draft.message}" }
+}
+
+priv fn return_from_route(mut ui: Inspector, gate: core.TransferGate) {
+    if ui.routes.busy {
+        let _ = gate.search.fetch_add(1u64, .AcqRel)
+        ui.next = .Some(.Cancel)
+        ui.routes.busy = false
+    }
+    ui.routes.reading = .None
+    ui.routes.drawn = false
+    ui.message = ""
+    match ui.routes.mode {
+        .Form => ui.routes.mode = .Candidates,
+        .Preview => ui.routes.mode = .Form,
+        .Delete => ui.routes.mode = .Saved,
+        .Approve => {
+            ui.routes.base = .None
+            ui.routes.files.clear()
+            ui.routes.mode = .Handoff
+        },
+        .Handoff => ui.routes.mode = .Check,
+        _ => close_routes(mut ui),
+    }
+}
+
+priv fn route_key(mut ui: Inspector, gate: core.TransferGate, data: str, key: u32, shift: bool)
+    needs { std.sys.Fs } {
+    if key == 0xff1b { return_from_route(mut ui, gate); return }
+    if ui.routes.busy || ui.next.is_some() { return }
+    if key == 0xffc4 { show_routes(mut ui, data); return }
+    let enter = key == 0xff0d || key == 0xff8d
+    match ui.routes.mode {
+        .Closed => (),
+        .Candidates => candidate_key(mut ui, key),
+        .Form => {
+            ui.message = ""
+            if enter { preview_route(mut ui) catch { e => ui.message = e.message } }
+            else { route_form_key(mut ui.routes.form, key, shift) }
+        },
+        .Preview => {
+            if key == 's' { save_route(mut ui, data) }
+            if enter { preview_route(mut ui) catch { e => ui.message = e.message } }
+        },
+        .Saved => saved_route_key(mut ui, key),
+        .Delete => if ui.routes.drawn && key == 'y' { remove_route(mut ui, data) },
+        .Check => route_check_key(mut ui, key),
+        .Handoff => {
+            ui.message = ""
+            if enter { prepare_handoff(mut ui, data) catch { e => ui.message = e.message } }
+            else { handoff_key(mut ui.routes.handoff, key, shift) }
+        },
+        .Approve => if key == 'y' {
+            commit_handoff(mut ui, data) catch { e => {
+                ui.routes.mode = .Handoff
+                ui.message = e.message
+            } }
+        },
+    }
+}

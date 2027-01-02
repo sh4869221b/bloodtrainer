@@ -207,5 +207,5 @@ priv fn paint_archive(c: gui.Canvas, state: Archive, width: f64, height: f64)
         c.text(30.0, height - 36.0, state.notice, 13.0, 1.0, 0.76, 0.62)?
         c.unclip()
     }
-    c.text(30.0, height - 9.0, "↑ ↓  選択     C  比較元     D  削除     R  再読込     Esc  戻る", 13.0, 0.75, 0.80, 0.87)?
+    c.text(30.0, height - 9.0, "↑ ↓  選択     C  比較元     D  削除     R  再読込     F7  参照案     Esc  戻る", 13.0, 0.75, 0.80, 0.87)?
 }

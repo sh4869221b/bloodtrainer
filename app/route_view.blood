@@ -1,0 +1,177 @@
+namespace bloodtrainer
+
+priv fn scene_name(scene: core.ProposalScene) -> str {
+    match scene {
+        .Initial => "初回", .Load => "ロード後", .Restart => "再起動後",
+        .A => "対象 A", .B => "対象 B", .ReturnA => "再び A", .Reuse => "位置の再利用",
+    }
+}
+
+priv fn verdict_name(status: core.ProposalVerdict) -> str {
+    match status { .Blocked => "下書き不可", .Display => "表示専用", .Instance => "識別可能" }
+}
+
+priv fn path_label(item: Option<core.RelativeRoute>) -> str {
+    if item is .Some(route) { route_text(route) } else { "未指定" }
+}
+
+priv fn route_notice(c: gui.Canvas, ui: Inspector, text: str, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let hint = if ui.routes.busy { "照合中    Esc 中止    F12 全停止" } else { text.clone() }
+    watch_cell(c, 28.0, height - 37.0, width - 56.0, ui.message, 13.0)?
+    watch_cell(c, 28.0, height - 13.0, width - 56.0, hint, 12.0)?
+}
+
+priv fn route_rows(selected: Option<u64>, count: u64, top: f64, bottom: f64, line: f64) -> (u64, u64) {
+    let fit = std.num.max(1.0, (bottom - top) / line).to_u64()
+    let cursor = selected ?? 0
+    let first = if cursor < fit { 0u64 } else { cursor + 1 - fit }
+    (first, std.num.min(count, first + fit))
+}
+
+priv fn route_row(c: gui.Canvas, y: f64, width: f64, height: f64, selected: bool)
+    needs { gui.Native } {
+    if selected {
+        c.fill(28.0, y, width - 56.0, height - 1.0, 0.18, 0.21, 0.25)
+        c.fill(28.0, y, 3.0, height - 1.0, 1.0, 0.36, 0.32)
+    } else { c.fill(28.0, y, width - 56.0, height - 1.0, 0.115, 0.13, 0.16) }
+}
+
+priv fn paint_saved_routes(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let panel = ui.routes
+    c.text(28.0, 97.0, "保存した参照案     ${panel.saved.len()} 件", 21.0, 0.96, 0.97, 0.99)?
+    watch_cell(c, 28.0, 123.0, width - 56.0, ui.project)?
+    let (first, end) = route_rows(panel.selected, panel.saved.len(), 144.0, height - 65.0, 64.0)
+    for i in first..end {
+        let saved = panel.saved[i]
+        let item = saved.proposal
+        let ctx = item.context
+        let y = 144.0 + 64.0 * (i - first).to_f64()
+        route_row(c, y, width, 64.0, panel.selected == .Some(i))
+        let status = if route_history(panel, saved) is .Some(index) {
+            verdict_name(panel.history[index].check.verdict())
+        } else { "未確認" }
+        watch_cell(c, 40.0, y + 18.0, width - 185.0, "#${saved.id}    ${item.meaning}    ${ctx.game_name}   /   ${ctx.build}", 14.0)?
+        watch_cell(c, width - 138.0, y + 18.0, 110.0, status, 13.0)?
+        watch_cell(c, 40.0, y + 37.0, width - 80.0, "対象   ${route_text(item.value)}")?
+        watch_cell(c, 40.0, y + 54.0, width - 80.0, "識別   ${path_label(item.identity)}", 12.0)?
+    }
+    if panel.saved.is_empty() {
+        watch_cell(c, 28.0, 180.0, width - 56.0, "監視一覧で O を押して参照を作成し、照合後に S で保存できます。", 15.0)?
+    }
+    let hint = if panel.mode == .Delete { "選択した参照案を削除します    Y 削除    Esc 取消" }
+        else { "↑ ↓ 参照案を選択    Enter 読み取り専用で照合    D 削除    Esc 戻る" }
+    route_notice(c, ui, hint, width, height)?
+}
+
+priv fn paint_route_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let panel = ui.routes
+    let progress = panel.progress
+    let summary = if panel.busy && panel.selected.is_none() {
+        "探索中   ${progress.processed} / ${progress.total}   欠測 ${progress.missing}"
+    } else { "候補 ${panel.paths.len()} 件     ロード・再起動後は未確認" }
+    c.text(28.0, 155.0, "参照を作成", 20.0, 0.95, 0.97, 0.99)?
+    watch_cell(c, 175.0, 154.0, width - 205.0, summary, 14.0)?
+    if panel.watch < ui.watches.rows.len() {
+        let row = ui.watches.rows[panel.watch]
+        watch_cell(c, 28.0, 182.0, width - 56.0,
+            "監視中   ${location(row.address)}    ${type_label(row.kind)}    現在値 ${observation_text(row.current)}", 14.0)?
+    }
+    watch_cell(c, 28.0, 203.0, width - 56.0, "識別参照    ${path_label(panel.identity)}")?
+    let (first, end) = route_rows(panel.selected, panel.paths.len(), 217.0, height - 73.0, 34.0)
+    for i in first..end {
+        let item = panel.paths[i]
+        let y = 217.0 + 34.0 * (i - first).to_f64()
+        let selected = panel.selected == .Some(i)
+        route_row(c, y, width, 34.0, selected)
+        let kind = if item.pointer_offsets.is_empty() { "直接" } else { "間接" }
+        watch_cell(c, 40.0, y + 22.0, width - 228.0, "$kind    ${route_text(item)}", 13.0)?
+        let state = if selected && panel.reading is .Some(result) {
+            "${core.handoff_match_text(result.value.comparison)}    ${observation_text(result.value.value)}"
+        } else { "未照合" }
+        watch_cell(c, width - 180.0, y + 22.0, 145.0, state, 13.0)?
+    }
+    route_notice(c, ui, "↑ ↓ 照合    Enter 作成・手入力    J 識別参照に指定    D 指定解除    Esc 戻る", width, height)?
+}
+
+priv fn route_summary(c: gui.Canvas, item: core.Proposal, width: f64, dy: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    watch_cell(c, 28.0, 151.0, width - 56.0, "${item.meaning}    /    ${item.action}", 17.0)?
+    watch_cell(c, 28.0, 151.0 + dy, width - 56.0, "対象     ${route_text(item.value)}", 13.0)?
+    watch_cell(c, 28.0, 151.0 + 2.0 * dy, width - 56.0, "識別     ${path_label(item.identity)}", 13.0)?
+}
+
+priv fn paint_route_check(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let panel = ui.routes
+    let row = panel.history[panel.active]
+    let check = row.check
+    let compact = height < 486.0
+    let dy = if compact { 18.0 } else { 24.0 }
+    route_summary(c, check.proposal, width, dy)?
+    let y = 158.0 + 3.0 * dy
+    let scenes: Vec<core.ProposalScene> = [.Initial, .Load, .Restart]
+    if check.proposal.identity.is_some() {
+        for scene in [core.ProposalScene.A, .B, .ReturnA, .Reuse] { scenes.push(scene) }
+    }
+    for i in 0..scenes.len() {
+        let scene = scenes[i]
+        let col = (width - 60.0) / 4.0
+        let left = 28.0 + col * (i % 4).to_f64()
+        let h = if compact { 32.0 } else { 49.0 }
+        let top = y + (i / 4).to_f64() * (h + 3.0)
+        c.fill(left, top, col - 3.0, h, 0.14, 0.16, 0.19)
+        if panel.scene == scene { c.fill(left, top, col - 3.0, 2.0, 1.0, 0.36, 0.32) }
+        watch_cell(c, left + 8.0, top + h * 0.45, col - 15.0, scene_name(scene), 12.0)?
+        watch_cell(c, left + 8.0, top + h * 0.87, col - 15.0, core.handoff_match_text(check.status(scene)), 12.0)?
+    }
+    let details = y + (if compact { 85.0 } else { 133.0 })
+    let issue = if check.identity_issue == .None { "" } else { "    識別値   ${core.handoff_identity_issue(check.identity_issue)}" }
+    watch_cell(c, 28.0, details, width - 56.0, "#${row.id}     ${verdict_name(check.verdict())}$issue", 14.0)?
+    let note = if panel.reading is .Some(result) {
+        let actor = if check.proposal.identity.is_some() { "   識別値 ${observation_text(result.identity.value)}" } else { "" }
+        "${scene_name(panel.scene)}     読み取り ${observation_text(result.value.value)}$actor    ゲーム内の操作結果と比べてください"
+    } else { "${scene_name(panel.scene)}    ゲーム内で操作を行い、Enter で読み取ってください" }
+    watch_cell(c, 28.0, details + dy, width - 56.0, note, 13.0)?
+    let hint = if panel.reading.is_some() { "Y 一致    N 不一致    A 意味が複数    Enter 再読取    Esc 戻る" }
+        else { "← → 場面    Enter 読み取り    F8 Studio 下書き    F7 保存一覧    Esc 戻る" }
+    route_notice(c, ui, hint, width, height)?
+}
+
+priv fn paint_routes(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
+    needs { gui.Native } fails { gui.WindowError } {
+    let panel = ui.routes
+    let dy = if height < 450.0 { 19.0 } else { 28.0 }
+    match panel.mode {
+        .Candidates => paint_route_candidates(c, ui, width, height)?,
+        .Form => paint_route_form(c, panel.form, selected_route(panel), panel.identity, ui.message, width, height)?,
+        .Preview => {
+            let .Some(item) = panel.preview else { return }
+            route_summary(c, item, width, dy)?
+            let bounds = if item.bounds is .Some(b) { "${b.min.display()} 〜 ${b.max.display()}" } else { "未指定" }
+            watch_cell(c, 28.0, 151.0 + 3.0 * dy, width - 56.0, "許容範囲    $bounds", 13.0)?
+            if panel.reading is .Some(result) {
+                let value = core.handoff_match_text(result.value.comparison)
+                let actor = if item.identity.is_some() { core.handoff_match_text(result.identity.comparison) } else { "未指定" }
+                watch_cell(c, 28.0, 165.0 + 4.0 * dy, width - 56.0,
+                    "監視と照合    対象 $value    実測 ${observation_text(result.value.value)}    識別 $actor", 15.0)?
+            }
+            watch_cell(c, 28.0, 165.0 + 5.0 * dy, width - 56.0, "実行時の位置・観測値・変更許可は保存しません。", 13.0)?
+            route_notice(c, ui, "S 操作との一致を確認して参照案を保存    Enter 再照合    Esc 編集に戻る", width, height)?
+        },
+        .Check => paint_route_check(c, ui, width, height)?,
+        .Handoff => paint_handoff(c, panel.handoff, panel.history[panel.active].check, ui.message, width, height)?,
+        .Approve => {
+            let check = panel.history[panel.active].check
+            route_summary(c, check.proposal, width, dy)?
+            watch_cell(c, 28.0, 158.0 + 3.0 * dy, width - 56.0,
+                "Studio 下書き     ${verdict_name(check.verdict())}     機能 ID  ${panel.handoff.feature_id}", 15.0)?
+            watch_cell(c, 28.0, 158.0 + 4.0 * dy, width - 56.0, ui.project, 13.0)?
+            watch_cell(c, 28.0, 158.0 + 5.0 * dy, width - 56.0, "trainer.toml と README.md を作成します。試験結果は未登録です。", 13.0)?
+            route_notice(c, ui, "Y 下書きを保存    Esc 戻る    F12 全停止", width, height)?
+        },
+        .Closed | .Saved | .Delete => (),
+    }
+}

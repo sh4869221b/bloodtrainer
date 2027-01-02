@@ -23,6 +23,7 @@ priv fn watch_key(mut ui: Inspector, key: u32) {
     if key == 0xff54 && ui.watch_cursor + 1 < count { ui.watch_cursor += 1 }
     let index = ui.watch_cursor
     ui.message = ""
+    if key == 'o' { start_routes(mut ui); return }
     if key == 'j' || key == 't' || key == 'r' {
         choose_trial(mut ui, key) catch { e => ui.message = e.message }
         return

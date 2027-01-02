@@ -1,0 +1,182 @@
+namespace bloodtrainer
+
+priv fn show_routes(mut ui: Inspector, data: str) needs { std.sys.Fs } {
+    if ui.project.is_empty() { ui.message = "起動時に --project で保存先を指定してください"; return }
+    let saved = core.saved_proposals(data, ui.project) catch { e => { ui.message = e.message; return } }
+    close_routes(mut ui)
+    ui.routes.saved = saved
+    ui.routes.selected = .None
+    ui.routes.mode = .Saved
+    ui.routes.reading = .None
+    ui.message = ""
+}
+
+priv fn route_history(panel: RoutePanel, row: core.SavedProposal) -> Option<u64> {
+    for i in 0..panel.history.len() {
+        let prior = panel.history[i]
+        if prior.id == row.id && prior.check.proposal == row.proposal { return .Some(i) }
+    }
+    .None
+}
+
+priv fn changed_process(row: RouteHistory, game: core.RunningGame) -> bool {
+    row.pid != game.pid || row.started != game.start_ticks
+}
+
+priv fn next_scene(check: core.ProposalCheck) -> core.ProposalScene {
+    for scene in [core.ProposalScene.Initial, .Load, .Restart] {
+        if check.status(scene) != .Match { return scene }
+    }
+    if check.proposal.identity.is_some() {
+        for scene in [core.ProposalScene.A, .B, .ReturnA, .Reuse] {
+            if check.status(scene) != .Match { return scene }
+        }
+        return .Reuse
+    }
+    .Restart
+}
+
+priv fn open_check(mut ui: Inspector, index: u64) {
+    ui.routes.mode = .Check
+    ui.routes.active = index
+    ui.routes.scene = next_scene(ui.routes.history[index].check)
+    ui.routes.reading = .None
+    ui.message = ""
+}
+
+priv fn save_route(mut ui: Inspector, data: str) needs { std.sys.Fs } {
+    let .Some(target) = ui.subject else { return }
+    let .Some(proposal) = ui.routes.preview else { return }
+    let .Some(reading) = ui.routes.reading else { return }
+    if !ui.routes.drawn { return }
+    if ui.project.is_empty() { ui.message = "保存するには --project を指定して調査してください"; return }
+    if reading.value.comparison != .Match || (proposal.identity.is_some() && reading.identity.comparison != .Match) {
+        ui.message = "監視項目との一致を確認できないため、保存できません"
+        return
+    }
+    let check = core.proposal_check(proposal)
+    check.record_reading(.Initial, reading, .Match, false) catch { e => { ui.message = e.message; return } }
+    let id = core.save_proposal(data, proposal) catch { e => { ui.message = e.message; return } }
+    let index = ui.routes.history.len()
+    ui.routes.history.push(RouteHistory {
+        id, pid: target.game.pid, started: target.game.start_ticks.clone(), check,
+    })
+    ui.routes.paths.clear()
+    ui.routes.preview = .None
+    ui.routes.form = RouteForm {}
+    open_check(mut ui, index)
+    ui.message = "相対参照案 #$id を保存しました。次にゲームをロードして同じ操作を確認してください"
+}
+
+priv fn saved_route_key(mut ui: Inspector, key: u32) {
+    if key == 0xff52 || key == 0xff54 {
+        ui.routes.selected = route_index(ui.routes.selected, ui.routes.saved.len(), key == 0xff54)
+        ui.message = ""
+        return
+    }
+    let .Some(i) = ui.routes.selected else { return }
+    if i >= ui.routes.saved.len() { return }
+    let row = ui.routes.saved[i]
+    if key == 'd' { ui.routes.mode = .Delete; ui.routes.drawn = false; return }
+    if key != 0xff0d && key != 0xff8d { return }
+    let .Some(target) = ui.subject else { ui.message = "読み取り専用でゲームに接続してから照合してください"; return }
+    let ctx = observation_context(target, ui.project)
+    let source = row.proposal.context
+    if ui.layout.is_none() || target.build.is_none() || source.game_id != ctx.game_id || source.build != ctx.build ||
+        !std.text.eq_ignore_ascii_case(target.fields.executable, row.proposal.value.module) {
+        ui.message = "この案と一致するゲーム本体とビルドに接続してください"
+        return
+    }
+    if route_history(ui.routes, row) is .Some(index) {
+        let prior = ui.routes.history[index]
+        if changed_process(prior, target.game) && (prior.check.initial != .Match || prior.check.load != .Match) {
+            ui.routes.history[index] = RouteHistory {
+                id: row.id, pid: target.game.pid, started: target.game.start_ticks.clone(),
+                check: core.proposal_check(row.proposal),
+            }
+            open_check(mut ui, index)
+            ui.message = "前回のロード確認が未完了のため、この接続で初回から確認してください"
+            return
+        }
+        open_check(mut ui, index)
+        return
+    }
+    let index = ui.routes.history.len()
+    ui.routes.history.push(RouteHistory {
+        id: row.id, pid: target.game.pid, started: target.game.start_ticks.clone(),
+        check: core.proposal_check(row.proposal),
+    })
+    open_check(mut ui, index)
+}
+
+priv fn remove_route(mut ui: Inspector, data: str) needs { std.sys.Fs } {
+    let .Some(index) = ui.routes.selected else { return }
+    let id = ui.routes.saved[index].id
+    let removed = core.delete_proposal(data, ui.project, id) catch { e => { ui.message = e.message; return } }
+    ui.routes.history.retain(|row| row.id != id)
+    show_routes(mut ui, data)
+    ui.message = if removed { "選択した参照案を削除しました" } else { "選択した参照案は削除済みです" }
+}
+
+priv fn scene_permitted(row: RouteHistory, scene: core.ProposalScene, game: core.RunningGame) -> bool {
+    if scene is .Initial | .Load { return !changed_process(row, game) }
+    let original = std.num.parse_u64(row.started) ?? return false
+    let current = std.num.parse_u64(game.start_ticks) ?? return false
+    current > original
+}
+
+priv fn record_route_scene(mut ui: Inspector, comparison: core.ProposalMatch) {
+    let .Some(target) = ui.subject else { return }
+    let .Some(reading) = ui.routes.reading else { return }
+    if !ui.routes.drawn { return }
+    let at = ui.routes.active
+    let scene = ui.routes.scene
+    if !scene_permitted(ui.routes.history[at], scene, target.game) { return }
+    let restarted = changed_process(ui.routes.history[at], target.game)
+    ui.routes.history[at].check.record_reading(scene, reading, comparison, restarted) catch { e => {
+        ui.message = e.message
+        return
+    } }
+    ui.routes.reading = .None
+    ui.routes.scene = next_scene(ui.routes.history[at].check)
+    ui.message = "今回の照合結果を記録しました"
+}
+
+priv fn inspect_scene(mut ui: Inspector) {
+    let .Some(target) = ui.subject else { return }
+    let row = ui.routes.history[ui.routes.active]
+    if !scene_permitted(row, ui.routes.scene, target.game) {
+        ui.message = if changed_process(row, target.game) { "初回とロードの確認は同じプロセスで行ってください" }
+            else { "ゲームを再起動し、R で再検出、V で接続して F7 から同じ案を選んでください" }
+        return
+    }
+    let proposal = row.check.proposal
+    let command = RouteJob.Read {
+        route: proposal.value.clone(), watch: .None, identity: proposal.identity.clone(), actor: .None,
+    }
+    route_request(mut ui, command)
+}
+
+priv fn route_check_key(mut ui: Inspector, key: u32) {
+    let check = ui.routes.history[ui.routes.active].check
+    if key == 0xff51 || key == 0xff53 {
+        let scenes: Vec<core.ProposalScene> = [.Initial, .Load, .Restart]
+        if check.proposal.identity.is_some() {
+            for scene in [core.ProposalScene.A, .B, .ReturnA, .Reuse] { scenes.push(scene) }
+        }
+        ui.routes.scene = scenes[search_index(scenes, ui.routes.scene, key == 0xff53)]
+        ui.routes.reading = .None
+        ui.message = ""
+    } else if key == 0xff0d || key == 0xff8d {
+        inspect_scene(mut ui)
+    } else if key == 'y' { record_route_scene(mut ui, .Match) }
+    else if key == 'n' { record_route_scene(mut ui, .Mismatch) }
+    else if key == 'a' { record_route_scene(mut ui, .Ambiguous) }
+    else if key == 0xffc5 {
+        if ui.routes.reading.is_some() { ui.message = "今回の読み取り結果を先に判定してください"; return }
+        if check.verdict() == .Blocked { ui.message = "位置と意味を確認できるまで下書きは作成できません"; return }
+        ui.routes.handoff = handoff_form(check)
+        ui.routes.mode = .Handoff
+        ui.message = ""
+    }
+}
