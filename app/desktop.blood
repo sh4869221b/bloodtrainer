@@ -169,10 +169,9 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
     let window = gui.open()?
     defer gui.close(move window)
     let view = Desktop {}
-    view.previous_exit = core.take_unconfirmed_exit(data) catch { e => {
-        std.sys.Stdio.eprintln("Could not read the previous session status: $e")
-        false
-    } }
+    view.previous_exit = core.has_unconfirmed_exit(data) catch { e =>
+        fail OwnerError { message: "Could not read the previous session status: $e" }
+    }
     defer view.session.stop(engine.gate, std.sys.Clock.now())
     if definition.is_some() { view.session.connection = .Waiting }
     loop {
@@ -196,7 +195,14 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 } else if key == 0xff1b {
                     if view.editor.basis.is_none() { exiting = true } else { clear_input(mut view) }
                 } else if view.previous_exit {
-                    if key == 'a' { view.previous_exit = false; view.redraw = true }
+                    if key == 'a' {
+                        view.redraw = true
+                        core.acknowledge_exit(data) catch { e => {
+                            view.message = "確認の保存に失敗しました  $e"
+                            continue
+                        } }
+                        view.previous_exit = false
+                    }
                 } else if !view.closing && definition is .Some(def) {
                     desktop_key(mut view, engine.gate, def, key, now)
                 }
@@ -206,7 +212,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 halt(mut view, engine.gate, now, "処理の終了を待っています")
             }
         }
-        if definition is .Some(def) { update_engine(mut view, engine, def, now) }
+        if !view.previous_exit && definition is .Some(def) { update_engine(mut view, engine, def, now) }
         if view.closing && view.session.stopping == .Ready { break }
         if view.redraw && window.begin()? is .Some(canvas) {
             paint_desktop(canvas, view, definition, window.width.to_f64(), window.height.to_f64()) catch { e => {

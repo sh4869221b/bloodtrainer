@@ -73,6 +73,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(30.0, 128.0, "前回の操作結果は未確認です", 23.0, 1.0, 0.72, 0.54)?
         c.text(30.0, 172.0, "前回の操作は再送しません。ゲーム側の値を確認してください。", 15.0, 0.92, 0.93, 0.96)?
         c.text(30.0, 223.0, "A   確認して続行", 16.0, 0.58, 0.87, 0.80)?
+        c.text(30.0, 267.0, label(view.message, 96), 14.0, 1.0, 0.65, 0.55)?
         return
     }
     if view.session.stopping == .Unconfirmed {

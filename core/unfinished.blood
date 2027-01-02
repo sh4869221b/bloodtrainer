@@ -16,12 +16,12 @@ pub fn note_unconfirmed_exit(data_home: str)
 
 /// Called by the GUI owner after opening its window. A normal startup
 /// with no pending notice neither creates the database nor writes to it.
-pub fn take_unconfirmed_exit(data_home: str) -> bool
+pub fn has_unconfirmed_exit(data_home: str) -> bool
     needs { std.sys.Fs } fails { RegistrationError } {
     let path = database_path(data_home)
     let exists = std.sys.Fs.exists(path) catch { e => fail .Io(e) }
     if !exists { return false }
-    let pending = try {
+    try {
         let db = bsqlite.Database.open(path)?
         defer bsqlite.Database.close(move db)
         let tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'unconfirmed_exit'")?
@@ -32,11 +32,13 @@ pub fn take_unconfirmed_exit(data_home: str) -> bool
             !notice.rows.is_empty()
         }
     } catch { e => fail .Database(bsqlite.error_text(e)) }
-    if !pending { return false }
+}
 
+/// Closing the window without acknowledging must leave the notice intact.
+pub fn acknowledge_exit(data_home: str) needs { std.sys.Fs } fails { RegistrationError } {
     try {
-        let db = bsqlite.Database.open_rw(path)?
+        let db = bsqlite.Database.open_rw(database_path(data_home))?
         defer bsqlite.Database.close(move db)
-        db.exec("DELETE FROM unconfirmed_exit WHERE id = 1")?.changes > 0
+        let _ = db.exec("DELETE FROM unconfirmed_exit WHERE id = 1")?
     } catch { e => fail .Database(bsqlite.error_text(e)) }
 }
