@@ -369,12 +369,17 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             if definition is .Some(def) { record_input(mut view, frame, def, window.panel_event) }
         }
         let selected = view.session.selected.is_some()
-        if !view.previous_exit {
-            let frame = core.history_frame(view.session)
-            update_engine(mut view, engine, definition, now)
+        let engine_frame = core.history_frame(view.session)
+        // A failed panel update can stop the session after the engine ran.
+        // Include it even when painting fails or the manager is hidden.
+        defer {
             if definition is .Some(def) {
-                history_update(mut view.history, data, frame, view.session, def.features, .Manager, .None)
+                history_update(mut view.history, data, engine_frame, view.session, def.features, .Manager, .None)
             }
+        }
+        if !view.previous_exit { update_engine(mut view, engine, definition, now) }
+        if view.session.stopping == .Unconfirmed && view.history_list.visible {
+            view.history_list = HistoryList {}
         }
         if !selected && view.session.selected.is_some() { choose_output(mut view.panel, window.outputs, false) }
         if view.closing && view.session.stopping == .Ready { window.dismiss()?; return false }
@@ -389,7 +394,9 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                 fail e
             } }
             window.present_layout(move canvas, view.pointer.revision())?
-            if view.history_list.visible && !view.menu { history_drawn(mut view.history_list) }
+            if view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping != .Unconfirmed {
+                history_drawn(mut view.history_list)
+            }
             if view.probe.visible && !view.history_list.visible && !view.menu && !view.previous_exit && view.session.stopping == .Ready {
                 trial_drawn(mut view.probe)
                 if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
