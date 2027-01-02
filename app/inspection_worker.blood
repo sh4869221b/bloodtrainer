@@ -1,6 +1,7 @@
 namespace bloodtrainer
 
 priv enum InspectJob {
+    Route(RouteJob),
     Find { target: core.GameTarget, chosen: Option<core.RunningGame> },
     Open(core.InspectTarget),
     Start(core.SearchRequest),
@@ -13,6 +14,7 @@ priv enum InspectJob {
 }
 
 priv enum InspectUpdate {
+    Route(RouteResult),
     Waiting(str),
     Choices(Vec<core.RunningGame>),
     Found(core.InspectTarget),
@@ -45,6 +47,13 @@ priv fn find_inspection(home: str, library: core.Library, target: core.GameTarge
 priv fn inspect_step(mut job: core.Inspection, library: core.Library, command: InspectJob,
     signal: std.sync.Atomic<u64>, ticket: u64) -> InspectUpdate needs { std.sys.Fs, std.sys.Clock } {
     match command {
+        .Route(request) => {
+            let result = route_job(mut job, library, request, signal, ticket) catch {
+                core.GameError { reason, .. } => return .Gone(reason),
+                core.InvalidNumber { message } => return .Failed(message),
+            }
+            return .Route(result)
+        },
         .Start(query) => {
             job.begin(query.clone()) catch { e => return .Failed(e.message) }
         },

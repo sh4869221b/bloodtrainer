@@ -25,6 +25,7 @@ priv struct Inspector {
     identity: Option<u64> = .None,
     trial: Option<TrialForm> = .None,
     submitted: Option<core.TrialChoice> = .None,
+    routes: RoutePanel = RoutePanel {},
     next_watch: u64 = 0,
     project: str = "",
     source: Option<core.ObservationSource> = .None,
@@ -54,8 +55,9 @@ priv fn close_inspector(mut view: Desktop, gate: core.TransferGate, reason: str)
     let pending = view.probe.waiting
     let active = pending || view.probe.layout.is_some()
     let project = view.probe.project.clone()
+    let routes = disconnected_routes(view.probe.routes)
     view.probe = Inspector {
-        visible: standalone.is_some(), standalone, waiting: pending, project,
+        visible: standalone.is_some(), standalone, waiting: pending, project, routes,
         next: if active { .Some(.Close) } else { .None }, message: reason.clone(),
     }
 }
@@ -113,6 +115,7 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
     }
     view.probe.polling = now + 500000000
     match result {
+        .Route(reply) => route_reply(mut view.probe, move reply),
         .Waiting(reason) => view.probe.message = reason,
         .Choices(choices) => { view.probe.choices = choices; view.probe.choice = 0 },
         .Found(target) => {
@@ -150,7 +153,11 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
             view.probe.page = page
         },
         .Watches(list) => {
-            if list.rows.len() < view.probe.watches.rows.len() { view.probe.identity = .None }
+            if list.rows.len() < view.probe.watches.rows.len() {
+                view.probe.identity = .None
+                view.probe.routes.identity = .None
+                view.probe.routes.actor = .None
+            }
             if list.rows.len() > view.probe.watches.rows.len() {
                 view.probe.watch_cursor = list.rows.len() - 1
                 view.probe.watching = true
@@ -161,6 +168,7 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
             view.probe.watches = list
         },
         .Failed(message) => {
+            view.probe.routes.busy = false
             view.probe.scanning = false
             view.probe.message = message
         },
@@ -251,6 +259,15 @@ priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, 
     if view.probe.submitted.is_some() || (view.session.active is .Some(work) && work.kind == .Trial) { return }
     if view.probe.trial.is_some() { trial_key(mut view.probe, key, shift); return }
     if view.probe.saving.is_some() { save_key(mut view.probe, data, key); return }
+    if view.probe.routes.mode != .Closed {
+        if key == 'u' && !(view.probe.routes.mode is .Form | .Handoff) { view.session.release(engine.gate, .None, now); return }
+        route_key(mut view.probe, engine.gate, data, key, shift)
+        return
+    }
+    if key == 0xffc4 && !view.probe.scanning && view.probe.next.is_none() {
+        show_routes(mut view.probe, data)
+        return
+    }
     if key == 'u' { view.session.release(engine.gate, .None, now); return }
     if view.probe.browsing {
         let project = view.probe.project.clone()

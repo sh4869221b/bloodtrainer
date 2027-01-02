@@ -162,13 +162,21 @@ priv fn record_scene(mut check: ProposalCheck, scene: ProposalScene, comparison:
         .A | .B | .ReturnA | .Reuse => {
             let .Some(route) = check.proposal.identity else { return false }
             let kind = route.kind
-            match scene {
-                .A if check.b == .Pending => check.a = comparison,
-                .B if check.a != .Pending && check.return_a == .Pending => check.b = comparison,
-                .ReturnA if check.b != .Pending && check.reuse == .Pending => check.return_a = comparison,
-                .Reuse if check.return_a != .Pending => check.reuse = comparison,
+            // Repeating an earlier scene invalidates its dependent comparisons.
+            // Never compare a new A with B or reuse evidence from a prior pass.
+            let earlier = match scene {
+                .A => 0u64,
+                .B if check.a == .Match => 1u64,
+                .ReturnA if check.b == .Match => 2u64,
+                .Reuse if check.return_a == .Match => 3u64,
                 _ => return false,
             }
+            while check.scene_addresses.len() > earlier { let _ = check.scene_addresses.try_remove(earlier) }
+            if earlier == 0 { check.a = comparison; check.first_id = .None }
+            if earlier <= 1 { check.b = if earlier == 1 { comparison } else { .Pending }; check.second_id = .None }
+            if earlier <= 2 { check.return_a = if earlier == 2 { comparison } else { .Pending }; check.return_id = .None }
+            check.reuse = if earlier == 3 { comparison } else { .Pending }
+            check.reused_id = .None
             check_identity(mut check, scene, identity, kind)
         },
     }

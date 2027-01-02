@@ -1,0 +1,202 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum HandoffField { Feature, Step, Invalid, Restore }
+
+priv struct HandoffForm {
+    feature_id: str = "value",
+    step: str = "1",
+    invalid: str = "",
+    restore: bool = false,
+    instance: bool = false,
+    focus: HandoffField = .Feature,
+    caret: u64 = 5,
+}
+
+priv fn handoff_form(check: core.ProposalCheck) -> HandoffForm {
+    HandoffForm { instance: check.verdict() == .Instance }
+}
+
+priv fn handoff_field_text(form: HandoffForm) -> str {
+    match form.focus {
+        .Feature => form.feature_id.clone(),
+        .Step => form.step.clone(),
+        .Invalid => form.invalid.clone(),
+        .Restore => "",
+    }
+}
+
+priv fn handoff_key(mut form: HandoffForm, key: u32, shift: bool) {
+    if !form.instance && form.focus != .Feature {
+        form.focus = .Feature
+        form.caret = form.feature_id.len()
+    }
+    if key == 0xff09 || key == 0xfe20 {
+        let fields: Vec<HandoffField> = if form.instance { [.Feature, .Step, .Invalid, .Restore] } else { [.Feature] }
+        form.focus = fields[search_index(fields, form.focus, !shift && key != 0xfe20)]
+        form.caret = handoff_field_text(form).len()
+        return
+    }
+    if form.instance && (key == 'F' || (key == 'f' && form.focus != .Feature)) {
+        form.restore = !form.restore
+        return
+    }
+    if form.focus == .Restore {
+        if key == 'r' || key == 'R' { form.restore = !form.restore }
+        if key == 0xff51 || key == 0xff53 { form.restore = key == 0xff53 }
+        return
+    }
+    let text = handoff_field_text(form)
+    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
+    if key == 0xff51 {
+        form.caret = if at == 0 { 0 } else { std.text.prev_grapheme(text, at) }
+        return
+    }
+    if key == 0xff53 {
+        form.caret = if at == text.len() { at } else { std.text.next_grapheme(text, at) }
+        return
+    }
+    if key == 0xff50 { form.caret = 0; return }
+    if key == 0xff57 { form.caret = text.len(); return }
+    if key == 0xff08 {
+        if at == 0 { return }
+        let previous = std.text.prev_grapheme(text, at)
+        text = "${text[0..previous]}${text[at..text.len()]}"
+        form.caret = previous
+    } else if key == 0xffff {
+        if at == text.len() { return }
+        let after = std.text.next_grapheme(text, at)
+        text = "${text[0..at]}${text[after..text.len()]}"
+        form.caret = at
+    } else {
+        let inserted = if key >= 32 && key <= 126 { std.text.from_scalar(key) }
+            else { numeric_key(key) ?? return }
+        text = "${text[0..at]}$inserted${text[at..text.len()]}"
+        form.caret = at + inserted.len()
+    }
+    match form.focus {
+        .Feature => form.feature_id = text,
+        .Step => form.step = text,
+        .Invalid => form.invalid = text,
+        .Restore => (),
+    }
+}
+
+priv fn handoff_options(form: HandoffForm, check: core.ProposalCheck, fields: core.BuildFields)
+    -> core.HandoffOptions fails { core.DraftError } {
+    let verdict = check.verdict()
+    if verdict == .Blocked { fail core.DraftError { message: "照合結果を確認してください" } }
+    let id = if fields.local_id is .Some(local) && fields.steam_app_id.is_none() { local.clone() }
+        else if fields.steam_app_id is .Some(app_id) && fields.local_id.is_none() { "steam-$app_id" }
+        else { fail core.DraftError { message: "ゲーム ID を確認してください" } }
+    let trainer = core.Trainer {
+        id, name: check.proposal.context.game_name.clone(), author: "local", license: "UNLICENSED",
+        language: "ja", version: core.Version { major: 0, minor: 0, patch: 0 },
+    }
+    let options = core.HandoffOptions { trainer, feature_id: form.feature_id.clone() }
+    // The result of the proposal check remains authoritative even if the
+    // form previously held editing options for an instance.
+    if verdict != .Instance { return options }
+    let step = form.step.trim()
+    if step.is_empty() { fail core.DraftError { message: "刻みを指定してください" } }
+    options.step = step.clone()
+    options.restore = form.restore
+    if !form.invalid.trim().is_empty() {
+        let identity = check.proposal.identity ?? fail core.DraftError { message: "識別用参照がありません" }
+        for token in std.text.split(form.invalid, ",") {
+            let value = core.scan_number(identity.kind, token.trim()) catch { e =>
+                fail core.DraftError { message: "無効な識別値  ${e.message}" }
+            }
+            options.invalid_identities.push(value)
+        }
+    }
+    options
+}
+
+priv fn handoff_id_text(game_id: str) -> str {
+    if game_id.starts_with("local:") { game_id[6..game_id.len()].clone() }
+    else if game_id.starts_with("steam:") { "steam-${game_id[6..game_id.len()]}" }
+    else { "未確認" }
+}
+
+priv fn handoff_field_display(form: HandoffForm, field: HandoffField, text: str, width: f64) -> str {
+    if form.focus != field { return text.clone() }
+    let at = std.text.floor_char_boundary(text, std.num.min(form.caret, text.len()))
+    let chars = std.num.max(1.0, (width - 24.0) / 9.0).to_u64()
+    let start = std.text.floor_char_boundary(text, if at < chars { 0u64 } else { at + 1 - chars })
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), std.num.max(at, start + chars - 1)))
+    "${text[start..at]}▏${text[at..end]}"
+}
+
+priv fn handoff_field(c: gui.Canvas, form: HandoffForm, field: HandoffField, r: gui.Rect,
+    name: str, value: str, enabled: bool, compact: bool)
+    needs { gui.Native } fails { gui.WindowError } {
+    let focused = enabled && form.focus == field
+    let text = if field == .Restore { value.clone() } else { handoff_field_display(form, field, value, r.width) }
+    if !compact {
+        search_form_field(c, r, name, text, focused, enabled)?
+        return
+    }
+    c.fill(r.x, r.y, r.width, r.height, 0.16, 0.18, 0.22)
+    if focused { c.fill(r.x, r.y, 3.0, r.height, 1.0, 0.36, 0.32) }
+    c.clip(r)
+    defer c.unclip()
+    c.text(r.x + 9.0, r.y + 10.0, name, 10.0, 0.64, 0.70, 0.78)?
+    c.text(r.x + 9.0, r.y + 24.0, if enabled { text } else { "—" }, 13.0, 0.93, 0.95, 0.98)?
+}
+
+priv fn paint_handoff(c: gui.Canvas, form: HandoffForm, check: core.ProposalCheck, message: str,
+    width: f64, height: f64) needs { gui.Native } fails { gui.WindowError } {
+    let compact = height < 420.0
+    let verdict = check.verdict()
+    let instance = verdict == .Instance
+    let status = match verdict {
+        .Instance => "識別可能",
+        .Display => "表示専用",
+        .Blocked => "未確認",
+    }
+    c.text(30.0, 143.0, "Studio 下書き作成", 19.0, 0.95, 0.97, 0.99)?
+    c.text(width - 135.0, 142.0, status, 14.0, 0.65, 0.88, 0.81)?
+    let context = check.proposal.context
+    watch_cell(c, 30.0, if compact { 159.0 } else { 170.0 }, width - 60.0,
+        "${context.game_name}    Trainer ID  ${handoff_id_text(context.game_id)}", 13.0)?
+    watch_cell(c, 30.0, if compact { 175.0 } else { 191.0 }, width - 60.0,
+        "0.0.0（下書き用）   author local   license UNLICENSED   language ja", 11.0)?
+    if !compact {
+        let bounds = if check.proposal.bounds is .Some(limits) && instance {
+            "${observation_text(.Ok(limits.min))} 〜 ${observation_text(.Ok(limits.max))}"
+        } else { "読み取りのみ" }
+        watch_cell(c, 30.0, 213.0, width - 60.0,
+            "機能  ${check.proposal.meaning}    ${type_label(check.proposal.value.kind)}    $bounds", 13.0)?
+    }
+    let field_y = if compact { 180.0 } else { 227.0 }
+    let field_height = if compact { 28.0 } else { 36.0 }
+    let gap = if compact { 3.0 } else { 8.0 }
+    let half = (width - 64.0) / 2.0
+    handoff_field(c, form, .Feature, gui.Rect { x: 28.0, y: field_y, width: half, height: field_height },
+        "機能 ID", form.feature_id, true, compact)?
+    handoff_field(c, form, .Step, gui.Rect { x: 36.0 + half, y: field_y, width: half, height: field_height },
+        "刻み", form.step, instance, compact)?
+    let second = field_y + field_height + gap
+    let identity_label = if instance && check.proposal.identity is .Some(identity) {
+        "無効な識別値（${type_label(identity.kind)}、カンマ区切り）"
+    } else { "無効な識別値" }
+    handoff_field(c, form, .Invalid, gui.Rect { x: 28.0, y: second, width: width - 56.0, height: field_height },
+        identity_label, form.invalid, instance, compact)?
+    let third = second + field_height + gap
+    let restoration = if form.restore { "許可" } else { "許可しない" }
+    handoff_field(c, form, .Restore, gui.Rect { x: 28.0, y: third, width: width - 56.0, height: field_height },
+        "復元（欄で R / ← →、Shift+F）", restoration, instance, compact)?
+    if !compact {
+        watch_cell(c, 30.0, third + field_height + 22.0, width - 60.0,
+            if instance { "変更に使用する刻みは許容範囲に合わせて指定してください。" }
+            else { "この判定では表示用機能を作成します。" }, 12.0)?
+        watch_cell(c, 30.0, third + field_height + 42.0, width - 60.0,
+            "Studio で保存版を作成して操作と再起動後の動作を検証します。", 12.0)?
+    }
+    if !message.is_empty() {
+        watch_cell(c, 30.0, height - 25.0, width - 60.0, message, 12.0)?
+    }
+    watch_cell(c, 30.0, height - 8.0, width - 60.0,
+        "Tab 欄移動    Enter 下書き確認    Esc 取消    F12 全停止", 12.0)?
+}

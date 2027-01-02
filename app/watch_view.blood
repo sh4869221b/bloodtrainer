@@ -182,7 +182,7 @@ priv fn paint_watches(c: gui.Canvas, watches: core.WatchList, cursor: u64, ident
     watch_cell(c, 30.0, height - 25.0, width - 60.0,
         "↑ ↓  項目選択    W  検索へ    P  停止・再開    H  履歴消去    Delete  監視解除", 12.0)?
     watch_cell(c, 30.0, height - 8.0, width - 60.0,
-        "S  保存    F6  保存一覧    J  識別用に指定・解除    T  一件を試験変更    R  復元", 12.0)?
+        "S 保存    F6 観測    J 識別用に指定・解除    T 一件を試験変更    R 復元    O 参照を作成    F7 参照案", 12.0)?
 }
 
 test "watch graph normalizes extreme finite values and nearby large integers safely" {

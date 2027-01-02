@@ -1,0 +1,167 @@
+namespace bloodtrainer
+
+@derive(Copy, Eq)
+priv enum RouteMode { Closed, Candidates, Form, Preview, Saved, Check, Handoff, Approve, Delete }
+
+priv struct RouteHistory {
+    id: i64,
+    pid: u64,
+    started: str,
+    check: core.ProposalCheck,
+}
+
+priv struct RoutePanel {
+    mode: RouteMode = .Closed,
+    busy: bool = false,
+    drawn: bool = false,
+    progress: core.ScanProgress = core.ScanProgress {},
+    watch: u64 = 0,
+    paths: Vec<core.RelativeRoute> = [],
+    selected: Option<u64> = .None,
+    actor: Option<u64> = .None,
+    identity: Option<core.RelativeRoute> = .None,
+    form: RouteForm = RouteForm {},
+    preview: Option<core.Proposal> = .None,
+    reading: Option<core.RouteReading> = .None,
+    saved: Vec<core.SavedProposal> = [],
+    history: Vec<RouteHistory> = [],
+    active: u64 = 0,
+    scene: core.ProposalScene = .Initial,
+    handoff: HandoffForm = HandoffForm {},
+    files: Vec<core.DraftFile> = [],
+    base: Option<core.DraftRevision> = .None,
+}
+
+priv fn disconnected_routes(panel: RoutePanel) -> RoutePanel {
+    let next = RoutePanel {}
+    for row in panel.history {
+        next.history.push(RouteHistory {
+            id: row.id, pid: row.pid, started: row.started.clone(), check: row.check.after_disconnect(),
+        })
+    }
+    next
+}
+
+priv fn close_routes(mut ui: Inspector) {
+    ui.routes.mode = .Closed
+    ui.routes.reading = .None
+    ui.routes.preview = .None
+    ui.routes.form = RouteForm {}
+    ui.routes.files.clear()
+    ui.routes.base = .None
+    ui.routes.saved.clear()
+    ui.routes.paths.clear()
+    ui.routes.selected = .None
+    ui.message = ""
+}
+
+priv fn route_request(mut ui: Inspector, move request: RouteJob) {
+    ui.next = .Some(.Route(request))
+    ui.routes.busy = true
+    ui.routes.drawn = false
+    ui.routes.reading = .None
+    ui.message = ""
+}
+
+priv fn start_routes(mut ui: Inspector) {
+    if ui.watch_cursor >= ui.watches.rows.len() { return }
+    if !(ui.subject is .Some(target) && target.build.is_some()) {
+        ui.message = "ビルドを確認できないため参照案を作成できません"
+        return
+    }
+    let index = ui.watch_cursor
+    ui.routes.mode = .Candidates
+    ui.routes.watch = index
+    ui.routes.progress = core.ScanProgress {}
+    ui.routes.selected = .None
+    route_request(mut ui, .Find(.Some(index)))
+}
+
+priv fn route_reply(mut ui: Inspector, move result: RouteResult) {
+    ui.routes.busy = false
+    ui.routes.drawn = false
+    match result {
+        .Paths(.Running(progress)) => {
+            ui.routes.progress = progress
+            route_request(mut ui, .Find(.None))
+        },
+        .Paths(.Complete(paths)) => {
+            ui.routes.paths = paths
+            ui.routes.selected = .None
+            ui.message = if ui.routes.paths.is_empty() { "候補なし。経路を手入力するか、調査メモとして残してください" }
+                else { "上下キーで比較する経路を選んでください" }
+        },
+        .Paths(.Cancelled) => { close_routes(mut ui); ui.message = "参照の探索を中止しました" },
+        .Sample(sample) => {
+            if ui.routes.mode == .Check {
+                let at = ui.routes.active
+                ui.routes.history[at].check.note_route_loss(ui.routes.scene, sample)
+            }
+            ui.routes.reading = .Some(sample)
+        },
+    }
+}
+
+priv fn route_index(previous: Option<u64>, count: u64, forward: bool) -> Option<u64> {
+    if count == 0 { return .None }
+    let .Some(index) = previous else { return .Some(if forward { 0 } else { count - 1 }) }
+    .Some(if forward { (index + 1) % count } else if index == 0 { count - 1 } else { index - 1 })
+}
+
+priv fn selected_route(panel: RoutePanel) -> Option<core.RelativeRoute> {
+    let i = panel.selected?
+    if i >= panel.paths.len() { return .None }
+    .Some(panel.paths[i].clone())
+}
+
+priv fn candidate_key(mut ui: Inspector, key: u32) {
+    if key == 0xff52 || key == 0xff54 {
+        let at = route_index(ui.routes.selected, ui.routes.paths.len(), key == 0xff54)
+        ui.routes.selected = at
+        let .Some(route) = selected_route(ui.routes) else { return }
+        let index = ui.routes.watch
+        route_request(mut ui, .Read { route, watch: .Some(index), identity: .None, actor: .None })
+    } else if key == 'j' {
+        let .Some(route) = selected_route(ui.routes) else { ui.message = "識別用の経路を選択してください"; return }
+        if route.kind.floating() || !(ui.routes.reading is .Some(reading) && reading.value.comparison == .Match) {
+            ui.message = "監視項目と一致した整数の経路を選んでください"
+            return
+        }
+        ui.routes.identity = .Some(route)
+        ui.routes.actor = .Some(ui.routes.watch)
+        close_routes(mut ui)
+        ui.message = "識別参照を選びました。対象の監視項目を選んで O"
+    } else if key == 'd' {
+        ui.routes.identity = .None
+        ui.routes.actor = .None
+        ui.message = "識別参照を解除しました"
+    } else if key == 0xff0d || key == 0xff8d {
+        ui.routes.mode = .Form
+        ui.routes.reading = .None
+        ui.message = ""
+    }
+}
+
+priv fn preview_route(mut ui: Inspector) fails { core.InvalidNumber } {
+    let .Some(target) = ui.subject else { return }
+    let index = ui.routes.watch
+    if index >= ui.watches.rows.len() { return }
+    let form = ui.routes.form
+    let kind = ui.watches.rows[index].kind
+    let route = if !form.path.trim().is_empty() { route_path(form.path, target.fields.executable, kind)? }
+        else { selected_route(ui.routes) ?? fail core.InvalidNumber { message: "経路を選択または手入力してください" } }
+    if form.meaning.trim().is_empty() || form.action.trim().is_empty() {
+        fail core.InvalidNumber { message: "値の意味とゲーム内で確認した操作を入力してください" }
+    }
+    if ui.routes.actor == .Some(index) { fail core.InvalidNumber { message: "識別用とは別の項目を選択してください" } }
+    let bounds = route_bounds(form, kind)?
+    let proposed = core.Proposal {
+        context: observation_context(target, ui.project), value: route.clone(), identity: ui.routes.identity.clone(),
+        meaning: form.meaning.clone(), action: form.action.clone(), bounds,
+    }
+    ui.routes.preview = .Some(proposed)
+    ui.routes.mode = .Preview
+    let identity = ui.routes.identity.clone()
+    let actor = ui.routes.actor
+    route_request(mut ui, .Read { route, watch: .Some(index), identity, actor })
+}

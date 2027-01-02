@@ -1,0 +1,128 @@
+namespace bloodtrainer
+
+priv fn route_game(start: str) -> core.RunningGame {
+    core.RunningGame {
+        pid: 17, start_ticks: start.clone(), executable: "/games/HarborRelay.exe", launch_order: "game_first",
+        route: "manual_runtime", proton_version: .None, runtime_version: .None, runtime_app_id: .None,
+    }
+}
+
+priv fn route_fixture(project: str) -> Inspector fails { core.InvalidNumber } {
+    let proposal = handoff_ui_proposal(true)?
+    proposal.context.project = project.clone()
+    let target = core.InspectTarget {
+        name: "Harbor Relay", game: route_game("20"), build: .Some("1.0.0.0"),
+        fields: core.BuildFields { local_id: .Some("harbor-relay"), executable: "HarborRelay.exe", builds: [] },
+    }
+    let ui = Inspector { project: project.clone(), subject: .Some(target.clone()),
+        layout: .Some(core.InspectLayout { target, base: 0x140000000, areas: [] }) }
+    ui.routes.history.push(RouteHistory { id: 31, pid: 17, started: "10", check: handoff_ui_check(proposal) })
+    ui.routes.mode = .Check
+    ui
+}
+
+test "saved reference comparisons never select the first path and a restart requires a later game of the same build" {
+    let ui = route_fixture("/tmp/draft")?
+    let row = ui.routes.history[0]
+    assert !scene_permitted(row, .Restart, route_game("10"))
+    assert !scene_permitted(row, .Restart, route_game("5"))
+    assert scene_permitted(row, .Load, route_game("10"))
+    assert scene_permitted(row, .Restart, route_game("20"))
+    let paths: Vec<core.RelativeRoute> = [row.check.proposal.value.clone()]
+    ui.routes.mode = .Candidates
+    route_reply(mut ui, .Paths(.Complete(paths)))
+    assert selected_route(ui.routes).is_none()
+    candidate_key(mut ui, 0xff54)
+    assert selected_route(ui.routes).is_some() && ui.routes.busy
+    let fresh = disconnected_routes(ui.routes)
+    assert fresh.mode == .Closed && fresh.paths.is_empty() && fresh.reading.is_none()
+    assert fresh.history[0].check.initial == .Match && fresh.history[0].check.load == .Match
+    assert fresh.history[0].check.restart == .Pending && fresh.history[0].check.verdict() == .Blocked
+    ui.routes = fresh
+    let item = ui.routes.history[0].check.proposal.clone()
+    ui.routes.saved = [core.SavedProposal { id: 31, proposal: item.clone() }]
+    ui.routes.mode = .Saved
+    saved_route_key(mut ui, 0xff0d)
+    assert ui.routes.mode == .Saved
+    saved_route_key(mut ui, 0xff54)
+    ui.routes.saved[0].proposal.context.build = "1.1.0.0"
+    saved_route_key(mut ui, 0xff0d)
+    assert ui.routes.mode == .Saved && !ui.message.is_empty()
+    ui.routes.saved[0].proposal = item
+    saved_route_key(mut ui, 0xff0d)
+    assert ui.routes.mode == .Check && ui.routes.scene == .Restart
+}
+
+test "cancelling reference discovery ignores late worker results and preserves completed observations and saved checks" {
+    let view = Desktop { probe: route_fixture("/tmp/draft")? }
+    view.probe.page.progress.count = 43
+    let gate = core.transfer_gate()
+    let ticket = gate.search.load(.Acquire)
+    view.probe.routes.mode = .Candidates
+    view.probe.routes.busy = true
+    view.probe.waiting = true
+    return_from_route(mut view.probe, gate)
+    let paths: Vec<core.RelativeRoute> = [view.probe.routes.history[0].check.proposal.value.clone()]
+    inspected(mut view, gate, .Route(.Paths(.Complete(paths))), ticket, 30)
+    assert view.probe.routes.mode == .Closed && view.probe.routes.paths.is_empty()
+    assert view.probe.next is .Some(.Cancel) && view.probe.page.progress.count == 43
+    assert view.probe.routes.history[0].check.verdict() == .Instance
+    close_inspector(mut view, gate, "ended")
+    assert view.probe.routes.history[0].check.verdict() == .Blocked
+    assert view.probe.watches.rows.is_empty() && view.probe.page.progress.count == 0
+}
+
+test "handoff requires a visible confirmation and does not overwrite files added during confirmation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-gui-handoff")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("draft")?
+        std.sys.Fs.make_dir_all(project)?
+        let ui = route_fixture(project)?
+        route_check_key(mut ui, 0xffc5)
+        prepare_handoff(mut ui, data)?
+        assert ui.routes.mode == .Approve
+        commit_handoff(mut ui, data)?
+        assert core.current_draft(data, project)?.is_none() && core.draft_files(project)?.is_empty()
+        ui.routes.drawn = true
+        std.sys.write_text("$project/README.md", "external")?
+        assert (try commit_handoff(mut ui, data)) is .Err(_)
+        let files = core.draft_files(project)?
+        assert files.len() == 1 && files[0].content == "external"
+        assert core.current_draft(data, project)?.is_none()
+        std.sys.Fs.remove("$project/README.md")?
+        prepare_handoff(mut ui, data)?
+        ui.routes.drawn = true
+        commit_handoff(mut ui, data)?
+        assert core.current_draft(data, project)? is .Some(draft) && draft.state == .Applied
+        assert core.draft_files(project)?.len() == 2
+        assert (try prepare_handoff(mut ui, data)) is .Err(_)
+    }
+}
+
+test "opening saved proposals without a game permits only individually confirmed deletion" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-gui-proposals")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("draft")?
+        let proposal = handoff_ui_proposal(false)?
+        proposal.context.project = project.clone()
+        let first = core.save_proposal(data, proposal)?
+        let _ = core.save_proposal(data, proposal)?
+        let ui = Inspector { project, archive_only: true }
+        show_routes(mut ui, data)
+        let gate = core.transfer_gate()
+        route_key(mut ui, gate, data, 0xff52, false)
+        route_key(mut ui, gate, data, 0xff0d, false)
+        assert ui.routes.mode == .Saved && ui.next.is_none()
+        route_key(mut ui, gate, data, 'd', false)
+        route_key(mut ui, gate, data, 'y', false)
+        assert ui.routes.saved.len() == 2
+        ui.routes.drawn = true
+        route_key(mut ui, gate, data, 'y', false)
+        assert ui.routes.saved.len() == 1 && ui.routes.saved[0].id == first
+        assert ui.routes.selected.is_none()
+    }
+}

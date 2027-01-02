@@ -1,0 +1,104 @@
+namespace bloodtrainer
+
+priv fn handoff_ui_proposal(bounded: bool) -> core.Proposal fails { core.InvalidNumber } {
+    let bounds: Option<core.Limits> = if bounded {
+        .Some(core.Limits { min: core.scan_number(.I32, "0")?, max: core.scan_number(.I32, "1000")? })
+    } else { .None }
+    core.Proposal {
+        context: core.ObservationContext {
+            project: "/tmp/harbor-project", game_id: "local:harbor-relay", game_name: "Harbor Relay", build: "1.0.0.0",
+        },
+        value: core.RelativeRoute { module: "HarborRelay.exe", offset: 0x8020, pointer_offsets: [4], kind: .I32 },
+        identity: .Some(core.RelativeRoute { module: "HarborRelay.exe", offset: 0x8010, kind: .U64 }),
+        meaning: "所持金", action: "購入する", bounds,
+    }
+}
+
+priv fn handoff_ui_check(proposal: core.Proposal) -> core.ProposalCheck {
+    let check = core.proposal_check(proposal)
+    check.initial = .Match
+    check.load = .Match
+    check.restart = .Match
+    check.a = .Match
+    check.b = .Match
+    check.return_a = .Match
+    check.reuse = .Match
+    check
+}
+
+test "handoff preserves typed instance options and uses explicitly provisional metadata" {
+    let check = handoff_ui_check(handoff_ui_proposal(true)?)
+    let fields = core.BuildFields { local_id: .Some("harbor-relay"), executable: "HarborRelay.exe", builds: [] }
+    let form = handoff_form(check)
+    assert form.instance
+    form.feature_id = "money"
+    form.step = "2"
+    form.invalid = "0, 18446744073709551615"
+    form.restore = true
+    let options = handoff_options(form, check, fields)?
+    assert options.trainer.id == "harbor-relay" && options.trainer.name == "Harbor Relay"
+    assert options.trainer.author == "local" && options.trainer.license == "UNLICENSED"
+    assert options.trainer.language == "ja" && options.trainer.version == core.Version { major: 0, minor: 0, patch: 0 }
+    assert options.feature_id == "money" && options.step == "2" && options.restore
+    assert options.invalid_identities == [core.Scalar { kind: .U64, bits: 0 },
+        core.Scalar { kind: .U64, bits: std.u64.MAX }]
+    form.invalid = "0,"
+    assert (try handoff_options(form, check, fields)) is .Err(_)
+    form.invalid = "-1"
+    assert (try handoff_options(form, check, fields)) is .Err(_)
+    form.invalid = "0"
+    form.step = ""
+    assert (try handoff_options(form, check, fields)) is .Err(_)
+}
+
+test "display-only handoff ignores modification options and Steam IDs use the draft convention" {
+    let proposal = handoff_ui_proposal(false)?
+    proposal.context.game_id = "steam:77"
+    let check = handoff_ui_check(proposal)
+    assert check.verdict() == .Display
+    let fields = core.BuildFields { steam_app_id: .Some(77), executable: "HarborRelay.exe", builds: [] }
+    let form = handoff_form(check)
+    assert !form.instance
+    handoff_key(mut form, 0xff09, false)
+    assert form.focus == .Feature
+    form.step = "invalid"
+    form.invalid = "invalid"
+    form.restore = true
+    let options = handoff_options(form, check, fields)?
+    assert options.trainer.id == "steam-77" && handoff_id_text(proposal.context.game_id) == "steam-77"
+    assert options.step == "1" && !options.restore && options.invalid_identities.is_empty()
+    let blocked = core.proposal_check(proposal)
+    assert (try handoff_options(form, blocked, fields)) is .Err(_)
+}
+
+test "handoff fields navigate in order and restoration toggles without swallowing feature ID letters" {
+    let form = handoff_form(handoff_ui_check(handoff_ui_proposal(true)?))
+    form.feature_id = "bu"
+    form.caret = 2
+    handoff_key(mut form, 'f', false)
+    handoff_key(mut form, 'f', false)
+    handoff_key(mut form, 'r', false)
+    assert form.feature_id == "buffr" && !form.restore
+    handoff_key(mut form, 0xff08, false)
+    assert form.feature_id == "buff"
+    handoff_key(mut form, 0xff09, false)
+    assert form.focus == .Step
+    handoff_key(mut form, 0xff08, false)
+    handoff_key(mut form, '2', false)
+    assert form.step == "2"
+    handoff_key(mut form, 0xff09, false)
+    assert form.focus == .Invalid
+    let invalid: Vec<u32> = ['0', ',', ' ', '9']
+    for key in invalid { handoff_key(mut form, key, false) }
+    assert form.invalid == "0, 9"
+    handoff_key(mut form, 0xff09, false)
+    assert form.focus == .Restore
+    handoff_key(mut form, 'r', false)
+    assert form.restore
+    handoff_key(mut form, 0xff51, false)
+    assert !form.restore
+    handoff_key(mut form, 0xfe20, true)
+    assert form.focus == .Invalid
+    handoff_key(mut form, 'F', true)
+    assert form.restore
+}

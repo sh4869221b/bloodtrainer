@@ -1,0 +1,18 @@
+namespace bloodtrainer
+
+priv enum RouteJob {
+    Find(Option<u64>),
+    Read { route: core.RelativeRoute, watch: Option<u64>, identity: Option<core.RelativeRoute>, actor: Option<u64> },
+}
+
+priv enum RouteResult { Paths(core.RouteStep), Sample(core.RouteReading) }
+
+priv fn route_job(mut job: core.Inspection, library: core.Library, command: RouteJob,
+    cancel: std.sync.Atomic<u64>, ticket: u64) -> RouteResult
+    needs { std.sys.Fs, std.sys.Clock } fails { core.InvalidNumber, core.GameError } {
+    match command {
+        .Find(index) => .Paths(job.find_routes(library, index, cancel, ticket)?),
+        .Read { route, watch, identity, actor } => .Sample(
+            job.evaluate_routes(library, route, watch, identity, actor, cancel, ticket)?),
+    }
+}

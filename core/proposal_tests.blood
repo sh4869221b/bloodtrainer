@@ -83,6 +83,17 @@ test "live route comparison requires a real restart and reuse of an observed loc
     sample.value.comparison = .Mismatch
     fresh.record_reading(.Restart, sample, .Match, true)?
     assert fresh.restart == .Mismatch && fresh.verdict() == .Blocked
+    let stale = next.clone()
+    stale.note_route_loss(.Reuse, RouteReading { value: RouteSample {} })
+    assert stale.verdict() == .Blocked && stale.reuse == .Missing
+    let without_id = next.clone()
+    sample.value.comparison = .Pending
+    without_id.note_route_loss(.Reuse, RouteReading { value: sample.value })
+    assert without_id.verdict() == .Display && without_id.identity_issue == .Missing
+    let repeated = next.clone()
+    repeated.record_reading(.A, sample, .Match, true)?
+    assert repeated.scene_addresses.len() == 1 && repeated.b == .Pending && repeated.reuse == .Pending
+    assert repeated.verdict() == .Display
     next.proposal.bounds = .None
     assert next.verdict() == .Display
 }

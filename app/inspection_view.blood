@@ -57,6 +57,16 @@ priv fn paint_candidates(c: gui.Canvas, ui: Inspector, width: f64, height: f64)
 priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
     needs { gui.Native } fails { gui.WindowError } {
     let ui = view.probe
+    if ui.routes.mode is .Saved | .Delete { paint_saved_routes(c, ui, width, height)?; return }
+    if ui.routes.mode != .Closed {
+        c.text(28.0, 96.0, "Inspector    /    参照案", 21.0, 0.98, 0.98, 1.0)?
+        if ui.subject is .Some(game) {
+            watch_cell(c, 282.0, 95.0, width - 310.0,
+                "${game.name}      Build ${game.build ?? "未確認"}      PID ${game.game.pid}     読み取り専用")?
+        }
+        paint_routes(c, ui, width, height)?
+        return
+    }
     if ui.browsing { paint_archive(c, ui.archive, width, height)?; return }
     c.text(28.0, 96.0, "Inspector", 23.0, 0.98, 0.98, 1.0)?
     let .Some(target) = ui.subject else {
@@ -134,5 +144,5 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
     paint_candidates(c, ui, width, height)?
     c.text(28.0, height - 40.0, label(ui.message, 128), 14.0, 0.99, 0.76, 0.56)?
     let back = if ui.standalone.is_some() { "" } else { "     I  管理画面" }
-    c.text(28.0, height - 15.0, "↑ ↓  選択    PgUp / PgDn  移動    M  監視に追加    W  監視一覧    F6  保存一覧$back", 13.0, 0.75, 0.80, 0.86)?
+    c.text(28.0, height - 15.0, "↑ ↓ 選択    PgUp / PgDn 移動    M 監視に追加    W 監視一覧    F6 観測    F7 参照案$back", 13.0, 0.75, 0.80, 0.86)?
 }

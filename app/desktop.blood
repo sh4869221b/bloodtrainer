@@ -245,7 +245,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             if input is .Key { key, pressed, shift, .. } && pressed {
                 if view.probe.visible && !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
                     (key != 0xff1b || view.probe.scanning || view.probe.bounds.is_some() || view.probe.standalone.is_none() ||
-                    view.probe.browsing || view.probe.saving.is_some() || view.probe.watching) {
+                    view.probe.browsing || view.probe.saving.is_some() || view.probe.watching || view.probe.routes.mode != .Closed) {
                     inspector_key(mut view, engine, key, shift, now, data)
                 } else if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
                     confirm_click(mut view)
@@ -293,6 +293,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
             window.present_layout(move canvas, view.pointer.revision())?
             if view.probe.visible && !view.previous_exit && view.session.stopping == .Ready {
                 trial_drawn(mut view.probe)
+                if view.probe.routes.mode != .Closed && !view.probe.routes.busy { view.probe.routes.drawn = true }
             }
             if view.confirmation == .Pending { view.pointer.confirmation_drawn() }
             view.redraw = false

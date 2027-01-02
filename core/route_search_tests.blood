@@ -62,3 +62,39 @@ test "route discovery charges the current scan and rejects incomplete candidate 
     assert (try route_budget(SCAN_MEMORY_LIMIT, "Game.exe", 1)) is .Err(_)
     assert (try route_budget(0, "Game.exe", std.u64.MAX)) is .Err(_)
 }
+
+test "cancelling after a pointer block or exhausting the route budget discards the unfinished list" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let .Some(regions) = mapped_regions("1000-101000 rw-p 00000000 00:00 0\n200000-200100 rw-p 00000000 00:00 0") else { assert false; return }
+        let image = data_area(regions[0], 0x1000, 0x101000, true, true)
+        let heap = data_area(regions[1], 0x200000, 0x200100, false, true)
+        let bytes = std.bytes.Bytes.zeroed(0x101000)
+        for i in 0u64..131072 { bytes.put_u64_le(0x1000 + i*8, 0x200000) }
+        std.sys.Fs.write("/mem", std.bytes.Bytes.into_vec(move bytes))?
+        let fd = std.sys.Fs.open("/mem", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let target = InspectTarget {
+            game: sample_selection("18").game,
+            fields: BuildFields { executable: "Game.exe", local_id: .Some("game"), builds: [] },
+            name: "Game", build: .Some("1"),
+        }
+        let job = inspection(InspectLayout { target, base: 0x1000, areas: [image, heap] })
+        job.watches.rows.push(Watch { address: 0x200004, kind: .I32, current: .Ok(integer_value(.I32, "12")?) })
+        let signal = std.sync.Atomic.new(8u64)
+        let interrupted = job.route_search(0)?
+        route_block(mut interrupted, job.layout, regions, fd, 0)?
+        assert interrupted.candidates.len() == 8192
+        let _ = signal.fetch_add(1u64, .AcqRel)
+        assert interrupted.step(job, Library {}, signal, 8)? is .Cancelled && interrupted.candidates.is_empty()
+        let limited = job.route_search(0)?
+        let rejected = false
+        while limited.area_index < job.layout.areas.len() {
+            route_block(mut limited, job.layout, regions, fd, 0) catch {
+                InvalidNumber { .. } => { rejected = true; break },
+                _ => ?,
+            }
+        }
+        assert rejected && limited.progress.processed < limited.progress.total
+        assert job.watches.rows[0].current == .Ok(integer_value(.I32, "12")?)
+    }
+}

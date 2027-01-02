@@ -46,7 +46,8 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
             let button = gui.Rect { x: width - 221.0, y: height - 48.0, width: 193.0, height: 34.0 }
             layout.widgets.push(widget(RESTORE_BUTTON, button, .Action))
         }
-    } else if view.probe.visible && (view.probe.watching || view.probe.browsing || view.probe.bounds.is_some()) {
+    } else if view.probe.visible && (view.probe.watching || view.probe.browsing || view.probe.bounds.is_some() ||
+        view.probe.routes.mode != .Closed) {
         // The candidate list underneath a different view cannot receive input.
     } else if view.probe.visible {
         let (first, end) = inspector_rows(view.probe, height)
