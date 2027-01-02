@@ -35,12 +35,11 @@ priv fn browse(mut view: Desktop) {
     }
 }
 
-priv fn refresh_browser(mut view: Desktop, move games: core.Library, definitions: [core.Definition]) {
+priv fn refresh_browser(mut view: Desktop, move games: core.Library, definitions: [core.Definition],
+    versions: [core.LibraryVersion]) {
     reset_pointer(mut view)
     view.browser.waiting = false
-    // A --file version is never an installed or a published version.
-    // Without a catalog the view shows those columns as unavailable.
-    library_refresh(mut view.browser.list, games, definitions, [])
+    library_refresh(mut view.browser.list, games, definitions, versions)
     view.redraw = true
 }
 
@@ -83,6 +82,10 @@ priv fn browser_action(mut view: Desktop, mut window: gui.Window, gate: core.Tra
     view.redraw = true
     match action {
         .None => (),
+        .ReleaseAll => {
+            release_all(mut view, gate, now)
+            view.browser.list.notice = if view.session.stopping == .Ready { "全固定を解除しました" } else { "全固定を解除中" }
+        },
         .Close => { browser_cancel(mut view.browser); reset_pointer(mut view) },
         .Refresh => { view.browser.requested = true; view.browser.list.notice = "ゲームを再検出中" },
         .SelectDefinition(index) => {

@@ -6,14 +6,6 @@ priv enum LibraryFilter { All, Installed, Update, Check }
 @derive(Copy, Eq)
 priv enum LibraryFocus { Search, Filter, Games }
 
-priv struct LibraryVersion {
-    game_id: str,
-    definition_id: str,
-    name: str,
-    installed: Option<core.Version> = .None,
-    published: Option<core.Version> = .None,
-}
-
 /// A snapshot from Core for display only. Looking at a different row neither
 /// creates a session nor changes which definition owns the current one.
 priv struct LibraryActivity {
@@ -34,6 +26,7 @@ priv struct LibraryPanel {
 
 @derive(Eq)
 priv struct LibraryKey {
+    source_id: str = "",
     game_id: str,
     definition_id: str = "",
     definition_index: Option<u64> = .None,
@@ -107,8 +100,6 @@ priv fn game_installations(library: core.Library) -> Vec<LibraryInstallation> {
     result
 }
 
-priv fn version_key(game_id: str, definition_id: str) -> str { "$game_id/$definition_id" }
-
 priv fn library_item(game: LibraryInstallation, key: LibraryKey) -> LibraryItem {
     LibraryItem {
         key: key.clone(), name: game.name.clone(), executable: game.executable.clone(),
@@ -116,28 +107,22 @@ priv fn library_item(game: LibraryInstallation, key: LibraryKey) -> LibraryItem 
     }
 }
 
-priv fn use_version_info(mut item: LibraryItem, versions: LibraryVersion) {
+priv fn use_version_info(mut item: LibraryItem, versions: core.LibraryVersion) {
     item.registry_known = true
     item.installed = versions.installed
     item.published = versions.published
 }
 
 priv fn searchable(mut item: LibraryItem) {
-    item.search_text = std.text.ascii_lower_str("${item.name} ${item.key.game_id} ${item.definition_name} ${item.key.definition_id}")
+    item.search_text = std.text.ascii_lower_str("${item.name} ${item.key.game_id} ${item.definition_name} ${item.key.definition_id} ${item.key.source_id}")
 }
 
 priv fn make_library_rows(library: core.Library, definitions: [core.Definition],
-    versions: [LibraryVersion]) -> Vec<LibraryItem> {
+    versions: [core.LibraryVersion]) -> Vec<LibraryItem> {
     let installations = game_installations(library)
     let games = Map.new<str, u64>()
     for i in 0..installations.len() { games.insert(installations[i].id.clone(), i) }
-    let releases = Map.new<str, u64>()
-    for i in 0..versions.len() {
-        let row = versions[i]
-        releases.insert(version_key(row.game_id, row.definition_id), i)
-    }
     let covered = Set.new<str>()
-    let represented = Set.new<str>()
     let rows: Vec<LibraryItem> = []
     for i in 0..definitions.len() {
         let def = definitions[i]
@@ -153,20 +138,17 @@ priv fn make_library_rows(library: core.Library, definitions: [core.Definition],
         row.file_version = .Some(def.trainer.version)
         row.supported = def.game.builds.clone()
         row.features = def.features.clone()
-        let release = version_key(id, def.trainer.id)
-        if releases.get_cloned(release) is .Some(index) { use_version_info(mut row, versions[index]) }
+        // A file with the same ID does not acquire a catalog's identity or version.
         let _ = covered.insert(id.clone())
-        let _ = represented.insert(release)
         searchable(mut row)
         rows.push(row)
     }
     for release in versions {
-        if !represented.insert(version_key(release.game_id, release.definition_id)) { continue }
         let game = if games.get_cloned(release.game_id) is .Some(i) { installations[i].clone() }
             else { LibraryInstallation { id: release.game_id.clone(), name: release.name.clone() } }
         let name = if release.name.is_empty() { release.definition_id.clone() } else { release.name.clone() }
         let row = library_item(game, LibraryKey {
-            game_id: release.game_id.clone(), definition_id: release.definition_id.clone(),
+            source_id: release.source_id.clone(), game_id: release.game_id.clone(), definition_id: release.definition_id.clone(),
         })
         row.definition_name = name
         use_version_info(mut row, release)
@@ -258,7 +240,7 @@ priv fn library_search_changed(mut list: LibraryList) {
 }
 
 priv fn library_refresh(mut list: LibraryList, library: core.Library, definitions: [core.Definition],
-    versions: [LibraryVersion]) {
+    versions: [core.LibraryVersion]) {
     let preferred = library_chosen_key(list)
     list.rows = make_library_rows(library, definitions, versions)
     list.warnings = library.warnings.clone()
@@ -280,7 +262,7 @@ priv fn library_refresh(mut list: LibraryList, library: core.Library, definition
     }
 }
 
-priv fn open_library(mut list: LibraryList, library: core.Library, definitions: [core.Definition], versions: [LibraryVersion]) {
+priv fn open_library(mut list: LibraryList, library: core.Library, definitions: [core.Definition], versions: [core.LibraryVersion]) {
     list.visible = true
     list.detail = false
     list.detail_row = .None

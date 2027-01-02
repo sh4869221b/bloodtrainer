@@ -1,0 +1,95 @@
+namespace core
+
+pub struct LibraryVersion {
+    pub source_id: str,
+    pub game_id: str,
+    pub definition_id: str,
+    pub name: str,
+    pub installed: Option<Version> = .None,
+    pub published: Option<Version> = .None,
+}
+
+@derive(Show)
+pub struct LibraryVersionError { pub message: str }
+
+priv fn version_field(row: bsqlite.OutRow, index: u64, field: str) -> str fails { LibraryVersionError } {
+    let message = "版情報の $field が不正です"
+    let value = row.vals[index].as_str() ?? fail LibraryVersionError { message: message.clone() }
+    if value.trim().is_empty() || value.contains("\0") { fail LibraryVersionError { message } }
+    value.clone()
+}
+
+priv fn check_version_game_id(id: str) fails { LibraryVersionError } {
+    let invalid = LibraryVersionError { message: "版情報の game_id が不正です" }
+    if id.starts_with("steam:") {
+        let number = std.num.parse_u64(id[6..id.len()]) ?? fail invalid
+        if number > 0 && number <= 4294967295 && id == "steam:$number" { return }
+    }
+    if id.starts_with("local:") {
+        validate_id(id[6..id.len()]) catch { _ => fail invalid }
+        return
+    }
+    fail invalid
+}
+
+/// Read the currently installed and published release, one row per source,
+/// game and definition. Either relation can be a table or view exposing
+/// source_id, game_id, definition_id, name and version (all nonempty TEXT).
+/// The producer selects the current release before publishing these rows.
+pub fn library_versions(data_home: str) -> Vec<LibraryVersion>
+    needs { std.sys.Fs } fails { LibraryVersionError } {
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => fail LibraryVersionError { message: e.kind.message() } }
+    if !exists { return [] }
+    let rows = try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let tables = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name IN ('installed_packages', 'catalog_releases')")?
+        let installed = false
+        let published = false
+        for row in tables.rows {
+            if row.vals[0].as_str() == .Some("installed_packages") { installed = true }
+            if row.vals[0].as_str() == .Some("catalog_releases") { published = true }
+        }
+        if !installed && !published { return [] }
+        let columns = "source_id, game_id, definition_id, name, version"
+        let local = "SELECT $columns, 0 AS published FROM installed_packages"
+        let catalog = "SELECT $columns, 1 AS published FROM catalog_releases"
+        let query = if installed && published { "$local UNION ALL $catalog" }
+            else if installed { local.clone() } else { catalog.clone() }
+        db.query("$query ORDER BY 1, 2, 3, 6")?
+    } catch { e => fail LibraryVersionError { message: bsqlite.error_text(e) } }
+    let result: Vec<LibraryVersion> = []
+    let indices = Map.new<str, u64>()
+    for row in rows.rows {
+        let source_id = version_field(row, 0, "source_id")?
+        let game_id = version_field(row, 1, "game_id")?
+        let definition_id = version_field(row, 2, "definition_id")?
+        let name = version_field(row, 3, "name")?
+        let text = version_field(row, 4, "version")?
+        check_version_game_id(game_id)?
+        check_id(definition_id, "definition_id") catch { _ => fail LibraryVersionError { message: "版情報の definition_id が不正です" } }
+        let version = release_version(text) catch { _ => fail LibraryVersionError { message: "版情報の version が不正です" } }
+        let published = row.vals[5].as_i64() == .Some(1)
+        let key = "$source_id\0$game_id\0$definition_id"
+        let index = if indices.get_cloned(key) is .Some(i) { i } else {
+            let i = result.len()
+            indices.insert(key, i)
+            result.push(LibraryVersion { source_id, game_id, definition_id, name: name.clone() })
+            i
+        }
+        if published {
+            if result[index].published.is_some() {
+                fail LibraryVersionError { message: "配布版の現行情報が重複しています" }
+            }
+            result[index].name = name.clone()
+            result[index].published = .Some(version)
+        } else {
+            if result[index].installed.is_some() {
+                fail LibraryVersionError { message: "導入版の現行情報が重複しています" }
+            }
+            result[index].installed = .Some(version)
+        }
+    }
+    result
+}

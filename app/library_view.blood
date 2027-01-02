@@ -1,7 +1,7 @@
 namespace bloodtrainer
 
 priv enum LibraryAction {
-    None, Close, Refresh, SelectDefinition(u64), History(str), PanelItem(u64), Output, Mode, Text(gui.TextAction),
+    None, Close, Refresh, ReleaseAll, SelectDefinition(u64), History(str), PanelItem(u64), Output, Mode, Text(gui.TextAction),
 }
 
 priv const LIBRARY_START: u64 = 0x1000000
@@ -91,6 +91,7 @@ priv fn library_key(mut list: LibraryList, key: u32, modifiers: gui.TextModifier
         if action == .Handled { library_search_changed(mut list) }
         return .Text(action)
     }
+    if key == 'u' && !modifiers.ctrl && !library_searching(list) { return .ReleaseAll }
     if !modifiers.ctrl && key == 0xffc2 { return .Refresh } // F5
     if list.detail { return if modifiers.ctrl { .None } else { library_detail_key(mut list, key) } }
     if !modifiers.ctrl {
@@ -391,7 +392,8 @@ priv fn paint_library_list(c: gui.Canvas, list: LibraryList, width: f64, height:
         let active = if library_active(item, list.activity).is_some() { "◆ " } else { "" }
         let name = if item.definition_name.is_empty() || item.definition_name == item.name { item.name.clone() }
             else { "${item.name} / ${item.definition_name}" }
-        watch_cell(c, 40.0, y + 18.0, width * 0.51 - 45.0, "$active$name", 15.0)?
+        let source = if item.key.source_id.is_empty() { "" } else { "   /   ${item.key.source_id}" }
+        watch_cell(c, 40.0, y + 18.0, width * 0.51 - 45.0, "$active$name$source", 15.0)?
         paint_library_status(c, status, width * 0.51, y + 18.0, width * 0.25 - 4.0, build_status_label(status))?
         watch_cell(c, width * 0.76, y + 18.0, width * 0.24 - 28.0, library_connection_text(item, list.activity), 12.0)?
         watch_cell(c, 40.0, y + 33.0, width * 0.62 - 45.0, library_versions_text(item), 12.0)?
@@ -500,7 +502,7 @@ priv fn paint_library_detail(c: gui.Canvas, list: LibraryList, row: LibraryItem,
     let marker = if active.is_some() { "使用中の定義" } else { "閲覧のみ" }
     watch_cell(c, 28.0, 90.0, width * 0.72 - 28.0, row.name, 22.0)?
     watch_cell(c, width * 0.72, 90.0, width * 0.28 - 28.0, marker, 13.0)?
-    watch_cell(c, 28.0, 110.0, w, "${row.key.game_id}   ${row.key.definition_id}   ${row.executable}", 13.0)?
+    watch_cell(c, 28.0, 110.0, w, "${row.key.game_id}   ${row.key.definition_id}   ${row.executable}   ${row.key.source_id}", 13.0)?
     paint_library_button(c, library_nav_rect(width, 0), "Esc 戻る")?
     paint_library_button(c, library_nav_rect(width, 1), if list.feature_page { "Tab 概要" } else { "Tab 機能" })?
     paint_library_button(c, library_nav_rect(width, 2), "H 履歴")?

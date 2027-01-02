@@ -90,7 +90,7 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
     if before != view.session.stopping { view.redraw = true }
     if engine.replies.try_recv() is .Ok(reply) {
         match reply {
-            .Library(games) => refresh_browser(mut view, move games, definitions),
+            .Library { games, versions } => refresh_browser(mut view, move games, definitions, versions),
             .Trial { id, reply } => trial_done(mut view, engine.gate, id, move reply, now),
             .Inspected { result, ticket } => inspected(mut view, engine.gate, move result, ticket, now),
             .Detected(report) => if definition is .Some(def) { receive(mut view, engine.gate, def, move report, now) },

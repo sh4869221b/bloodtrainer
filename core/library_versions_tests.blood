@@ -1,0 +1,81 @@
+namespace core
+
+test "reading release versions does not create a database or missing relations" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-library-versions-empty")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        assert library_versions(data)?.is_empty()
+        assert !std.sys.Fs.exists(data)?
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE local_games (id TEXT)")?
+        }
+        assert library_versions(data)?.is_empty()
+        let db = bsqlite.Database.open(database_path(data))?
+        defer bsqlite.Database.close(move db)
+        assert db.query("SELECT name FROM sqlite_master WHERE name IN ('installed_packages','catalog_releases')")?.rows.is_empty()
+    }
+}
+
+test "library version metadata keeps matching definition IDs from different sources independent" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-library-versions")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE installed_packages (source_id TEXT, game_id TEXT, definition_id TEXT, name TEXT, version TEXT)")?
+            let _ = db.exec("INSERT INTO installed_packages VALUES ('local','steam:7','relay','Local','2.0.0'), ('official','steam:7','relay','Older title','1.9.0')")?
+        }
+        let installed_only = library_versions(data)?
+        assert installed_only.len() == 2 && installed_only[0].source_id == "local" && installed_only[0].published.is_none()
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE catalog (source_id TEXT, game_id TEXT, definition_id TEXT, name TEXT, version TEXT)")?
+            let _ = db.exec("INSERT INTO catalog VALUES ('official','steam:7','relay','Relay','1.10.0'), ('peer','steam:7','relay','Peer relay','3.0.0')")?
+            let _ = db.exec("CREATE VIEW catalog_releases AS SELECT source_id, game_id, definition_id, name, version FROM catalog")?
+        }
+        let versions = library_versions(data)?
+        assert versions.len() == 3
+        assert versions[0].source_id == "local" && versions[0].installed.is_some() && versions[0].published.is_none()
+        let official = versions[1]
+        assert official.source_id == "official" && official.name == "Relay" && official.definition_id == "relay"
+        assert official.published.get()? > official.installed.get()?
+        assert official.installed == .Some(Version { major: 1, minor: 9, patch: 0 })
+        assert official.published == .Some(Version { major: 1, minor: 10, patch: 0 })
+        assert versions[2].source_id == "peer" && versions[2].installed.is_none() && versions[2].published.is_some()
+    }
+}
+
+test "invalid or duplicate current rows and unreadable storage produce an explicit error" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-library-version-errors")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE catalog_releases (source_id TEXT, game_id TEXT, definition_id TEXT, name TEXT, version TEXT)")?
+            let _ = db.exec("INSERT INTO catalog_releases VALUES ('a','local:relay','one','Relay','broken')")?
+        }
+        let .Err(invalid) = try library_versions(data) else { assert false; return }
+        assert invalid.message.contains("version")
+        {
+            let db = bsqlite.Database.open_rw(database_path(data))?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE catalog_releases SET version = '1.2.3'")?
+            let _ = db.exec("INSERT INTO catalog_releases VALUES ('a','local:relay','one','Relay','1.2.4')")?
+        }
+        let .Err(duplicate) = try library_versions(data) else { assert false; return }
+        assert duplicate.message.contains("重複")
+        let corrupt = temp.join("corrupt")?
+        std.sys.Fs.make_dir_all(storage_data_dir(corrupt))?
+        std.sys.write_text(database_path(corrupt), "broken sqlite")?
+        let .Err(error) = try library_versions(corrupt) else { assert false; return }
+        assert !error.message.is_empty()
+    }
+}

@@ -20,10 +20,10 @@ test "registry filters distinguish file versions from installed and released def
     ], local: [core.LocalGame { local_id: "port", executable: "/port/Game.exe", available: true }] }
     let def = library_test_local("port", "港のゲーム")
     let versions = [
-        LibraryVersion { game_id: "steam:7", definition_id: "one", name: "One",
+        core.LibraryVersion { source_id: "sample", game_id: "steam:7", definition_id: "one", name: "One",
             installed: .Some(core.Version { major: 1, minor: 9, patch: 0 }),
             published: .Some(core.Version { major: 1, minor: 10, patch: 0 }) },
-        LibraryVersion { game_id: "steam:7", definition_id: "two", name: "Two",
+        core.LibraryVersion { source_id: "sample", game_id: "steam:7", definition_id: "two", name: "Two",
             installed: .Some(core.Version { major: 2, minor: 0, patch: 0 }),
             published: .Some(core.Version { major: 1, minor: 9, patch: 0 }) },
     ]
@@ -167,4 +167,32 @@ test "minimum-sized detail features have nonoverlapping click regions above the 
     assert library_test_click(mut list, layout, LIBRARY_ROWS + 2) is .PanelItem(0)
     assert library_test_click(mut list, layout, LIBRARY_OUTPUT) is .Output
     assert library_test_click(mut list, layout, LIBRARY_MODE) is .Mode
+}
+
+test "the all-release shortcut survives browsing but remains text while searching" {
+    let list = LibraryList { visible: true }
+    assert library_key(mut list, 'u', gui.TextModifiers {}) is .Text(.Handled)
+    assert list.search.text == "u"
+    list.focus = .Filter
+    assert library_key(mut list, 'u', gui.TextModifiers {}) is .ReleaseAll
+    list.focus = .Games
+    assert library_key(mut list, 'u', gui.TextModifiers {}) is .ReleaseAll
+    list.detail = true
+    assert library_key(mut list, 'u', gui.TextModifiers {}) is .ReleaseAll
+}
+
+test "the file and two sources with matching IDs stay distinct in the list" {
+    let def = library_test_local("port", "港")
+    let release = core.LibraryVersion { source_id: "a", game_id: "local:port", definition_id: "port", name: "港",
+        installed: .Some(def.trainer.version), published: .None }
+    let other = release.clone()
+    other.source_id = "b"
+    let list = LibraryList {}
+    open_library(mut list, core.Library {}, [def], [release, other])
+    assert list.rows.len() == 3
+    list.filter = .Installed
+    library_search_changed(mut list)
+    assert list.matches.len() == 2
+    assert list.rows[list.matches[0]].key.source_id != list.rows[list.matches[1]].key.source_id
+    for index in list.matches { assert list.rows[index].key.definition_index.is_none() }
 }

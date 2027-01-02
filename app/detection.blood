@@ -56,7 +56,7 @@ priv enum Task {
 }
 
 priv enum Update {
-    Library(core.Library),
+    Library { games: core.Library, versions: Vec<core.LibraryVersion> },
     Trial { id: u64, reply: TrialReply },
     Inspected { result: InspectUpdate, ticket: u64 },
     Detected(Detection),
@@ -92,7 +92,12 @@ priv fn engine_worker(engine: Engine, home: str, data: str, definition: Option<c
         let job = engine.requests.recv() ?? break
         if job is .Finish { break }
         if job is .Library {
-            if engine.replies.try_send(.Library(core.discover(home, data))).is_err() { break }
+            let games = core.discover(home, data)
+            let versions = core.library_versions(data) catch { e => {
+                games.warnings.push(core.Warning { path: "library.sqlite3", reason: e.message })
+                []
+            } }
+            if engine.replies.try_send(.Library { games, versions }).is_err() { break }
             continue
         }
         if job is .Trial { work, choice } {
