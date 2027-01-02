@@ -16,6 +16,7 @@ typedef struct {
     bool locked;
     unsigned clicks;
     unsigned keys;
+    volatile int32_t displayed_money;
     const char *notice;
     ULONGLONG notice_end;
 } Harbor;

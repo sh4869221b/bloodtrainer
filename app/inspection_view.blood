@@ -80,7 +80,9 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
     }
     let build = target.build ?? "未確認"
     let game = target.game
-    let mode = if ui.layout.is_some() { "読み取り専用" } else { "接続確認" }
+    let mode = if ui.trial.is_some() || ui.submitted.is_some() || (view.session.active is .Some(work) && work.kind == .Trial) {
+        "一件の試験変更"
+    } else if ui.layout.is_some() { "読み取り専用" } else { "接続確認" }
     c.text(164.0, 94.0, "${label(target.name, 34)}   /   ${label(target.fields.executable, 36)}", 15.0, 0.85, 0.89, 0.94)?
     c.text(width - 149.0, 94.0, mode, 14.0, 0.58, 0.91, 0.79)?
     c.text(29.0, 122.0, "Build  $build      PID  ${game.pid}      ${game.route}  /  ${game.launch_order}", 13.0, 0.70, 0.77, 0.85)?
@@ -96,7 +98,8 @@ priv fn paint_inspector(c: gui.Canvas, view: Desktop, width: f64, height: f64)
         return
     }
     if ui.saving is .Some(point) { paint_save(c, point, ui.message, width)?; return }
-    if ui.watching { paint_watches(c, ui.watches, ui.watch_cursor, ui.message, width, height)?; return }
+    if ui.trial is .Some(form) { paint_trial(c, form, build, ui.message, width, height)?; return }
+    if ui.watching { paint_watches(c, ui.watches, ui.watch_cursor, ui.identity, ui.message, width, height)?; return }
     if ui.bounds is .Some(editor) {
         paint_area(c, editor, ui.message, width)?
         return

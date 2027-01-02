@@ -1,0 +1,210 @@
+namespace core
+
+pub struct TrialChoice {
+    pub index: u64,
+    pub address: u64,
+    pub kind: ValueType,
+    pub observed: Scalar,
+    pub requested: Scalar,
+    pub bounds: Limits,
+    pub allow_restore: bool,
+    pub identity: Option<u64> = .None,
+    pub identity_address: Option<u64> = .None,
+    pub expected_identity: Option<Scalar> = .None,
+    pub restoring: bool = false,
+}
+
+@derive(Eq)
+pub struct TrialOrigin {
+    pub original: Scalar,
+    pub bounds: Limits,
+    pub identity_address: u64,
+    pub identity: Scalar,
+}
+
+priv fn invalid_trial() -> InvalidNumber {
+    InvalidNumber { message: "候補または識別値が変わりました。再取得してください" }
+}
+
+priv fn origin_live(list: WatchList, origin: TrialOrigin) -> Option<u64> {
+    for i in 0..list.rows.len() {
+        let row = list.rows[i]
+        if row.address == origin.identity_address && row.kind == origin.identity.kind && !row.expired &&
+            row.current == .Ok(origin.identity) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn expire_origins(mut list: WatchList) {
+    for i in 0..list.rows.len() {
+        let row = list.rows[i]
+        let .Some(origin) = row.origin else { continue }
+        if row.expired || !(row.current is .Ok(_)) || origin_live(list, origin).is_none() {
+            list.rows[i].origin = .None
+            list.rows[i].edited = false
+        }
+    }
+}
+
+pub fn WatchList.restore_choice(list: WatchList, index: u64) -> TrialChoice fails { InvalidNumber } {
+    if index >= list.rows.len() { fail invalid_trial() }
+    let row = list.rows[index]
+    let .Some(origin) = row.origin else { fail InvalidNumber { message: "復元できる値はありません" } }
+    let id = origin_live(list, origin) ?? fail invalid_trial()
+    let .Ok(observed) = row.current else { fail invalid_trial() }
+    if row.expired { fail invalid_trial() }
+    TrialChoice {
+        index, address: row.address, kind: row.kind, observed,
+        requested: origin.original, bounds: origin.bounds, allow_restore: true,
+        identity: .Some(id), identity_address: .Some(origin.identity_address),
+        expected_identity: .Some(origin.identity), restoring: true,
+    }
+}
+
+priv fn validated_trial(job: Inspection, choice: TrialChoice) -> InspectArea fails { InvalidNumber } {
+    let rows = job.watches.rows
+    if job.layout.target.build.is_none() || job.request.is_some() || choice.index >= rows.len() {
+        fail InvalidNumber { message: "確認済みのビルドと監視項目が必要です" }
+    }
+    let row = rows[choice.index]
+    if row.kind != choice.kind || row.address != choice.address || row.expired || row.current != .Ok(choice.observed) {
+        fail invalid_trial()
+    }
+    let bounds = choice.bounds
+    if !valid_scalar(row.kind, bounds.min) || !valid_scalar(row.kind, bounds.max) ||
+        !valid_scalar(row.kind, choice.observed) || !bounds.contains(choice.requested) ||
+        (choice.allow_restore && !choice.restoring && !bounds.contains(choice.observed)) {
+        fail InvalidNumber { message: "値の型と許容範囲を確認してください" }
+    }
+    let area = area_for(job.layout, row.address, row.kind.width()) ?? fail invalid_trial()
+    if !area.writable { fail InvalidNumber { message: "読み取り専用の領域です" } }
+    for linked in job.layout.areas {
+        if linked.link is .Some((source, _)) && intersects(row.address, row.kind.width(), source, 8) {
+            fail InvalidNumber { message: "データの参照経路は変更できません" }
+        }
+    }
+    if choice.identity is .Some(index) {
+        if index >= rows.len() { fail invalid_trial() }
+        let id = rows[index]
+        let expected = choice.expected_identity ?? fail invalid_trial()
+        if choice.identity_address != .Some(id.address) || id.expired || id.kind.floating() ||
+            id.kind != expected.kind || id.current != .Ok(expected) ||
+            intersects(row.address, row.kind.width(), id.address, id.kind.width()) { fail invalid_trial() }
+    } else if choice.allow_restore || choice.expected_identity.is_some() || choice.identity_address.is_some() {
+        fail InvalidNumber { message: "復元には別の識別用整数を指定してください" }
+    }
+    if row.origin is .Some(origin) {
+        if choice.identity_address != .Some(origin.identity_address) || choice.expected_identity != .Some(origin.identity) {
+            fail InvalidNumber { message: "最初に使用した識別用整数を選択してください" }
+        }
+    } else if row.edited && choice.allow_restore {
+        fail InvalidNumber { message: "最初の試験変更に復元元がないため復元を許可できません" }
+    }
+    for index in 0..rows.len() {
+        let other = rows[index]
+        let .Some(origin) = other.origin else { continue }
+        if index != choice.index && intersects(row.address, row.kind.width(), other.address, other.kind.width()) {
+            fail InvalidNumber { message: "復元元を保持中の別の項目と重なっています" }
+        }
+        if intersects(row.address, row.kind.width(), origin.identity_address, origin.identity.kind.width()) {
+            fail InvalidNumber { message: "識別用の項目は変更できません" }
+        }
+    }
+    if choice.restoring {
+        let prior = job.watches.restore_choice(choice.index)?
+        if prior.requested != choice.requested || prior.bounds != choice.bounds ||
+            prior.identity != choice.identity || prior.expected_identity != choice.expected_identity || !choice.allow_restore {
+            fail invalid_trial()
+        }
+    }
+    area
+}
+
+priv fn same_trial_actor(job: Inspection, choice: TrialChoice, regions: [Mapping], fd: std.os.Fd)
+    -> bool needs { std.sys.Fs } {
+    let .Some(index) = choice.identity else { return true }
+    let row = job.watches.rows[index]
+    let area = area_for(job.layout, row.address, row.kind.width()) ?? return false
+    let expected = choice.expected_identity ?? return false
+    area_live(area, regions, fd) && read_value(fd, row.address, row.kind) == .Ok(expected)
+}
+
+priv fn trial_value(job: Inspection, choice: TrialChoice, area: InspectArea, regions: [Mapping], fd: std.os.Fd)
+    -> Observation needs { std.sys.Fs } {
+    if !area_live(area, regions, fd) || !same_trial_actor(job, choice, regions, fd) { return .Missing }
+    let value = read_value(fd, choice.address, choice.kind)
+    if !area_live(area, regions, fd) || !same_trial_actor(job, choice, regions, fd) ||
+        !same_game(job.layout.target.game) { return .Missing }
+    value
+}
+
+priv fn remember_trial(mut job: Inspection, choice: TrialChoice, result: ChangeResult) {
+    let i = choice.index
+    let full = result.effect is .Applied | .Mismatch
+    if result.effect is .Unknown | .Partial | .Replaced | .Denied {
+        job.watches.rows[i].origin = .None
+    } else if choice.restoring && (result.effect is .Applied | .Unchanged) {
+        job.watches.rows[i].origin = .None
+        job.watches.rows[i].edited = false
+    } else if full && !job.watches.rows[i].edited {
+        if choice.allow_restore && choice.identity is .Some(index) && choice.expected_identity is .Some(identity) {
+            let address = job.watches.rows[index].address
+            job.watches.rows[i].origin = .Some(TrialOrigin {
+                original: choice.observed, bounds: choice.bounds, identity_address: address, identity,
+            })
+        }
+        job.watches.rows[i].edited = true
+    }
+    let range = ScanRange { start: choice.address, length: choice.kind.width() }
+    if full { mark_change(mut job, range, .Changed) }
+    if result.effect is .Partial | .Unknown { mark_change(mut job, range, .Uncertain) }
+}
+
+priv fn transfer_trial(job: Inspection, library: Library, choice: TrialChoice, area: InspectArea, gate: TransferGate, work: Work)
+    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { GameError } {
+    let regions = checked_regions(job.layout, library)?
+    let game = job.layout.target.game
+    let requested = choice.requested
+    let fd = std.sys.Fs.open("/proc/${game.pid}/mem", .ReadWriteNoFollow) catch { e => {
+        if !same_game(game) { fail ended() }
+        let denied = e.kind is .Denied | .NotPermitted
+        return ChangeResult { requested, effect: if denied { .Denied } else { .Refused }, reason: e.kind.message() }
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !same_game(game) { fail ended() }
+    let before = trial_value(job, choice, area, regions, fd)
+    if before != .Ok(choice.observed) {
+        let effect = if before is .Ok(_) { Effect.ChangedSinceDisplay } else { Effect.Replaced }
+        return ChangeResult { requested, effect, observed: before }
+    }
+    if choice.observed.number_equal(requested) {
+        ChangeResult { requested, effect: .Unchanged, observed: before }
+    } else if transfer_once(fd, gate, work, choice.address, requested) is .Some(failure) {
+        failure
+    } else {
+        let after = match try checked_regions(job.layout, library) {
+            .Ok(latest) => trial_value(job, choice, area, latest, fd),
+            .Err(_) => Observation.Missing,
+        }
+        let effect = match after {
+            .Ok(value) if value.number_equal(requested) => Effect.Applied,
+            .Ok(_) => Effect.Mismatch,
+            _ => Effect.Unknown,
+        }
+        ChangeResult { requested, effect, observed: after }
+    }
+}
+
+/// One explicitly confirmed, non-repeating change. The selected watch, its
+/// current value and (where supplied) actor must still match the prompt.
+pub fn Inspection.trial(mut job: Inspection, library: Library, choice: TrialChoice, gate: TransferGate, work: Work)
+    -> ChangeResult needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { InvalidNumber, GameError } {
+    if work.kind != .Trial || work.item != choice.index { fail invalid_trial() }
+    let area = validated_trial(job, choice)?
+    let result = transfer_trial(job, library, choice, area, gate, work)?
+    remember_trial(mut job, choice, result)
+    if result.observed is .Ok(_) {
+        append_sample(mut job.watches.rows[choice.index], result.observed, std.time.format_rfc3339(std.sys.Clock.wall()))
+    }
+    result
+}

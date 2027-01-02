@@ -1,0 +1,63 @@
+namespace bloodtrainer
+
+priv fn test_trial_form(identity: bool) -> TrialForm {
+    TrialForm {
+        index: 0, address: 0x1200, kind: .I32,
+        observed: core.Scalar { kind: .I32, bits: 900 },
+        identity: if identity {
+            .Some(TrialIdentity { index: 1, address: 0x2400, value: core.Scalar { kind: .U32, bits: 31 } })
+        } else { .None },
+    }
+}
+
+test "trial input requires each bound, a confirmation step and separate one-shot approval" {
+    let form = test_trial_form(true)
+    assert form.value.is_empty() && form.min.is_empty() && form.max.is_empty()
+    assert trial_input(mut form, 'y', false)?.is_none()
+    assert (try trial_input(mut form, 0xff0d, false)) is .Err(_)
+    let value: Vec<u32> = ['1', '0', '0', '0']
+    for key in value { assert trial_input(mut form, key, false)?.is_none() }
+    assert trial_input(mut form, 0xff09, false)?.is_none() && form.focus == .Min
+    assert trial_input(mut form, '0', false)?.is_none()
+    assert trial_input(mut form, 0xff09, false)?.is_none() && form.focus == .Max
+    let upper: Vec<u32> = ['2', '5', '0', '0']
+    for key in upper { assert trial_input(mut form, key, false)?.is_none() }
+    assert trial_input(mut form, 'r', false)?.is_none() && form.allow_restore
+    assert trial_input(mut form, 0xff0d, false)?.is_none() && form.confirmation.is_some()
+    assert trial_input(mut form, 0xff0d, false)?.is_none()
+    assert trial_input(mut form, 'y', false)?.is_none()
+    assert trial_input(mut form, '9', false)?.is_none() && form.value == "1000"
+    form.confirmation_drawn = true
+    let choice = trial_input(mut form, 'y', false)? ?? fail core.InvalidNumber { message: "承認結果がありません" }
+    assert choice.requested.bits == 1000 && choice.observed.bits == 900 && choice.address == 0x1200
+    assert choice.bounds.min.bits == 0 && choice.bounds.max.bits == 2500 && choice.allow_restore
+    assert choice.identity == .Some(1) && choice.expected_identity is .Some(value) && value.bits == 31
+    assert trial_input(mut form, 'y', false)?.is_none()
+    assert trial_input(mut form, 0xff0d, false)?.is_none()
+}
+
+test "trial rejects a range outside the requested value, and restoration requires identity and prior bounds" {
+    let form = test_trial_form(false)
+    form.value = "1000"
+    form.min = "0"
+    form.max = "999"
+    assert (try trial_input(mut form, 0xff0d, false)) is .Err(_)
+    form.max = "2000"
+    assert (try trial_input(mut form, 'r', false)) is .Err(_) && !form.allow_restore
+    assert trial_input(mut form, 0xff0d, false)?.is_none()
+    form.confirmation_drawn = true
+    let choice = trial_input(mut form, 'y', false)? ?? fail core.InvalidNumber { message: "承認結果がありません" }
+    assert !choice.allow_restore && choice.identity.is_none() && choice.expected_identity.is_none()
+    let restorable = test_trial_form(true)
+    restorable.value = "1000"
+    restorable.min = "950"
+    restorable.max = "2000"
+    assert trial_input(mut restorable, 'r', false)?.is_none()
+    assert (try trial_input(mut restorable, 0xff0d, false)) is .Err(_)
+    restorable.min = "2001"
+    assert (try trial_input(mut restorable, 0xff0d, false)) is .Err(_)
+}
+
+test "trial cannot start without a selected watch" {
+    assert (try trial_form(core.WatchList {}, 0, .None)) is .Err(_)
+}

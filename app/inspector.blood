@@ -22,6 +22,9 @@ priv struct Inspector {
     watches: core.WatchList = core.WatchList {},
     watch_cursor: u64 = 0,
     watching: bool = false,
+    identity: Option<u64> = .None,
+    trial: Option<TrialForm> = .None,
+    submitted: Option<core.TrialChoice> = .None,
     next_watch: u64 = 0,
     project: str = "",
     source: Option<core.ObservationSource> = .None,
@@ -73,6 +76,10 @@ priv fn show_inspector(mut view: Desktop, def: core.Definition) {
 
 priv fn run_inspector(mut view: Desktop, engine: Engine, now: u64) {
     if view.probe.waiting || view.pending || view.session.active.is_some() { return }
+    if std.mem.replace(mut view.probe.submitted, .None) is .Some(choice) {
+        send_trial(mut view, engine, choice, now)
+        return
+    }
     let ui = std.mem.replace(mut view.probe.next, .None)
     let request = if ui is .Some(command) { command.clone() }
         else if view.paused || view.session.review.phase != .Idle { return }
@@ -143,6 +150,7 @@ priv fn inspected(mut view: Desktop, gate: core.TransferGate, move result: Inspe
             view.probe.page = page
         },
         .Watches(list) => {
+            if list.rows.len() < view.probe.watches.rows.len() { view.probe.identity = .None }
             if list.rows.len() > view.probe.watches.rows.len() {
                 view.probe.watch_cursor = list.rows.len() - 1
                 view.probe.watching = true
@@ -240,6 +248,8 @@ priv fn inspector_key(mut view: Desktop, engine: Engine, key: u32, shift: bool, 
     needs { std.sys.Fs } {
     view.redraw = true
     if key == 0xffc9 { halt(mut view, engine.gate, now, "全停止しました"); return }
+    if view.probe.submitted.is_some() || (view.session.active is .Some(work) && work.kind == .Trial) { return }
+    if view.probe.trial.is_some() { trial_key(mut view.probe, key, shift); return }
     if view.probe.saving.is_some() { save_key(mut view.probe, data, key); return }
     if key == 'u' { view.session.release(engine.gate, .None, now); return }
     if view.probe.browsing {

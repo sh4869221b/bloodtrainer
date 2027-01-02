@@ -169,6 +169,7 @@ static LRESULT CALLBACK events(HWND window, UINT message, WPARAM w, LPARAM l)
         HDC out = BeginPaint(window, &ps);
         RECT v = viewport(window);
         if (!IsRectEmpty(&v)) {
+            harbor.displayed_money = harbor.game.money;
             paint(canvas, &harbor);
             ExcludeClipRect(out, v.left, v.top, v.right, v.bottom);
             FillRect(out, &ps.rcPaint, GetStockObject(BLACK_BRUSH));

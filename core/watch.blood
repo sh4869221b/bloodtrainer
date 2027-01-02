@@ -18,6 +18,8 @@ pub struct Watch {
     pub history: Vec<SamplePoint> = [],
     pub impact: Impact = .Clear,
     pub expired: bool = false,
+    pub origin: Option<TrialOrigin> = .None,
+    priv edited: bool = false,
     priv pending: Impact = .Clear,
 }
 
@@ -25,6 +27,8 @@ pub struct WatchList {
     pub rows: Vec<Watch> = [],
     pub paused: bool = false,
 }
+
+pub fn Inspection.watch_list(job: Inspection) -> WatchList { job.watches.clone() }
 
 @derive(Copy)
 pub enum WatchAction { Add(u64), Pause, Clear(u64), Remove(u64), Refresh }
@@ -171,5 +175,6 @@ pub fn Inspection.watch(mut job: Inspection, library: Library, action: WatchActi
             else { job.check(library)? }
         },
     }
+    expire_origins(mut job.watches)
     job.watches.clone()
 }

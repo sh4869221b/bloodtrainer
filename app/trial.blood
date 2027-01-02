@@ -1,0 +1,104 @@
+namespace bloodtrainer
+
+priv enum TrialReply {
+    Done(core.ChangeResult, core.WatchList),
+    Rejected(str),
+    Gone(str),
+}
+
+priv fn trial_job(mut state: Option<core.Inspection>, library: core.Library, choice: core.TrialChoice,
+    gate: core.TransferGate, work: core.Work) -> TrialReply needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Some(active) = std.mem.replace(mut state, .None) else { return .Gone("調査を開始してください") }
+    let reply = try {
+        let result = active.trial(library, choice, gate, work)?
+        TrialReply.Done(result, active.watch_list())
+    } catch {
+        core.InvalidNumber { message } => TrialReply.Rejected(message),
+        core.GameError { reason, .. } => TrialReply.Gone(reason),
+    }
+    state = .Some(active)
+    reply
+}
+
+priv fn send_trial(mut view: Desktop, engine: Engine, choice: core.TrialChoice, now: u64) {
+    if view.paused || view.probe.standalone.is_none() || view.probe.layout.is_none() { return }
+    let .Some(work) = view.session.begin_trial(engine.gate, choice.index, now) else {
+        view.probe.message = "別の操作が進行中です。完了後に再確認してください"
+        return
+    }
+    let id = work.id
+    if engine.requests.try_send(.Trial { work, choice: choice.clone() }).is_err() {
+        let _ = view.session.complete(engine.gate, id, now)
+        halt(mut view, engine.gate, now, "試験変更を開始できませんでした")
+    }
+}
+
+priv fn trial_done(mut view: Desktop, gate: core.TransferGate, id: u64, move reply: TrialReply, now: u64) {
+    view.redraw = true
+    match view.session.complete(gate, id, now) {
+        .Expired => { halt(mut view, gate, now, "試験変更の結果不明。再接続して値を確認してください"); return },
+        .Obsolete | .Cancelled => return,
+        .Current => (),
+    }
+    match reply {
+        .Gone(reason) => halt(mut view, gate, now, reason),
+        .Rejected(reason) => view.probe.message = reason,
+        .Done(result, list) => {
+            let message = outcome(result)
+            if result.effect is .Replaced | .Unknown | .Partial | .Denied {
+                halt(mut view, gate, now, message)
+                return
+            }
+            view.probe.watches = list
+            view.probe.message = message
+        },
+    }
+}
+
+priv fn choose_trial(mut ui: Inspector, key: u32) fails { core.InvalidNumber } {
+    let index = ui.watch_cursor
+    let item = ui.watches.rows[index]
+    if key == 'j' {
+        if ui.identity == .Some(index) { ui.identity = .None; return }
+        if item.kind.floating() || item.expired || !(item.current is .Ok(_)) {
+            ui.message = "識別用には現在の整数を取得できる項目を選んでください"
+            return
+        }
+        ui.identity = .Some(index)
+        ui.message = "識別用の整数に指定しました。別の項目を選んでください"
+        return
+    }
+    if ui.standalone.is_none() {
+        ui.message = "定義が使用中です。試験変更には定義なしの Inspector を開いてください"
+        return
+    }
+    if !(ui.subject is .Some(target) && target.build.is_some()) {
+        ui.message = "未確認ビルドの試験変更はできません"
+        return
+    }
+    if key == 'r' {
+        let restore = ui.watches.restore_choice(index)?
+        let form = trial_form(ui.watches, index, restore.identity)?
+        form.confirmation = .Some(restore)
+        ui.trial = .Some(form)
+    } else {
+        ui.trial = .Some(trial_form(ui.watches, index, ui.identity)?)
+    }
+}
+
+priv fn trial_key(mut ui: Inspector, key: u32, shift: bool) {
+    let .Some(form) = std.mem.replace(mut ui.trial, .None) else { return }
+    ui.message = ""
+    if key == 0xff1b { return }
+    let choice = trial_input(mut form, key, shift) catch { e => { ui.message = e.message; .None } }
+    if choice is .Some(request) {
+        ui.submitted = .Some(request)
+        ui.message = "確認した一件を処理中"
+    } else { ui.trial = .Some(form) }
+}
+
+priv fn trial_drawn(mut ui: Inspector) {
+    let .Some(form) = std.mem.replace(mut ui.trial, .None) else { return }
+    if form.confirmation.is_some() { form.confirmation_drawn = true }
+    ui.trial = .Some(form)
+}
