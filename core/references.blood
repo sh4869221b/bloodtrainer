@@ -1,0 +1,160 @@
+namespace core
+
+@derive(Eq, Show)
+priv struct Site {
+    address: u64,
+    path: Vec<u64>,
+    writable: bool,
+}
+
+@derive(Eq, Show)
+priv struct Identity {
+    site: Site,
+    value: Scalar,
+}
+
+@derive(Eq, Show)
+priv struct Reference {
+    site: Site,
+    identity: Option<Identity>,
+}
+
+pub struct Reading {
+    pub value: Observation = .Missing,
+    pub reason: str = "",
+    pub conflict: bool = false,
+    priv reference: Option<Reference> = .None,
+}
+
+priv fn pointer_step(pointer: u64, delta: i64) -> Option<u64> {
+    if pointer == 0 || pointer > std.sys.MAX_FILE_LEN { return .None }
+    if delta >= 0 {
+        if delta.to_u64() > std.sys.MAX_FILE_LEN - pointer { return .None }
+        return .Some(pointer + delta.to_u64())
+    }
+    let distance = (-(delta + 1)).to_u64() + 1
+    if distance >= pointer { return .None }
+    .Some(pointer - distance)
+}
+
+priv fn read_value(fd: std.os.Fd, address: u64, kind: ValueType) -> Observation needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, address, kind.width(), mut bytes) ?? return .Missing
+    if n != kind.width() { return .Missing }
+    observe(kind, bytes.view_of())
+}
+
+priv fn locate(map: GameMap, fd: std.os.Fd, target: Target) -> Option<Site> needs { std.sys.Fs } {
+    let module = map.modules.get_view(target.module)?
+    let width = if target.pointer_offsets.is_empty() { target.kind.width() } else { 8u64 }
+    let section_write = module_access(module, target.offset, width)?
+    let address = module.base + target.offset
+    let page_write = region_access(map.regions, address, width, false)?
+    let path: Vec<u64> = []
+    for i in 0..target.pointer_offsets.len() {
+        let .Ok(pointer) = read_value(fd, address, .U64) else { return .None }
+        path.push(address)
+        address = pointer_step(pointer.bits, target.pointer_offsets[i])?
+        let size = if i + 1 == target.pointer_offsets.len() { target.kind.width() } else { 8u64 }
+        page_write = region_access(map.regions, address, size, true)?
+        for earlier in path {
+            if intersects(earlier, 8, address, size) { return .None }
+        }
+    }
+    .Some(Site { address, path, writable: page_write && (!target.pointer_offsets.is_empty() || section_write) })
+}
+
+priv fn read_identity(map: GameMap, fd: std.os.Fd, build: Build, target: Target, id: str)
+    -> Option<Identity> needs { std.sys.Fs } {
+    let source = build.targets.get_view(id)?
+    let site = locate(map, fd, source)?
+    let .Ok(value) = read_value(fd, site.address, source.kind) else { return .None }
+    if target.invalid_identities.contains(value) { return .None }
+    .Some(Identity { site, value })
+}
+
+priv fn read_target_value(map: GameMap, fd: std.os.Fd, build: Build, target: Target)
+    -> Reading needs { std.sys.Fs } {
+    let identity: Option<Identity> = .None
+    if target.identity_target is .Some(id) {
+        identity = read_identity(map, fd, build, target, id)
+        if identity.is_none() { return Reading { reason: "識別値を確認できません" } }
+    }
+    let site = locate(map, fd, target) ?? return Reading { reason: "参照先を特定できません" }
+    let value = read_value(fd, site.address, target.kind)
+    if target.identity_target is .Some(id) && read_identity(map, fd, build, target, id) != identity {
+        return Reading { reason: "観測中に対象が変わりました" }
+    }
+    let reason = match value {
+        .Missing => "データを取得できません",
+        .Nonfinite(_) => "有限の数値ではありません",
+        .Ok(_) => "",
+    }
+    Reading { value, reason, reference: .Some(Reference { site, identity }) }
+}
+
+priv fn mark_conflict(mut rows: Vec<Reading>, index: u64, name: str) {
+    rows[index].conflict = true
+    rows[index].reason = "参照が競合しています  $name"
+}
+
+priv fn find_conflicts(mut rows: Vec<Reading>, features: [Feature], build: Build, map: GameMap, fd: std.os.Fd)
+    needs { std.sys.Fs } {
+    // An invalid identity value must not make its storage a permitted destination.
+    let identities = Map.new<str, Site>()
+    for target in build.targets.values_view() {
+        let .Some(id) = target.identity_target else { continue }
+        if identities.contains(id) { continue }
+        let source = build.targets.get_view(id) ?? continue
+        let site = locate(map, fd, source) ?? continue
+        identities.insert(id.clone(), site)
+    }
+    for i in 0..features.len() {
+        if features[i].control is .Display { continue }
+        let .Some(a) = rows[i].reference else { continue }
+        let first = build.targets.get_view(features[i].target) ?? continue
+        let address = a.site.address
+        let width = first.kind.width()
+        for id in identities.keys_view() {
+            let source = build.targets.get_view(id) ?? continue
+            let slot = identities.get_view(id) ?? continue
+            let overlaps = intersects(address, width, slot.address, source.kind.width())
+            for pointer in slot.path {
+                if intersects(address, width, pointer, 8) { overlaps = true }
+            }
+            if overlaps {
+                mark_conflict(mut rows, i, id)
+                for j in 0..features.len() {
+                    let dependent = build.targets.get_view(features[j].target) ?? continue
+                    if dependent.identity_target is .Some(name) && name == id {
+                        mark_conflict(mut rows, j, features[i].name)
+                    }
+                }
+            }
+        }
+        for j in 0..features.len() {
+            let .Some(b) = rows[j].reference else { continue }
+            let second = build.targets.get_view(features[j].target) ?? continue
+            let collision = j > i && !(features[j].control is .Display) &&
+                intersects(address, width, b.site.address, second.kind.width())
+            for pointer in b.site.path {
+                if intersects(address, width, pointer, 8) { collision = true }
+            }
+            if collision {
+                mark_conflict(mut rows, i, features[j].name)
+                mark_conflict(mut rows, j, features[i].name)
+            }
+        }
+    }
+}
+
+priv fn read_items(map: GameMap, fd: std.os.Fd, build: Build, features: [Feature])
+    -> Vec<Reading> needs { std.sys.Fs } {
+    let rows: Vec<Reading> = []
+    for feature in features {
+        let target = build.targets.get_view(feature.target) ?? return []
+        rows.push(read_target_value(map, fd, build, target))
+    }
+    find_conflicts(mut rows, features, build, map, fd)
+    rows
+}

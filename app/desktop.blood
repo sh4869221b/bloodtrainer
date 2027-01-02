@@ -37,20 +37,57 @@ priv fn receive(mut view: Desktop, gate: core.TransferGate, def: core.Definition
     view.candidates = report.candidates
     view.cursor = 0
     if report.selection is .Some(selection) {
-        let items = [core.LiveItem {} for _ in def.features]
         view.chosen = .Some(selection.game.clone())
-        let _ = view.session.attach(selection, items)
-        view.session.connection = .Waiting
+        let _ = view.session.attach(selection, def.features)
     } else {
         view.session.connection = report.state
         view.paused = report.state == .Disconnected
     }
 }
 
-priv fn update_detection(mut view: Desktop, gate: core.TransferGate, d: Detector, def: core.Definition, now: u64) {
-    if d.replies.try_recv() is .Ok(reply) { receive(mut view, gate, def, move reply, now) }
-    if view.paused || view.pending || !view.candidates.is_empty() || now < view.next_scan { return }
-    view.pending = d.requests.try_send(view.chosen.clone()).is_ok()
+priv fn update_engine(mut view: Desktop, engine: Engine, def: core.Definition, now: u64) {
+    let before = view.session.stopping
+    view.session.check_time(engine.gate, now)
+    if before != view.session.stopping { view.redraw = true }
+    if engine.replies.try_recv() is .Ok(reply) {
+        match reply {
+            .Detected(report) => receive(mut view, engine.gate, def, move report, now),
+            .Observed { id, result } => {
+                view.redraw = true
+                match result {
+                    .Ok(frame) => {
+                        let accepted = view.session.observed(engine.gate, id, def.features, move frame, now)
+                        if !accepted && !view.paused {
+                            halt(mut view, engine.gate, now, "観測が期限内に終了しませんでした")
+                        }
+                    },
+                    .Err(e) => {
+                        let outcome = view.session.complete(engine.gate, id, now)
+                        if outcome != .Obsolete && !view.paused {
+                            halt(mut view, engine.gate, now, e.reason)
+                            if !e.ended { view.session.connection = .Unavailable }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if view.paused || view.pending || !view.candidates.is_empty() { return }
+    if view.session.consent.is_some() {
+        if view.session.refresh_due(true, now) {
+            let _ = view.session.submit(0, .Observe)
+        }
+        if view.session.selected is .Some(selected) && view.session.dispatch(engine.gate, now) is .Some(work) {
+            let task = Task.Observe { work, selection: selected.clone() }
+            if engine.requests.try_send(move task).is_err() {
+                let _ = view.session.complete(engine.gate, work.id, now)
+                halt(mut view, engine.gate, now, "観測を開始できません")
+            }
+            view.redraw = true
+        }
+    } else if now >= view.next_scan {
+        view.pending = engine.requests.try_send(.Detect(view.chosen.clone())).is_ok()
+    }
 }
 
 priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u64) {
@@ -64,6 +101,18 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u
         view.candidates.clear()
         view.next_scan = 0
     }
+    if view.session.selected.is_some() && view.session.consent.is_none() && (key == 'c' || key == 'v') {
+        let _ = view.session.confirm(if key == 'c' { .Change } else { .Observe })
+        view.redraw = true
+        return
+    }
+    if view.session.consent.is_some() {
+        if key == 0xff52 && view.cursor > 0 { view.cursor -= 1 }
+        if key == 0xff54 && view.cursor + 1 < view.session.items.len() { view.cursor += 1 }
+        if key == 'm' { view.session.items[view.cursor].watch = !view.session.items[view.cursor].watch }
+        view.redraw = true
+        return
+    }
     if view.candidates.is_empty() { return }
     if key == 0xff52 && view.cursor > 0 { view.cursor -= 1 }
     if key == 0xff54 && view.cursor + 1 < view.candidates.len() { view.cursor += 1 }
@@ -75,16 +124,16 @@ priv fn desktop_key(mut view: Desktop, gate: core.TransferGate, key: u32, now: u
     view.redraw = true
 }
 
-priv fn desktop_loop(mut owner: Owner, d: Detector, definition: Option<core.Definition>)
+priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.Definition>)
     needs { DesktopIO } fails { gui.WindowError, OwnerError } {
     let window = gui.open()?
     defer gui.close(move window)
     let view = Desktop {}
-    let gate = core.transfer_gate()
     if definition.is_some() { view.session.connection = .Waiting }
     loop {
         if owner_poll(mut owner)? {
             window.reshow()?
+            view.session.redisplay()
             view.redraw = true
         }
         let event = window.poll(15)?
@@ -94,10 +143,10 @@ priv fn desktop_loop(mut owner: Owner, d: Detector, definition: Option<core.Defi
             if input is .Resize { view.redraw = true }
             if input is .Key { key, pressed, .. } && pressed {
                 if key == 0xff1b { break }
-                desktop_key(mut view, gate, key, now)
+                desktop_key(mut view, engine.gate, key, now)
             }
         }
-        if definition is .Some(def) { update_detection(mut view, gate, d, def, now) }
+        if definition is .Some(def) { update_engine(mut view, engine, def, now) }
         if view.redraw && window.begin()? is .Some(canvas) {
             paint_desktop(canvas, view, definition, window.width.to_f64(), window.height.to_f64()) catch { e => {
                 window.cancel(move canvas)
@@ -107,7 +156,7 @@ priv fn desktop_loop(mut owner: Owner, d: Detector, definition: Option<core.Defi
             view.redraw = false
         }
     }
-    view.session.stop(gate, std.sys.Clock.now())
+    view.session.stop(engine.gate, std.sys.Clock.now())
 }
 
 priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks } fails { std.sys.IoError, gui.WindowError, OwnerError } {
@@ -131,10 +180,10 @@ priv fn desktop(args: Vec<str>) -> u8 needs { DesktopIO, std.tasks.Tasks } fails
     if !std.path.is_abs(home) { return error(false, 1, "HOME", "absolute home directory required")? }
     let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     let data = if std.path.is_abs(xdg) { xdg } else { std.path.join(home, ".local/share") }
-    let d = detector()
-    defer release_detector(move d)
+    let d = engine()
+    defer release_engine(move d)
     scope {
-        let worker = fork { detect_worker(d, home, data, definition) }
+        let worker = fork { engine_worker(d, home, data, definition) }
         defer std.tasks.Task.join_ok(move worker)
         defer d.requests.close()
         desktop_loop(mut owner, d, definition)?

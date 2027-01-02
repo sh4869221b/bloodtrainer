@@ -1,0 +1,167 @@
+schema_version = 1
+
+[trainer]
+id = "harbor-relay"
+name = "Harbor Relay"
+version = "1.0.0"
+author = "BloodTrainer"
+license = "MIT"
+language = "ja"
+
+[game]
+source = "local"
+local_id = "harbor-relay"
+executable = "HarborRelay.exe"
+offline_only = true
+
+[[builds]]
+id = "1.0.0.0"
+
+[builds.targets.courier]
+module = "HarborRelay.exe"
+offset = 0x8018
+type = "u32"
+access = "read"
+lifetime = "observation"
+
+[builds.targets.wallet]
+module = "HarborRelay.exe"
+offset = 0x8000
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.stamina]
+module = "HarborRelay.exe"
+offset = 0x8004
+type = "f32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.speed]
+module = "HarborRelay.exe"
+offset = 0x8008
+type = "f32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.cargo]
+module = "HarborRelay.exe"
+offset = 0x8020
+pointer_offsets = [0]
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[[builds]]
+id = "1.1.0.0"
+
+[builds.targets.courier]
+module = "HarborRelay.exe"
+offset = 0x8014
+type = "u32"
+access = "read"
+lifetime = "observation"
+
+[builds.targets.wallet]
+module = "HarborRelay.exe"
+offset = 0x8008
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.stamina]
+module = "HarborRelay.exe"
+offset = 0x800C
+type = "f32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.speed]
+module = "HarborRelay.exe"
+offset = 0x8010
+type = "f32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[builds.targets.cargo]
+module = "HarborRelay.exe"
+offset = 0x8018
+pointer_offsets = [0]
+type = "i32"
+access = "read_write"
+lifetime = "instance"
+identity_target = "courier"
+invalid_identities = [0]
+
+[[features]]
+id = "balance"
+name = "所持金"
+target = "wallet"
+control = "number"
+action = "set"
+min = 0
+max = 999999
+step = 1
+default = 5000
+freeze_modes = ["current", "custom", "preset"]
+freeze_value = 300
+restore = true
+
+[[features]]
+id = "stamina"
+name = "スタミナ"
+target = "stamina"
+control = "switch"
+action = "freeze"
+value = 100
+restore = true
+restore_min = 0
+restore_max = 100
+
+[[features]]
+id = "speed"
+name = "ゲーム速度"
+target = "speed"
+control = "slider"
+action = "set"
+min = 0.5
+max = 3.0
+step = 0.5
+unit = "倍"
+restore = true
+restore_min = 0.25
+restore_max = 3.0
+
+[[features]]
+id = "cargo"
+name = "積荷"
+target = "cargo"
+control = "number"
+action = "set"
+min = 0
+max = 9999
+step = 1
+freeze_modes = ["current", "custom"]
+restore = true
+
+[[features]]
+id = "courier"
+name = "配達員番号"
+target = "courier"
+control = "display"
+action = "read"

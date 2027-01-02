@@ -30,6 +30,22 @@ priv fn control_name(control: core.Control) -> str {
     }
 }
 
+priv fn measured_text(row: core.LiveItem, unit: Option<str>, reading: bool) -> str {
+    let .Some(sample) = row.reading else {
+        return if reading { "取得中" } else { "未取得" }
+    }
+    match sample.value {
+        .Ok(v) => {
+            if unit is .Some(s) { return "${v.display()} ${label(s, 10)}" }
+            v.display()
+        },
+        .Missing => "欠測",
+        .Nonfinite(.NaN) => "NaN",
+        .Nonfinite(.PositiveInfinity) => "+∞",
+        .Nonfinite(.NegativeInfinity) => "−∞",
+    }
+}
+
 priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Definition>, width: f64, height: f64)
     needs { gui.Native } fails { gui.WindowError } {
     c.fill(0.0, 0.0, width, height, 0.073, 0.083, 0.105)
@@ -49,9 +65,14 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(50.0, 240.0, "bloodtrainer --file trainer.toml", 18.0, 0.99, 0.73, 0.63)?
         return
     }
-    let status = connection_name(view.session.connection)
+    let status = match view.session.stopping {
+        .Draining => "停止中",
+        .Unconfirmed => "停止未確認",
+        .Ready => connection_name(view.session.connection),
+    }
     c.text(30.0, 110.0, label(def.trainer.name, 40), 25.0, 0.98, 0.98, 1.0)?
-    c.text(30.0, 140.0, label(def.game.executable, 54), 14.0, 0.68, 0.72, 0.79)?
+    let version = def.trainer.version
+    c.text(30.0, 140.0, "${label(def.game.executable, 32)}       ${label(def.trainer.id, 24)}   v${version.major}.${version.minor}.${version.patch}", 14.0, 0.68, 0.72, 0.79)?
     c.fill(width - 181.0, 85.0, 153.0, 36.0, 0.17, 0.19, 0.23)
     c.text(width - 164.0, 109.0, status, 15.0, 1.0, 0.76, 0.64)?
     if view.session.selected is .Some(s) {
@@ -69,20 +90,51 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         }
         return
     }
+    if view.session.selected.is_some() && view.session.consent.is_none() && view.session.stopping == .Ready {
+        c.fill(28.0, 209.0, width - 56.0, 191.0, 0.13, 0.145, 0.175)
+        c.fill(28.0, 209.0, 4.0, 191.0, 1.0, 0.36, 0.32)
+        c.text(48.0, 247.0, "接続先とプレイ環境の確認", 20.0, 0.98, 0.98, 1.0)?
+        c.text(48.0, 284.0, "このゲームのオフライン・シングルプレイでのみ使用してください。", 15.0, 0.86, 0.87, 0.90)?
+        c.text(48.0, 314.0, "変更・固定・復元した内容がゲームのセーブに残ることがあります。", 15.0, 0.86, 0.87, 0.90)?
+        c.text(48.0, 369.0, "C   確認して変更を許可       V   読み取りのみ       F12   中止", 16.0, 1.0, 0.78, 0.65)?
+        return
+    }
     c.fill(28.0, 202.0, width - 56.0, 36.0, 0.13, 0.145, 0.175)
     c.text(42.0, 226.0, "操作項目", 13.0, 0.68, 0.72, 0.79)?
-    c.text(width * 0.50, 226.0, "種類", 13.0, 0.68, 0.72, 0.79)?
+    let monitoring = view.session.consent.is_some()
+    c.text(width * 0.42, 226.0, if monitoring { "操作権限" } else { "種類" }, 13.0, 0.68, 0.72, 0.79)?
     c.text(width * 0.73, 226.0, "現在値", 13.0, 0.68, 0.72, 0.79)?
-    for i in 0..def.features.len() {
-        let y = 238.0 + 47.0 * i.to_f64()
-        if y + 47.0 > height - 54.0 { break }
+    let capacity = if height >= 350.0 { ((height - 320.0) / 45.0).to_u64() } else { 0u64 }
+    let first = if view.cursor < capacity { 0u64 } else { view.cursor + 1 - capacity }
+    for i in first..std.num.min(def.features.len(), first + capacity) {
+        let y = 238.0 + 45.0 * (i - first).to_f64()
         let item = def.features[i]
-        c.text(42.0, y + 30.0, label(item.name, 34), 16.0, 0.92, 0.94, 0.96)?
-        c.text(width * 0.50, y + 30.0, control_name(item.control), 14.0, 0.72, 0.76, 0.82)?
-        c.text(width * 0.73, y + 30.0, "未取得", 14.0, 0.65, 0.69, 0.74)?
-        c.fill(28.0, y + 46.0, width - 56.0, 1.0, 0.17, 0.19, 0.22)
+        let title = label(item.name, 29)
+        if monitoring && i == view.cursor {
+            c.fill(28.0, y, width - 56.0, 45.0, 0.18, 0.19, 0.23)
+            c.fill(28.0, y, 3.0, 45.0, 1.0, 0.36, 0.32)
+        }
+        c.text(42.0, y + 29.0, title, 16.0, 0.92, 0.94, 0.96)?
+        let col = if monitoring {
+            let row = view.session.items[i]
+            if row.watch { c.text(width * 0.35, y + 29.0, "監視", 12.0, 0.54, 0.88, 0.80)? }
+            if row.reading is .Some(r) && !r.reason.is_empty() { label(r.reason, 39) }
+            else if row.reading.is_none() { "確認中" }
+            else { connection_name(row.access) }
+        } else { control_name(item.control) }
+        let value = if monitoring {
+            measured_text(view.session.items[i], item.unit, view.session.active.is_some())
+        } else { "未取得" }
+        c.text(width * 0.42, y + 29.0, col, 14.0, 0.72, 0.76, 0.82)?
+        c.text(width * 0.73, y + 29.0, value, 15.0, 0.89, 0.93, 0.95)?
+        c.fill(28.0, y + 44.0, width - 56.0, 1.0, 0.17, 0.19, 0.22)
     }
     if height >= 350.0 {
-        c.text(30.0, height - 21.0, "R   再検出        ${def.features.len()} 項目", 14.0, 0.68, 0.72, 0.79)?
+        let footer = if monitoring { "↑ ↓   項目選択       M   監視       F12   許可撤回・全停止" }
+            else { "R   再検出        ${def.features.len()} 項目" }
+        c.text(30.0, height - 23.0, footer, 14.0, 0.68, 0.72, 0.79)?
+        if !view.session.time.is_empty() && width >= 680.0 {
+            c.text(width - 235.0, height - 23.0, "観測  ${view.session.time}", 12.0, 0.68, 0.72, 0.79)?
+        }
     }
 }

@@ -1,0 +1,116 @@
+namespace core
+
+priv struct Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    inode: u64,
+    path: str,
+    readable: bool,
+    writable: bool,
+}
+
+priv struct GameModule {
+    base: u64,
+    ranges: Vec<core.pe.DataRange>,
+}
+
+priv struct GameMap {
+    regions: Vec<Mapping>,
+    modules: Map<str, GameModule>,
+}
+
+priv fn mapping(line: str) -> Option<Mapping> {
+    let (a, b) = std.text.next_word(line, 0)
+    let (c, d) = std.text.next_word(line, b)
+    let (e, f) = std.text.next_word(line, d)
+    let (_, device_end) = std.text.next_word(line, f)
+    let (g, h) = std.text.next_word(line, device_end)
+    let (path, _) = std.text.next_word(line, h)
+    let bounds = std.text.split_once(line[a..b], "-") ?? return .None
+    let start = std.num.parse_u64_radix(bounds.before, 16) ?? return .None
+    let end = std.num.parse_u64_radix(bounds.after, 16) ?? return .None
+    if end <= start || d - c != 4 { return .None }
+    let offset = std.num.parse_u64_radix(line[e..f], 16) ?? return .None
+    let inode = std.num.parse_u64(line[g..h]) ?? return .None
+    let readable = line.byte(c) == 'r' && line.byte(c + 2) == '-'
+    .Some(Mapping {
+        start, end, offset, inode, path: line[path..line.len()].clone(), readable,
+        writable: readable && line.byte(c + 1) == 'w' && line.byte(c + 3) == 'p',
+    })
+}
+
+priv fn module_header(regions: [Mapping], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..regions.len() {
+        let area = regions[i]
+        if area.offset != 0 || area.inode == 0 { continue }
+        let leaf = std.path.file_name(area.path) ?? continue
+        if !std.text.eq_ignore_ascii_case(leaf, name) { continue }
+        if found.is_some() || !area.readable { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+// Wine can map only the image header from the file, then back the PE data
+// sections with anonymous pages. Check both the declared section and live map.
+priv fn load_module(header: Mapping, game: RunningGame, start: i64) -> Option<GameModule>
+    needs { std.sys.Fs } {
+    let root = std.path.parent(game.executable) ?? return .None
+    let path = header.path
+    if path != game.executable && (!path.starts_with("$root/") || !std.text.ascii_lower_str(path).ends_with(".dll")) {
+        return .None
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let disk = std.sys.Fs.stat_fd(fd) ?? return .None
+    let live = stat_follow("/proc/${game.pid}/root$path") ?? return .None
+    if disk.inode != header.inode || disk.file_id() != live.file_id() || !predates_launch(disk, start) {
+        return .None
+    }
+    let ranges = core.pe.data_ranges(fd, disk.len) ?? return .None
+    .Some(GameModule { base: header.start, ranges })
+}
+
+priv fn game_map(text: str, game: RunningGame, build: Build, start: i64) -> Option<GameMap>
+    needs { std.sys.Fs } {
+    let regions: Vec<Mapping> = []
+    for line in std.text.lines_views(text) {
+        let current = mapping(line)?
+        if !regions.is_empty() && regions[regions.len() - 1].end > current.start { return .None }
+        regions.push(current)
+    }
+    let modules = Map.new<str, GameModule>()
+    for target in build.targets.values_view() {
+        if modules.contains(target.module) { continue }
+        let index = module_header(regions, target.module) ?? continue
+        let module = load_module(regions[index], game, start) ?? continue
+        modules.insert(target.module.clone(), module)
+    }
+    .Some(GameMap { regions, modules })
+}
+
+priv fn region_access(regions: [Mapping], address: u64, width: u64, indirect: bool) -> Option<bool> {
+    let lo = 0u64
+    let hi = regions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let area = regions[mid]
+        if address < area.start { hi = mid; continue }
+        if address >= area.end { lo = mid + 1; continue }
+        if !area.readable || width > area.end - address { return .None }
+        if indirect && !(area.path.is_empty() || area.path == "[heap]") { return .None }
+        return .Some(area.writable)
+    }
+    .None
+}
+
+priv fn module_access(module: GameModule, offset: u64, width: u64) -> Option<bool> {
+    if offset > std.u64.MAX - module.base { return .None }
+    for range in module.ranges {
+        if offset >= range.offset && offset - range.offset < range.size &&
+            width <= range.size - (offset - range.offset) { return .Some(range.writable) }
+    }
+    .None
+}

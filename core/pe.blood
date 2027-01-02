@@ -166,8 +166,16 @@ priv fn product_version(fd: std.os.Fd, file: Region, sections: [u8], resource: R
     version
 }
 
-/// Inspect an opened PE file with bounded positional reads. The caller retains the descriptor.
-pub fn inspect(fd: std.os.Fd, size: u64, read_version: bool) -> Image
+priv struct Headers {
+    x64: bool,
+    optional: Vec<u8>,
+    sections: Vec<u8>,
+    sections_end: u64,
+    directory_start: u64,
+    directories: u64,
+}
+
+priv fn read_headers(fd: std.os.Fd, size: u64, allow_dll: bool) -> Headers
     needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
     let file = Region { offset: 0, size }
     let dos = read_region(fd, file, 0, 64)?
@@ -183,7 +191,7 @@ pub fn inspect(fd: std.os.Fd, size: u64, read_version: bool) -> Image
     let option_size = word(coff, 20)
     let characteristics = word(coff, 22)
     if count == 0 || count > 96 || option_size < 2 ||
-        characteristics & 0x0002 == 0 || characteristics & 0x2000 != 0 {
+        characteristics & 0x0002 == 0 || (!allow_dll && characteristics & 0x2000 != 0) {
         fail InvalidPE { reason: "invalid PE executable header" }
     }
     let optional = read_region(fd, file, pe + 24, option_size)?
@@ -201,18 +209,142 @@ pub fn inspect(fd: std.os.Fd, size: u64, read_version: bool) -> Image
     }
     let sections = read_region(fd, file, pe + 24 + option_size, count * 40)?
     let x64 = word(coff, 4) == 0x8664 && magic == 0x20b
-    if !x64 || !read_version || dirs < 3 {
-        return Image { x64, product_version: .None }
+    Headers {
+        x64, optional, sections, sections_end: pe + 24 + option_size + count * 40,
+        directory_start: fixed_size, directories: dirs,
     }
-    let resource_rva = dword(optional, fixed_size + 16)
-    let resource_size = dword(optional, fixed_size + 20)
+}
+
+/// Inspect an opened PE file with bounded positional reads. The caller retains the descriptor.
+pub fn inspect(fd: std.os.Fd, size: u64, read_version: bool) -> Image
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    let h = read_headers(fd, size, false)?
+    if !h.x64 || !read_version || h.directories < 3 {
+        return Image { x64: h.x64, product_version: .None }
+    }
+    let resource_rva = dword(h.optional, h.directory_start + 16)
+    let resource_size = dword(h.optional, h.directory_start + 20)
     if resource_rva == 0 && resource_size == 0 {
-        return Image { x64, product_version: .None }
+        return Image { x64: h.x64, product_version: .None }
     }
     if resource_rva == 0 || resource_size == 0 {
         fail InvalidPE { reason: "invalid PE resource-directory location" }
     }
-    let resource_offset = file_offset(sections, file, resource_rva, resource_size)?
+    let file = Region { offset: 0, size }
+    let resource_offset = file_offset(h.sections, file, resource_rva, resource_size)?
     let resource = Region { offset: resource_offset, size: resource_size }
-    Image { x64, product_version: product_version(fd, file, sections, resource)? }
+    Image { x64: h.x64, product_version: product_version(fd, file, h.sections, resource)? }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DataRange {
+    pub offset: u64,
+    pub size: u64,
+    pub writable: bool,
+}
+
+priv fn overlapping(a: Region, b: Region) -> bool {
+    a.size != 0 && b.size != 0 && a.offset < b.offset + b.size && b.offset < a.offset + a.size
+}
+
+priv fn subtract_directory(ranges: Vec<DataRange>, directory: Region) -> Vec<DataRange> {
+    let remaining: Vec<DataRange> = []
+    for range in ranges {
+        let span = Region { offset: range.offset, size: range.size }
+        if !overlapping(span, directory) {
+            remaining.push(range)
+            continue
+        }
+        let end = range.offset + range.size
+        let directory_end = directory.offset + directory.size
+        if range.offset < directory.offset {
+            remaining.push(DataRange { offset: range.offset, size: directory.offset - range.offset, writable: range.writable })
+        }
+        if directory_end < end {
+            remaining.push(DataRange { offset: directory_end, size: end - directory_end, writable: range.writable })
+        }
+    }
+    remaining
+}
+
+/// Candidate module-relative data spans in an x64 PE image. The caller must
+/// independently validate the loaded mapping and the authorized game reference.
+/// Exclude unknown sections and mapped PE directory contents.
+pub fn data_ranges(fd: std.os.Fd, size: u64) -> Vec<DataRange>
+    needs { std.sys.Fs } fails { InvalidPE, std.sys.IoError } {
+    let h = read_headers(fd, size, true)?
+    if !h.x64 { fail InvalidPE { reason: "expected an x86-64 PE image" } }
+
+    let image_size = dword(h.optional, 56)
+    let headers_size = dword(h.optional, 60)
+    let section_alignment = dword(h.optional, 32)
+    let file_alignment = dword(h.optional, 36)
+    if section_alignment == 0 || file_alignment == 0 || section_alignment < file_alignment ||
+        section_alignment & (section_alignment - 1) != 0 || file_alignment & (file_alignment - 1) != 0 ||
+        (section_alignment < 4096 && section_alignment != file_alignment) ||
+        image_size % section_alignment != 0 || headers_size % file_alignment != 0 {
+        fail InvalidPE { reason: "invalid PE section alignment" }
+    }
+    if headers_size < h.sections_end || headers_size > size || headers_size > image_size {
+        fail InvalidPE { reason: "invalid PE image or header size" }
+    }
+
+    let virtual_regions: Vec<Region> = []
+    let raw_regions: Vec<Region> = []
+    let ranges: Vec<DataRange> = []
+    for i in 0u64..h.sections.len() / 40 {
+        let at = i * 40
+        let virtual_size = dword(h.sections, at + 8)
+        let start = dword(h.sections, at + 12)
+        let raw_size = dword(h.sections, at + 16)
+        let raw = dword(h.sections, at + 20)
+        let span = std.num.max(virtual_size, raw_size)
+        let memory = Region { offset: start, size: span }
+        let file = Region { offset: raw, size: raw_size }
+        if span != 0 {
+            if start % section_alignment != 0 || start < headers_size || start > image_size || span > image_size - start {
+                fail InvalidPE { reason: "PE section extends beyond image data" }
+            }
+            for previous in virtual_regions {
+                if overlapping(memory, previous) { fail InvalidPE { reason: "overlapping PE virtual sections" } }
+            }
+            virtual_regions.push(memory)
+        }
+        if raw_size != 0 {
+            if raw % file_alignment != 0 || raw_size % file_alignment != 0 ||
+                raw < headers_size || raw > size || raw_size > size - raw {
+                fail InvalidPE { reason: "PE section extends beyond file data" }
+            }
+            for previous in raw_regions {
+                if overlapping(file, previous) { fail InvalidPE { reason: "overlapping PE file sections" } }
+            }
+            raw_regions.push(file)
+        }
+
+        let name = h.sections[at..at + 8]
+        let flags = dword(h.sections, at + 36)
+        let data = std.bytes.eq(name, ".data\0\0\0") || std.bytes.eq(name, ".bss\0\0\0\0")
+        let readonly = std.bytes.eq(name, ".rdata\0\0")
+        // Require data and read flags. Exclude code, execute and discardable flags.
+        if virtual_size == 0 || (!data && !readonly) ||
+            flags & 0x000000c0 == 0 || flags & 0x40000000 == 0 ||
+            flags & 0x22000020 != 0 {
+            continue
+        }
+        ranges.push(DataRange { offset: start, size: virtual_size, writable: data && flags & 0x80000000 != 0 })
+    }
+
+    if h.directories > 16 { fail InvalidPE { reason: "unsupported PE data directories" } }
+    for i in 0u64..h.directories {
+        if i == 4 { continue } // Certificate table offsets are file offsets.
+        let at = h.directory_start + i * 8
+        let start = dword(h.optional, at)
+        let length = dword(h.optional, at + 4)
+        if start == 0 && length == 0 { continue }
+        if start == 0 || length == 0 || start > image_size || length > image_size - start {
+            fail InvalidPE { reason: "invalid mapped PE data directory" }
+        }
+        ranges = subtract_directory(ranges, Region { offset: start, size: length })
+    }
+    ranges
 }

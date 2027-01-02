@@ -1,0 +1,73 @@
+namespace core
+
+@derive(Show)
+pub struct GameError {
+    pub reason: str,
+    pub ended: bool = false,
+}
+
+pub struct Snapshot {
+    pub rows: Vec<Reading>,
+    pub measured: u64,
+    pub time: str,
+}
+
+priv fn ended() -> GameError {
+    GameError { reason: "ゲームが終了したか実行対象が変わりました", ended: true }
+}
+
+priv fn same_game(game: RunningGame) -> bool needs { std.sys.Fs } {
+    let dir = "/proc/${game.pid}"
+    let .Some(live) = process_time(dir) else { return false }
+    let .Some(uid) = effective_uid("/proc/self") else { return false }
+    "${live.started}" == game.start_ticks && effective_uid(dir) == .Some(uid) && wine_loader(dir).is_some()
+}
+
+priv fn selected_build(library: Library, definition: Definition, selection: Selection)
+    -> u64 needs { std.sys.Fs } fails { GameError } {
+    let game = selection.game
+    if !same_game(game) { fail ended() }
+    let build = observe_build(library, game, definition.game) catch {
+        ObservationError.WrongArchitecture => fail GameError { reason: "64 ビットのゲーム本体を確認できません" },
+        ObservationError.Unconfirmed(reason) => fail GameError { reason },
+    }
+    if !selection.matches(game, build, definition.trainer) { fail ended() }
+    for i in 0..definition.builds.len() {
+        if definition.builds[i].id == build { return i }
+    }
+    fail GameError { reason: "実行中のビルドに対応する定義がありません" }
+}
+
+priv fn game_file(game: RunningGame) -> std.os.Fd needs { std.sys.Fs } fails { GameError } {
+    // An open procfs memory descriptor stays bound to that address space. Never
+    // redirect an existing request to a process that inherited the numeric PID.
+    let fd = std.sys.Fs.open("/proc/${game.pid}/mem", .ReadNonBlockNoFollow) catch { e => {
+        if !same_game(game) { fail ended() }
+        fail GameError { reason: "OS が読み取りを許可しませんでした  ${e.kind.message()}" }
+    } }
+    if !same_game(game) {
+        std.sys.Fs.close_quiet(move fd)
+        fail ended()
+    }
+    fd
+}
+
+priv fn snapshot(fd: std.os.Fd, game: RunningGame, build: Build, features: [Feature])
+    -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { GameError } {
+    let started = std.num.parse_u64(game.start_ticks) ?? fail ended()
+    let start = started_after_ns(started) ?? fail ended()
+    let text = proc_text("/proc/${game.pid}/maps", 16 * 1024 * 1024) ??
+        fail GameError { reason: "ゲームのメモリ領域を確認できません" }
+    let map = game_map(text, game, build, start) ?? fail GameError { reason: "メモリ領域の変更を検出しました" }
+    let rows = read_items(map, fd, build, features)
+    if rows.len() != features.len() || !same_game(game) { fail ended() }
+    Snapshot { rows, measured: std.sys.Clock.now(), time: std.time.format_rfc3339(std.sys.Clock.wall()) }
+}
+
+pub fn observe_game(library: Library, definition: Definition, selection: Selection)
+    -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { GameError } {
+    let index = selected_build(library, definition, selection)?
+    let fd = game_file(selection.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    snapshot(fd, selection.game, definition.builds[index], definition.features)?
+}
