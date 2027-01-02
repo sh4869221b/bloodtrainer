@@ -1,0 +1,64 @@
+namespace core
+
+test "a watched allocation keeps all matching relative routes and rejects unrelated readable ranges" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let map = memory_layout()
+        let module = map.modules.get("Game.exe")?
+        let areas = image_areas(module, map.regions)
+        let bytes = std.bytes.Bytes.zeroed(0x2030)
+        bytes.put_u64_le(0x1010, 0x2004)
+        bytes.put_u64_le(0x1018, 0x200c)
+        bytes.put_u64_le(0x1020, 0x2020)
+        bytes.put_u64_le(0x1028, 0x1008)
+        bytes.put_u32_le(0x1030, 42)
+        bytes.put_u32_le(0x2008, 42)
+        bytes.put_u32_le(0x2020, 42)
+        std.sys.Fs.write("/mem", std.bytes.Bytes.into_vec(move bytes))?
+        let fd = std.sys.Fs.open("/mem", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let signal = std.sync.Atomic.new(1u64)
+        let extra = linked_areas(areas, map.regions, fd, signal, 1)?
+        assert extra.len() == 1
+        areas.push(extra[0].clone())
+        let target = InspectTarget {
+            game: sample_selection("4").game,
+            fields: BuildFields { executable: "Game.exe", local_id: .Some("game"), builds: [] },
+            name: "Game", build: .Some("1"),
+        }
+        let job = inspection(InspectLayout { target, base: module.base, areas })
+        let current = Observation.Ok(integer_value(.I32, "42")?)
+        job.watches.rows.push(Watch { address: 0x2008, kind: .I32, current })
+        job.watches.rows.push(Watch { address: 0x1030, kind: .I32, current })
+        let search = job.route_search(0)?
+        while search.area_index < job.layout.areas.len() {
+            route_block(mut search, job.layout, map.regions, fd, 0)?
+        }
+        assert search.progress.processed == search.progress.total && search.candidates.len() == 2
+        assert search.candidates[0].offset == 16 && search.candidates[0].pointer_offsets == [4i64]
+        assert search.candidates[1].offset == 24 && search.candidates[1].pointer_offsets == [-4i64]
+        let allowed = route_map(job.layout, module.clone(), map.regions, fd)
+        for route in search.candidates {
+            assert sample_route(job, allowed, fd, route, .Some(0)).comparison == .Match
+            assert sample_route(job, allowed, fd, route, .Some(1)).comparison == .Mismatch
+        }
+        let direct = RelativeRoute { module: "Game.exe", offset: 48, kind: .I32 }
+        assert sample_route(job, allowed, fd, direct, .Some(1)).comparison == .Match
+        assert sample_route(job, allowed, fd, direct, .None).comparison == .Pending
+        let outside = RelativeRoute { module: "Game.exe", offset: 32, pointer_offsets: [0], kind: .I32 }
+        assert sample_route(job, allowed, fd, outside, .None).value == .Missing
+        let _ = std.sys.Fs.write_at(fd, 0x1010, [0, 0, 0, 0, 0, 0, 0, 0])?
+        let expired = route_map(job.layout, module, map.regions, fd)
+        assert sample_route(job, expired, fd, search.candidates[1], .Some(0)).comparison == .Missing
+        let cancelled = job.route_search(0)?
+        assert cancelled.step(job, Library {}, signal, 2)? is .Cancelled
+        assert search.candidates.len() == 2
+        job.watches.rows[0].expired = true
+        assert (try job.route_search(0)) is .Err(_)
+    }
+}
+
+test "route discovery charges the current scan and rejects incomplete candidate lists at the resource limit" {
+    route_budget(SCAN_MEMORY_LIMIT - INSPECTION_RESERVE, "Game.exe", 1)?
+    assert (try route_budget(SCAN_MEMORY_LIMIT, "Game.exe", 1)) is .Err(_)
+    assert (try route_budget(0, "Game.exe", std.u64.MAX)) is .Err(_)
+}

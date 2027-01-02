@@ -1,0 +1,164 @@
+namespace core
+
+pub enum RouteStep { Running(ScanProgress), Complete(Vec<RelativeRoute>), Cancelled }
+
+pub struct RouteSearch {
+    priv watch: u64,
+    priv kind: ValueType,
+    priv address: u64,
+    priv area: InspectArea,
+    priv pid: u64,
+    priv started: str,
+    priv area_index: u64 = 0,
+    priv cursor: u64 = 0,
+    priv progress: ScanProgress = ScanProgress {},
+    priv candidates: Vec<RelativeRoute> = [],
+    priv active: bool = true,
+}
+
+priv fn route_unavailable() -> InvalidNumber {
+    InvalidNumber { message: "現在の有効な監視項目を選択してください" }
+}
+
+priv fn image_slots(area: InspectArea) -> (u64, u64) {
+    if !area.image || !area.writable { return (0, 0) }
+    let start = (area.range.start + 7) & (std.u64.MAX - 7)
+    let end = area.range.start + area.range.length
+    (start, if end > start { (end - start) / 8 } else { 0u64 })
+}
+
+/// The scan, the pending routes, and the UI's previous list coexist. Keep
+/// room within the shared inspection reserve for mappings and watch history.
+priv fn route_budget(used: u64, name: str, count: u64) fails { InvalidNumber } {
+    let per_route = 2 * std.mem.size_of<RelativeRoute>() + name.len() + 128
+    if used > SCAN_MEMORY_LIMIT - INSPECTION_RESERVE { fail scan_limit() }
+    if count > (INSPECTION_RESERVE / 8) / per_route {
+        fail InvalidNumber { message: "参照候補の一覧がメモリ予算を超えました。直前の参照案を保持します" }
+    }
+}
+
+pub fn Inspection.route_search(job: Inspection, index: u64) -> RouteSearch fails { InvalidNumber } {
+    if job.request.is_some() || job.routes.is_some() { fail InvalidNumber { message: "検索が進行中です" } }
+    if job.layout.target.build.is_none() { fail InvalidNumber { message: "ゲームのビルドが未確認です" } }
+    if index >= job.watches.rows.len() { fail route_unavailable() }
+    let watch = job.watches.rows[index]
+    if watch.expired || !(watch.current is .Ok(_)) { fail route_unavailable() }
+    let area = area_for(job.layout, watch.address, watch.kind.width()) ?? fail route_unavailable()
+    let total = 1u64
+    if !area.image {
+        total = 0
+        for image in job.layout.areas {
+            let (_, slots) = image_slots(image)
+            total += slots
+        }
+    }
+    let game = job.layout.target.game
+    RouteSearch {
+        watch: index, kind: watch.kind, address: watch.address, area,
+        pid: game.pid, started: game.start_ticks.clone(), progress: ScanProgress { total },
+    }
+}
+
+pub fn Inspection.find_routes(mut job: Inspection, library: Library, start: Option<u64>,
+    cancel: std.sync.Atomic<u64>, ticket: u64) -> RouteStep
+    needs { std.sys.Fs, std.sys.Clock } fails { GameError, InvalidNumber } {
+    let search = if start is .Some(index) { job.route_search(index)? }
+        else { std.mem.replace(mut job.routes, .None) ?? return .Cancelled }
+    let step = search.step(job, library, cancel, ticket)?
+    if step is .Running(_) { job.routes = .Some(search) }
+    step
+}
+
+priv fn route_watch_current(search: RouteSearch, job: Inspection) -> bool {
+    let layout = job.layout
+    let game = layout.target.game
+    if game.pid != search.pid || game.start_ticks != search.started || layout.target.build.is_none() ||
+        search.watch >= job.watches.rows.len() { return false }
+    let watch = job.watches.rows[search.watch]
+    !watch.expired && watch.current is .Ok(_) && watch.address == search.address && watch.kind == search.kind &&
+        area_for(layout, watch.address, watch.kind.width()) == .Some(search.area.clone())
+}
+
+priv fn route_block(mut search: RouteSearch, layout: InspectLayout, regions: [Mapping],
+    fd: std.os.Fd, used: u64) needs { std.sys.Fs } fails { InvalidNumber, GameError } {
+    let image = layout.areas[search.area_index]
+    let (first, slots) = image_slots(image)
+    if search.cursor == slots {
+        search.cursor = 0
+        search.area_index += 1
+        return
+    }
+    let at = first + search.cursor * 8
+    let count = std.num.min(slots - search.cursor, 8192u64)
+    let data = std.bytes.Bytes.with_capacity(count * 8)
+    if area_live(image, regions, fd) && region_access(regions, at, count * 8, false) == .Some(true) {
+        let _ = std.sys.Fs.read_at(fd, at, count * 8, mut data) catch { e => {
+            if e.kind is .Denied | .NotPermitted { fail GameError { reason: "OS が読み取りを拒否しました" } }
+            data.clear()
+            0u64
+        } }
+    }
+    let range = search.area.range
+    let name = layout.target.fields.executable
+    // Keep every plausible base in this allocation. A current match is
+    // evidence for comparison, not a reason to prefer the first pointer.
+    for i in 0..data.len() / 8 {
+        let pointer = std.bytes.load_u64_le(data.view_of(), i * 8)
+        if pointer == 0 || pointer < range.start || pointer - range.start >= range.length ||
+            region_access(regions, pointer, 1, true).is_none() { continue }
+        route_budget(used, name, search.candidates.len() + 1)?
+        let delta = search.address.to_i64() - pointer.to_i64()
+        search.candidates.push(RelativeRoute {
+            module: name.clone(), offset: at + i * 8 - layout.base, pointer_offsets: [delta], kind: search.kind,
+        })
+    }
+    search.cursor += count
+    search.progress.processed += count
+    search.progress.missing += count - data.len() / 8
+    search.progress.count = search.candidates.len()
+}
+
+pub fn RouteSearch.step(mut search: RouteSearch, job: Inspection, library: Library,
+    cancel: std.sync.Atomic<u64>, ticket: u64) -> RouteStep
+    needs { std.sys.Fs, std.sys.Clock } fails { GameError, InvalidNumber } {
+    if !search.active || cancel.load(.Acquire) != ticket {
+        search.active = false
+        search.candidates = []
+        return .Cancelled
+    }
+    search.active = false
+    if !route_watch_current(search, job) { fail route_unavailable() }
+    let layout = job.layout
+    let name = layout.target.fields.executable
+    let used = job.scan.memory()
+    route_budget(used, name, 1)?
+    let start = std.sys.Clock.now()
+    let regions = checked_regions(layout, library)?
+    let fd = game_file(layout.target.game)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !area_live(search.area, regions, fd) || !(read_value(fd, search.address, search.kind) is .Ok(_)) {
+        fail route_unavailable()
+    }
+    if search.area.image {
+        search.candidates.push(RelativeRoute {
+            module: name.clone(), offset: search.address - layout.base, kind: search.kind,
+        })
+    } else {
+        let before = search.progress.processed
+        while search.area_index < layout.areas.len() {
+            if cancel.load(.Acquire) != ticket { search.candidates = []; return .Cancelled }
+            route_block(mut search, layout, regions, fd, used)?
+            if search.progress.processed - before >= 131072 || std.sys.Clock.now() - start >= 12000000 {
+                search.active = true
+                return .Running(search.progress)
+            }
+        }
+        if search.progress.missing != 0 {
+            fail InvalidNumber { message: "一部の参照元が未取得です。直前の参照案を保持します" }
+        }
+    }
+    if cancel.load(.Acquire) != ticket { search.candidates = []; return .Cancelled }
+    if !same_game(layout.target.game) { fail ended() }
+    if !area_live(search.area, regions, fd) { fail route_unavailable() }
+    .Complete(std.mem.replace(mut search.candidates, []))
+}

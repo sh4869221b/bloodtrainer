@@ -1,0 +1,157 @@
+namespace core
+
+pub struct HandoffOptions {
+    pub trainer: Trainer,
+    pub feature_id: str = "value",
+    pub step: str = "1",
+    pub restore: bool = false,
+    pub invalid_identities: Vec<Scalar> = [],
+}
+
+priv fn handoff_literal(value: Scalar) -> str {
+    let text = value.display()
+    if value.kind == .U64 { toml.format_toml_string(text) } else { text }
+}
+
+priv fn handoff_step(kind: ValueType, text: str) -> str fails { DraftError } {
+    if !kind.floating() {
+        let value = integer_value(kind, text) catch { e => fail DraftError { message: e.message } }
+        return handoff_literal(value)
+    }
+    // Preserve the author's decimal spelling for the exact step grid. Only
+    // decimal-token characters may enter the TOML without quoting.
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if !std.text.is_ascii_digit(byte) && !(byte == '.' || byte == '+' || byte == '-' || byte == 'e' || byte == 'E') {
+            fail DraftError { message: "刻みを有限の十進数で指定してください" }
+        }
+    }
+    let _ = core.decimal.bits(text, kind == .F32) catch { e => fail DraftError { message: e.message } }
+    text.clone()
+}
+
+priv fn append_handoff_target(mut text: str, route: RelativeRoute, name: str, writable: bool) {
+    text.push("\n[builds.targets.$name]\nmodule = ${toml.format_toml_string(route.module)}\noffset = ${route.offset}\n")
+    text.push("type = ${toml.format_toml_string(observation_kind_text(route.kind))}\n")
+    if !route.pointer_offsets.is_empty() { text.push("pointer_offsets = ${std.json.encode(route.pointer_offsets)}\n") }
+    if writable {
+        text.push("access = \"read_write\"\nlifetime = \"instance\"\nidentity_target = \"identity\"\n")
+    } else {
+        text.push("access = \"read\"\nlifetime = \"observation\"\n")
+    }
+}
+
+priv fn append_invalid_identities(mut text: str, check: ProposalCheck, identities: [Scalar]) fails { DraftError } {
+    if identities.is_empty() { return }
+    let route = check.proposal.identity ?? fail DraftError { message: "識別用参照を指定してください" }
+    text.push("invalid_identities = [")
+    for i in 0..identities.len() {
+        let id = identities[i]
+        if !valid_scalar(route.kind, id) { fail DraftError { message: "無効な識別値の型を確認してください" } }
+        if check.first_id == .Some(id) || check.second_id == .Some(id) || check.return_id == .Some(id) ||
+            check.reused_id == .Some(id) {
+            fail DraftError { message: "識別確認に使用した値を無効な識別値として指定できません" }
+        }
+        if i != 0 { text.push(", ") }
+        text.push(handoff_literal(id))
+    }
+    text.push("]\n")
+}
+
+/// Create a single-feature draft from the verified relative route. The output
+/// remains a Studio draft. It contains no live address, saved observation,
+/// permission from the investigation or completed Studio test result.
+pub fn handoff_definition(check: ProposalCheck, fields: BuildFields, options: HandoffOptions)
+    -> str fails { DraftError } {
+    let verdict = check.verdict()
+    if verdict == .Blocked { fail DraftError { message: "参照の位置と意味を再起動後にも確認してください" } }
+    let proposal = check.proposal
+    let context = proposal.context
+    if !std.text.eq_ignore_ascii_case(proposal.value.module, fields.executable) ||
+        (proposal.identity is .Some(identity) && !std.text.eq_ignore_ascii_case(identity.module, fields.executable)) {
+        fail DraftError { message: "確認したモジュールとゲーム本体が一致しません" }
+    }
+    if !fields.builds.is_empty() && !fields.builds.contains(context.build) {
+        fail DraftError { message: "確認した実行ビルドと下書きの対象が一致しません" }
+    }
+    let trainer = options.trainer
+    let name = toml.format_toml_string(trainer.name)
+    let version = trainer.version
+    let text = "schema_version = 1\n\n[trainer]\n"
+    text.push("id = ${toml.format_toml_string(trainer.id)}\nname = $name\n")
+    text.push("version = \"${version.major}.${version.minor}.${version.patch}\"\n")
+    text.push("author = ${toml.format_toml_string(trainer.author)}\nlicense = ${toml.format_toml_string(trainer.license)}\n")
+    text.push("language = ${toml.format_toml_string(trainer.language)}\n\n[game]\n")
+    if fields.local_id is .Some(local_id) && fields.steam_app_id.is_none() && context.game_id == "local:$local_id" {
+        text.push("source = \"local\"\nlocal_id = ${toml.format_toml_string(local_id)}\n")
+    } else if fields.steam_app_id is .Some(app_id) && fields.local_id.is_none() && context.game_id == "steam:$app_id" {
+        text.push("source = \"steam\"\nsteam_app_id = $app_id\n")
+    } else { fail DraftError { message: "確認したゲームと下書きの対象が一致しません" } }
+    text.push("executable = ${toml.format_toml_string(fields.executable)}\noffline_only = true\n")
+    text.push("\n[[builds]]\nid = ${toml.format_toml_string(context.build)}\n")
+    append_handoff_target(mut text, proposal.value, "value", verdict == .Instance)
+    if verdict == .Instance {
+        append_invalid_identities(mut text, check, options.invalid_identities)?
+        let identity = proposal.identity ?? fail DraftError { message: "識別用参照を指定してください" }
+        append_handoff_target(mut text, identity, "identity", false)
+    }
+    text.push("\n[[features]]\nid = ${toml.format_toml_string(options.feature_id)}\n")
+    text.push("name = ${toml.format_toml_string(proposal.meaning)}\ntarget = \"value\"\n")
+    text.push("description = ${toml.format_toml_string(proposal.action)}\n")
+    if verdict == .Instance {
+        let bounds = proposal.bounds ?? fail DraftError { message: "変更の許容範囲を指定してください" }
+        let step = handoff_step(proposal.value.kind, options.step)?
+        text.push("control = \"number\"\naction = \"set\"\n")
+        text.push("min = ${handoff_literal(bounds.min)}\nmax = ${handoff_literal(bounds.max)}\nstep = $step\n")
+        if options.restore { text.push("restore = true\n") }
+    } else {
+        text.push("control = \"display\"\naction = \"read\"\n")
+    }
+    let _ = parse_definition(text, "trainer.toml") catch { e =>
+        fail DraftError { message: "${e.field}: ${e.message}" }
+    }
+    text
+}
+
+pub fn handoff_match_text(result: ProposalMatch) -> str {
+    match result {
+        .Pending => "未確認",
+        .Match => "一致",
+        .Mismatch => "不一致",
+        .Ambiguous => "複数候補",
+        .Missing => "欠測",
+    }
+}
+
+pub fn handoff_identity_issue(issue: IdentityIssue) -> str {
+    match issue {
+        .None => "未確認",
+        .Missing => "欠測",
+        .Duplicate => "重複",
+        .Reused => "再利用",
+        .Invalid => "無効",
+    }
+}
+
+/// The scene assessments explain why this draft is usable as a starting
+/// point. The actual addresses and sample numbers stay with the Inspector.
+pub fn handoff_description(check: ProposalCheck) -> str {
+    let text = "# 参照の確認結果\n\n"
+    text.push("- 初回 ${handoff_match_text(check.initial)}\n")
+    text.push("- ロード後 ${handoff_match_text(check.load)}\n")
+    text.push("- 再起動後 ${handoff_match_text(check.restart)}\n")
+    text.push("- 対象A ${handoff_match_text(check.a)}\n")
+    text.push("- 対象B ${handoff_match_text(check.b)}\n")
+    text.push("- 再びA ${handoff_match_text(check.return_a)}\n")
+    text.push("- 対象の再利用 ${handoff_match_text(check.reuse)}\n")
+    for issue in check.identity_issues {
+        text.push("- 識別値の問題 ${handoff_identity_issue(issue)}\n")
+    }
+    let status = match check.verdict() {
+        .Blocked => "参照未確認",
+        .Display => "表示専用",
+        .Instance => "識別可能",
+    }
+    text.push("\n判定 $status\n\nStudio で操作と再起動後の動作を別途検証してください。\n")
+    text
+}

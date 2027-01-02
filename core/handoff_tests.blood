@@ -1,0 +1,160 @@
+namespace core
+
+priv fn handoff_fixture(kind: ValueType, bounds: Limits) -> Proposal {
+    Proposal {
+        context: ObservationContext {
+            project: "/home/author/harbor", game_id: "local:harbor-relay", game_name: "Harbor Relay", build: "1.0.0.0",
+        },
+        value: RelativeRoute { module: "HarborRelay.exe", offset: 0x8020, pointer_offsets: [0, -4], kind },
+        identity: .Some(RelativeRoute { module: "HarborRelay.exe", offset: 0x8018, kind: .U32 }),
+        meaning: "積荷", action: "購入と売却で変化する", bounds: .Some(bounds),
+    }
+}
+
+priv fn local_handoff_fields() -> BuildFields {
+    BuildFields { local_id: .Some("harbor-relay"), executable: "HarborRelay.exe", builds: [] }
+}
+
+priv fn handoff_options() -> HandoffOptions {
+    HandoffOptions { trainer: Trainer {
+        id: "harbor-relay", name: "Harbor Relay", author: "Author", license: "MIT", language: "ja",
+        version: Version { major: 1, minor: 0, patch: 0 },
+    }, feature_id: "cargo" }
+}
+
+priv fn route_confirmed(proposal: Proposal) -> ProposalCheck {
+    let check = proposal_check(proposal)
+    assert record_scene(mut check, .Initial, .Match, .Missing, false)
+    assert record_scene(mut check, .Load, .Match, .Missing, false)
+    assert record_scene(mut check, .Restart, .Match, .Missing, true)
+    check
+}
+
+priv fn verified_handoff(proposal: Proposal) -> ProposalCheck {
+    let check = route_confirmed(proposal)
+    assert record_scene(mut check, .A, .Match, .Ok(Scalar { kind: .U32, bits: 701 }), false)
+    assert record_scene(mut check, .B, .Match, .Ok(Scalar { kind: .U32, bits: 702 }), false)
+    assert record_scene(mut check, .ReturnA, .Match, .Ok(Scalar { kind: .U32, bits: 701 }), false)
+    assert record_scene(mut check, .Reuse, .Match, .Ok(Scalar { kind: .U32, bits: 703 }), false)
+    assert check.verdict() == .Instance
+    check
+}
+
+test "verified relative references generate a valid single-feature instance definition without live values or addresses" {
+    let limits = Limits { min: integer_value(.I32, "0")?, max: integer_value(.I32, "999")? }
+    let check = verified_handoff(handoff_fixture(.I32, limits))
+    let options = handoff_options()
+    options.invalid_identities = [integer_value(.U32, "0")?]
+    options.restore = true
+    let text = handoff_definition(check, local_handoff_fields(), options)?
+    let def = parse_definition(text, "trainer.toml")?
+    assert def.game.local_id == .Some("harbor-relay") && def.game.steam_app_id.is_none()
+    assert def.builds.len() == 1 && def.builds[0].id == "1.0.0.0"
+    let value = def.builds[0].targets.get("value")?
+    let identity = def.builds[0].targets.get("identity")?
+    assert value.kind == .I32 && value.offset == 0x8020 && value.pointer_offsets == [0, -4]
+    assert value.writable && value.lifetime == .Instance && value.identity_target == .Some("identity")
+    assert value.invalid_identities == [integer_value(.U32, "0")?]
+    assert identity.offset == 0x8018 && identity.kind == .U32 && !identity.writable && identity.lifetime == .Observation
+    assert def.features.len() == 1 && def.features[0].id == "cargo"
+    assert def.features[0].control is .Number(number) && number.limits == limits &&
+        number.step == integer_value(.I32, "1")? && number.freeze_modes.is_empty()
+    assert def.features[0].restore == .Some(limits)
+    assert !text.contains("/home/author") && !text.contains("701") && !text.contains("702") && !text.contains("703")
+    let description = handoff_description(check)
+    assert description.contains("識別可能") && description.contains("再起動後 一致")
+    assert !description.contains("701") && !description.contains("702") && !description.contains("703")
+}
+
+test "unconfirmed position cannot generate a draft and identification failure produces only a display" {
+    let limits = Limits { min: integer_value(.I32, "0")?, max: integer_value(.I32, "999")? }
+    let proposal = handoff_fixture(.I32, limits)
+    let check = proposal_check(proposal)
+    let options = handoff_options()
+    options.restore = true
+    assert (try handoff_definition(check, local_handoff_fields(), options)) is .Err(_)
+    let read = route_confirmed(proposal)
+    assert record_scene(mut read, .A, .Match, .Ok(Scalar { kind: .U32, bits: 1 }), false)
+    assert record_scene(mut read, .B, .Match, .Ok(Scalar { kind: .U32, bits: 1 }), false)
+    assert record_scene(mut read, .ReturnA, .Match, .Missing, false)
+    assert record_scene(mut read, .Reuse, .Match, .Ok(Scalar { kind: .U32, bits: 1 }), false)
+    assert read.verdict() == .Display
+    let text = handoff_definition(read, local_handoff_fields(), options)?
+    let def = parse_definition(text, "trainer.toml")?
+    assert def.builds[0].targets.len() == 1
+    let target = def.builds[0].targets.get("value")?
+    assert target.lifetime == .Observation && !target.writable && target.identity_target.is_none()
+    assert def.features[0].control is .Display && def.features[0].restore.is_none()
+    assert !text.contains("restore") && !text.contains("read_write")
+    assert handoff_description(read).contains("表示専用") && handoff_description(read).contains("欠測")
+}
+
+test "user labels and decimal inputs cannot inject TOML and remain exact where typed" {
+    let min = Scalar { kind: .F32, bits: core.decimal.bits("0.5", true)? }
+    let max = Scalar { kind: .F32, bits: core.decimal.bits("3.0", true)? }
+    let proposal = handoff_fixture(.F32, Limits { min, max })
+    proposal.meaning = "倍率 \"表示\"\n[game]\nsource = \"steam\""
+    proposal.action = "倍率を調整\\比較\t補足"
+    let check = verified_handoff(proposal)
+    let options = handoff_options()
+    options.trainer.author = "名前 \"作者\"\n別の行\u{007f}"
+    options.step = "0.1"
+    let text = handoff_definition(check, local_handoff_fields(), options)?
+    let def = parse_definition(text, "trainer.toml")?
+    assert def.trainer.author == options.trainer.author
+    assert def.features[0].name == proposal.meaning && def.features[0].description == .Some(proposal.action)
+    assert def.features[0].control is .Number(number) && number.last == 25 &&
+        number.step.bits == core.decimal.bits("0.1", true)?
+    options.step = "0.1\n[[features]]"
+    assert (try handoff_definition(check, local_handoff_fields(), options)) is .Err(_)
+    options.step = "0.3"
+    assert (try handoff_definition(check, local_handoff_fields(), options)) is .Err(_)
+}
+
+test "unsigned 64-bit bounds cross TOML without precision loss and different game IDs or builds cannot be substituted" {
+    let limits = Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "18446744073709551615")? }
+    let proposal = handoff_fixture(.U64, limits)
+    proposal.context.game_id = "steam:77"
+    proposal.context.build = "100"
+    let check = verified_handoff(proposal)
+    let options = handoff_options()
+    let fields = BuildFields { steam_app_id: .Some(77), executable: "HarborRelay.exe", builds: ["100"] }
+    let text = handoff_definition(check, fields, options)?
+    let def = parse_definition(text, "trainer.toml")?
+    assert text.contains("max = \"18446744073709551615\"") && text.contains("step = \"1\"")
+    assert def.game.steam_app_id == .Some(77) && def.features[0].control is .Number(number) && number.limits == limits
+    fields.steam_app_id = .Some(11)
+    assert (try handoff_definition(check, fields, options)) is .Err(_)
+    fields.steam_app_id = .Some(77)
+    fields.builds = ["99"]
+    assert (try handoff_definition(check, fields, options)) is .Err(_)
+    options.invalid_identities = [integer_value(.U32, "701")?]
+    fields.builds = ["100"]
+    assert (try handoff_definition(check, fields, options)) is .Err(_)
+}
+
+test "the generated reference and evidence description can be committed and read by Studio without a game" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-handoff")?
+        defer std.r#test.TempDir.close(move temp)?
+        let project = temp.join("project")?
+        let data = temp.join("data")?
+        std.sys.Fs.make_dir_all(project)?
+        let bounds = Limits { min: integer_value(.I32, "0")?, max: integer_value(.I32, "999")? }
+        let proposal = handoff_fixture(.I32, bounds)
+        proposal.context.project = project.clone()
+        let check = verified_handoff(proposal)
+        let content = handoff_definition(check, local_handoff_fields(), handoff_options())?
+        let files = [DraftFile { name: "trainer.toml", content }, DraftFile { name: "README.md", content: handoff_description(check) }]
+        let empty = register_draft(data, project, [])?
+        let saved = save_draft(data, empty, files)?
+        assert saved.state == .Applied && saved.files.len() == 2
+        let reopened = current_draft(data, project)?
+        assert reopened is .Some(revision) && revision.state == .Applied && revision.revision == saved.revision
+        let .Some(reloaded) = find_draft_file(draft_files(project)?, "trainer.toml") else { assert false; return }
+        let definition = parse_definition(reloaded.content, reloaded.name)?
+        let target = definition.builds[0].targets.get("value")?
+        assert target.lifetime == .Instance && target.pointer_offsets == proposal.value.pointer_offsets
+        assert draft_results(data, saved.project_id)?.is_empty()
+    }
+}

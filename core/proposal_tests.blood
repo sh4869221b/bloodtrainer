@@ -1,0 +1,179 @@
+namespace core
+
+priv fn cargo_proposal(project: str) -> Proposal {
+    Proposal {
+        context: ObservationContext {
+            project: project.clone(), game_id: "local:harbor-relay", game_name: "Harbor Relay", build: "1.0.0.0",
+        },
+        value: RelativeRoute { module: "HarborRelay.exe", offset: 32, pointer_offsets: [16, -4], kind: .U64 },
+        identity: .Some(RelativeRoute { module: "HarborRelay.exe", offset: 24, kind: .U32 }),
+        meaning: "積荷", action: "購入で1増え、売却で1減る",
+    }
+}
+
+priv fn courier(id: u64) -> Observation { .Ok(Scalar { kind: .U32, bits: id }) }
+
+test "a verified route alone allows display and a distinct identity through A B A and reuse allows an instance" {
+    for back in [1u64, 3] {
+        let check = proposal_check(cargo_proposal("/pier"))
+        check.proposal.bounds = .Some(Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "100")? })
+        assert record_scene(mut check, .Initial, .Match, .Missing, false)
+        assert record_scene(mut check, .Load, .Match, .Missing, false)
+        assert !record_scene(mut check, .Restart, .Match, .Missing, false)
+        assert check.status(.Restart) == .Pending && check.verdict() == .Blocked
+        assert record_scene(mut check, .Restart, .Match, .Missing, true)
+        assert check.verdict() == .Display
+        assert !record_scene(mut check, .B, .Match, courier(2), false)
+        assert record_scene(mut check, .A, .Match, courier(1), false)
+        assert record_scene(mut check, .B, .Match, courier(2), false)
+        assert record_scene(mut check, .ReturnA, .Match, courier(back), false)
+        assert check.verdict() == .Display
+        assert record_scene(mut check, .Reuse, .Match, courier(4), false)
+        assert check.identity_issue == .None && check.verdict() == .Instance
+    }
+}
+
+test "missing duplicate and recycled identifiers remain disqualifying after a later good reading" {
+    let check = proposal_check(cargo_proposal("/pier"))
+    for scene in [ProposalScene.Initial, .Load, .Restart] {
+        assert record_scene(mut check, scene, .Match, .Missing, scene == .Restart)
+    }
+    assert record_scene(mut check, .A, .Match, courier(1), false)
+    assert record_scene(mut check, .B, .Match, courier(1), false)
+    assert record_scene(mut check, .B, .Match, courier(2), false)
+    assert record_scene(mut check, .ReturnA, .Match, .Missing, false)
+    assert record_scene(mut check, .ReturnA, .Match, courier(3), false)
+    assert record_scene(mut check, .Reuse, .Match, courier(1), false)
+    assert record_scene(mut check, .Reuse, .Match, courier(4), false)
+    assert check.identity_issue == .Duplicate
+    assert check.identity_issues == [IdentityIssue.Duplicate, .Missing, .Reused]
+    assert check.verdict() == .Display
+}
+
+test "live route comparison requires a real restart and reuse of an observed location in the new connection" {
+    let check = proposal_check(cargo_proposal("/pier"))
+    check.proposal.bounds = .Some(Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "100")? })
+    let sample = RouteReading {
+        value: RouteSample { value: .Ok(integer_value(.U64, "5")?), comparison: .Match, address: 0x3000, writable: true },
+        identity: RouteSample { value: courier(10), comparison: .Match, address: 0x1010 },
+    }
+    assert (try check.record_reading(.Load, sample, .Match, false)) is .Err(_)
+    check.record_reading(.Initial, sample, .Match, false)?
+    check.record_reading(.Load, sample, .Match, false)?
+    assert (try check.record_reading(.Restart, sample, .Match, false)) is .Err(_)
+    let next = check.after_disconnect()
+    next.record_reading(.Restart, sample, .Match, true)?
+    next.record_reading(.A, sample, .Match, true)?
+    sample.value.address = 0x3040
+    sample.identity.value = courier(11)
+    next.record_reading(.B, sample, .Match, true)?
+    sample.value.address = 0x3000
+    sample.identity.value = courier(12)
+    next.record_reading(.ReturnA, sample, .Match, true)?
+    sample.value.address = 0x3080
+    sample.identity.value = courier(13)
+    assert (try next.record_reading(.Reuse, sample, .Match, true)) is .Err(_)
+    assert next.verdict() == .Display
+    sample.value.address = 0x3040
+    next.record_reading(.Reuse, sample, .Match, true)?
+    assert next.verdict() == .Instance
+    let fresh = next.after_disconnect()
+    assert fresh.restart == .Pending && fresh.first_id.is_none() && fresh.scene_addresses.is_empty()
+    assert fresh.verdict() == .Blocked
+    sample.value.comparison = .Mismatch
+    fresh.record_reading(.Restart, sample, .Match, true)?
+    assert fresh.restart == .Mismatch && fresh.verdict() == .Blocked
+    next.proposal.bounds = .None
+    assert next.verdict() == .Display
+}
+
+test "an ambiguous or lost location cannot be exported even as a display" {
+    let proposal = cargo_proposal("/pier")
+    proposal.identity = .None
+    let check = proposal_check(proposal)
+    assert record_scene(mut check, .Initial, .Match, .Missing, false)
+    assert record_scene(mut check, .Load, .Match, .Missing, false)
+    assert record_scene(mut check, .Restart, .Match, .Missing, true)
+    assert !record_scene(mut check, .A, .Match, courier(1), false)
+    assert check.verdict() == .Display
+    for outcome in [ProposalMatch.Ambiguous, .Missing, .Mismatch] {
+        assert record_scene(mut check, .Load, outcome, .Missing, false)
+        assert check.load == outcome && check.verdict() == .Blocked
+    }
+}
+
+test "an integer from a conflicting or unavailable identity watch cannot qualify a writable route" {
+    for comparison in [ProposalMatch.Mismatch, .Missing, .Ambiguous] {
+        let check = proposal_check(cargo_proposal("/pier"))
+        check.proposal.bounds = .Some(Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "100")? })
+        let sample = RouteReading {
+            value: RouteSample { value: .Ok(integer_value(.U64, "5")?), address: 0x3000, comparison: .Match, writable: true },
+            identity: RouteSample { value: courier(1), address: 0x1010, comparison: .Match },
+        }
+        for scene in [ProposalScene.Initial, .Load, .Restart, .A] {
+            check.record_reading(scene, sample, .Match, scene == .Restart)?
+        }
+        sample.identity.comparison = comparison
+        sample.identity.value = courier(2)
+        check.record_reading(.B, sample, .Match, true)?
+        sample.identity.comparison = .Pending
+        sample.identity.value = courier(3)
+        check.record_reading(.ReturnA, sample, .Match, true)?
+        sample.identity.value = courier(4)
+        check.record_reading(.Reuse, sample, .Match, true)?
+        assert check.second_id.is_none() && check.verdict() == .Display
+    }
+}
+
+test "project proposals reopen as read-only relative routes with exact authored bounds and no session evidence" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-proposals")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let project = temp.join("project")?
+        let other = temp.join("other")?
+        assert saved_proposals(data, project)?.is_empty() && !std.sys.Fs.exists(data)?
+        let cargo = cargo_proposal(project)
+        cargo.bounds = .Some(Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "18446744073709551615")? })
+        let id = save_proposal(data, cargo)?
+        let speed = cargo_proposal(project)
+        speed.identity = .None
+        speed.value = RelativeRoute { module: "HarborRelay.exe", offset: 8, kind: .F32 }
+        speed.bounds = .Some(Limits { min: Scalar { kind: .F32, bits: 0x3e800000 }, max: Scalar { kind: .F32, bits: 0x3fc00000 } })
+        speed.meaning = "速度"
+        speed.action = "時間倍率を切り替える"
+        let next = save_proposal(data, speed)?
+        assert saved_proposals(data, other)?.is_empty() && !delete_proposal(data, other, id)?
+        let found = saved_proposals(data, project)?
+        assert found.len() == 2 && found[0].id == id && found[1].id == next
+        assert found[0].proposal == cargo && found[1].proposal == speed
+        let fresh = proposal_check(found[0].proposal)
+        assert fresh.verdict() == .Blocked && fresh.identity_issues.is_empty()
+        let target = found[0].proposal.value.read_target()
+        assert !target.writable && target.lifetime == .Observation && target.identity_target.is_none()
+        assert delete_proposal(data, project, id)? && !delete_proposal(data, project, id)?
+        assert saved_proposals(data, project)?[0].id == next
+        let library = discover(temp.path(), data)
+        assert library.local.is_empty() && library.warnings.is_empty()
+    }
+}
+
+test "a route rejects absolute modules, overlapping or floating identifiers and invalid bounds before saving" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-invalid-proposal")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let proposal = cargo_proposal("/pier")
+        proposal.value.module = "/tmp/HarborRelay.exe"
+        assert (try save_proposal(data, proposal)) is .Err(_)
+        proposal.value.module = "HarborRelay.exe"
+        proposal.identity = .Some(proposal.value.clone())
+        assert (try save_proposal(data, proposal)) is .Err(_)
+        proposal.identity = .Some(RelativeRoute { module: "HarborRelay.exe", offset: 24, kind: .F32 })
+        assert (try save_proposal(data, proposal)) is .Err(_)
+        proposal.identity = .None
+        proposal.bounds = .Some(Limits { min: integer_value(.U64, "1")?, max: integer_value(.U64, "0")? })
+        assert (try save_proposal(data, proposal)) is .Err(_)
+        assert !std.sys.Fs.exists(data)?
+    }
+}

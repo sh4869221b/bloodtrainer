@@ -1,0 +1,188 @@
+namespace core
+
+@derive(Eq)
+pub struct RelativeRoute {
+    pub module: str,
+    pub offset: u64,
+    pub pointer_offsets: Vec<i64> = [],
+    pub kind: ValueType,
+}
+
+/// A saved route describes how to find a value. It grants no access, even
+/// when the author previously changed the value in another session.
+pub fn RelativeRoute.read_target(route: RelativeRoute) -> Target {
+    Target {
+        module: route.module.clone(), offset: route.offset, pointer_offsets: route.pointer_offsets.clone(),
+        kind: route.kind, writable: false, lifetime: .Observation, identity_target: .None, invalid_identities: [],
+    }
+}
+
+@derive(Eq)
+pub struct Proposal {
+    pub context: ObservationContext,
+    pub value: RelativeRoute,
+    pub identity: Option<RelativeRoute> = .None,
+    pub meaning: str,
+    pub action: str,
+    pub bounds: Option<Limits> = .None,
+}
+
+@derive(Show)
+pub struct ProposalError { pub message: str }
+
+priv fn valid_route(route: RelativeRoute) -> bool {
+    let name = route.module
+    !name.trim().is_empty() && name != "." && name != ".." && !name.contains("/") &&
+        !name.contains("\\") && !name.contains(":") && !name.contains("\0") && route.offset <= std.i64.MAX.to_u64()
+}
+
+priv fn validate_proposal(proposal: Proposal) fails { ProposalError } {
+    let context = proposal.context
+    if !absolute_path(context.project) || !required_observation_text(context.game_id) ||
+        !required_observation_text(context.game_name) || !required_observation_text(context.build) {
+        fail ProposalError { message: "プロジェクト、ゲーム、対象ビルドを指定してください" }
+    }
+    if !required_observation_text(proposal.meaning.trim()) || !required_observation_text(proposal.action.trim()) {
+        fail ProposalError { message: "値の意味と確認した操作を指定してください" }
+    }
+    if !valid_route(proposal.value) {
+        fail ProposalError { message: "モジュール名と相対位置を確認してください" }
+    }
+    if proposal.identity is .Some(id) {
+        if !valid_route(id) || id.kind.floating() || target_overlap(proposal.value.read_target(), id.read_target()) {
+            fail ProposalError { message: "識別用には対象と重ならない整数の参照を指定してください" }
+        }
+    }
+    if proposal.bounds is .Some(bounds) {
+        if !valid_scalar(proposal.value.kind, bounds.min) || !valid_scalar(proposal.value.kind, bounds.max) ||
+            number_less(bounds.max, bounds.min) {
+            fail ProposalError { message: "許容範囲の型と上下限を確認してください" }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProposalScene { Initial, Load, Restart, A, B, ReturnA, Reuse }
+
+@derive(Copy, Eq, Show)
+pub enum ProposalMatch { Pending, Match, Mismatch, Ambiguous, Missing }
+
+@derive(Copy, Eq, Show)
+pub enum IdentityIssue { None, Missing, Duplicate, Reused, Invalid }
+
+@derive(Copy, Eq, Show)
+pub enum ProposalVerdict { Blocked, Display, Instance }
+
+/// Only the proposal itself may be saved. Scene assessments and identity
+/// observations stay with this evaluation and are never loaded as evidence.
+pub struct ProposalCheck {
+    pub proposal: Proposal,
+    pub initial: ProposalMatch = .Pending,
+    pub load: ProposalMatch = .Pending,
+    pub restart: ProposalMatch = .Pending,
+    pub a: ProposalMatch = .Pending,
+    pub b: ProposalMatch = .Pending,
+    pub return_a: ProposalMatch = .Pending,
+    pub reuse: ProposalMatch = .Pending,
+    pub identity_issue: IdentityIssue = .None,
+    pub identity_issues: Vec<IdentityIssue> = [],
+    priv first_id: Option<Scalar> = .None,
+    priv second_id: Option<Scalar> = .None,
+    priv return_id: Option<Scalar> = .None,
+    priv reused_id: Option<Scalar> = .None,
+    priv scene_addresses: Vec<u64> = [],
+    priv read_only: bool = false,
+}
+
+pub fn proposal_check(proposal: Proposal) -> ProposalCheck {
+    ProposalCheck { proposal: proposal.clone() }
+}
+
+/// Transfer only the assessments needed for the restart comparison. A new
+/// game must establish its own live identity sequence and reusable sites.
+pub fn ProposalCheck.after_disconnect(check: ProposalCheck) -> ProposalCheck {
+    ProposalCheck {
+        proposal: check.proposal.clone(), initial: check.initial, load: check.load,
+        identity_issue: check.identity_issue, identity_issues: check.identity_issues.clone(),
+        read_only: check.read_only,
+    }
+}
+
+pub fn ProposalCheck.status(check: ProposalCheck, scene: ProposalScene) -> ProposalMatch {
+    match scene {
+        .Initial => check.initial,
+        .Load => check.load,
+        .Restart => check.restart,
+        .A => check.a,
+        .B => check.b,
+        .ReturnA => check.return_a,
+        .Reuse => check.reuse,
+    }
+}
+
+priv fn flag_identity(mut check: ProposalCheck, issue: IdentityIssue) {
+    if check.identity_issue == .None { check.identity_issue = issue }
+    if !check.identity_issues.contains(issue) { check.identity_issues.push(issue) }
+}
+
+priv fn check_identity(mut check: ProposalCheck, scene: ProposalScene, identity: Observation, kind: ValueType) {
+    let .Ok(id) = identity else { flag_identity(mut check, .Missing); return }
+    if !valid_scalar(kind, id) || kind.floating() { flag_identity(mut check, .Invalid); return }
+    // Returning to A can restore A's original ID or assign a new generation.
+    // Only adjacent changes must differ, except for an explicitly new entity.
+    match scene {
+        .A => check.first_id = .Some(id),
+        .B => {
+            if check.first_id == .Some(id) { flag_identity(mut check, .Duplicate) }
+            check.second_id = .Some(id)
+        },
+        .ReturnA => {
+            if check.second_id == .Some(id) { flag_identity(mut check, .Duplicate) }
+            check.return_id = .Some(id)
+        },
+        .Reuse => {
+            if check.first_id == .Some(id) || check.second_id == .Some(id) || check.return_id == .Some(id) {
+                flag_identity(mut check, .Reused)
+            }
+            check.reused_id = .Some(id)
+        },
+        _ => (),
+    }
+}
+
+/// The caller verifies the live process and supplies the author's assessment
+/// of the value. Equality with a past reading alone cannot verify a route.
+priv fn record_scene(mut check: ProposalCheck, scene: ProposalScene, comparison: ProposalMatch,
+    identity: Observation, restarted: bool) -> bool {
+    if comparison == .Pending || (scene == .Restart && !restarted) { return false }
+    match scene {
+        .Initial => check.initial = comparison,
+        .Load => check.load = comparison,
+        .Restart => check.restart = comparison,
+        .A | .B | .ReturnA | .Reuse => {
+            let .Some(route) = check.proposal.identity else { return false }
+            let kind = route.kind
+            match scene {
+                .A if check.b == .Pending => check.a = comparison,
+                .B if check.a != .Pending && check.return_a == .Pending => check.b = comparison,
+                .ReturnA if check.b != .Pending && check.reuse == .Pending => check.return_a = comparison,
+                .Reuse if check.return_a != .Pending => check.reuse = comparison,
+                _ => return false,
+            }
+            check_identity(mut check, scene, identity, kind)
+        },
+    }
+    true
+}
+
+pub fn ProposalCheck.verdict(check: ProposalCheck) -> ProposalVerdict {
+    if (try validate_proposal(check.proposal)) is .Err(_) ||
+        check.initial != .Match || check.load != .Match || check.restart != .Match { return .Blocked }
+    let verified = check.proposal.identity.is_some() && check.identity_issue == .None &&
+        check.proposal.bounds.is_some() && !check.read_only
+    for result in [check.a, check.b, check.return_a, check.reuse] {
+        if result == .Pending { verified = false }
+        else if result != .Match { return .Blocked }
+    }
+    if verified { .Instance } else { .Display }
+}

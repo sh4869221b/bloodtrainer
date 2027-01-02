@@ -32,6 +32,7 @@ pub struct Inspection {
     priv scan: Scan = Scan {},
     priv result: SearchPage = SearchPage {},
     priv request: Option<SearchRequest> = .None,
+    priv routes: Option<RouteSearch> = .None,
     priv start_ns: u64 = 0,
     priv started: str = "",
 }
@@ -69,6 +70,7 @@ pub fn search_estimate(layout: InspectLayout, area: u64, span: Option<ScanRange>
 
 pub fn Inspection.begin(mut job: Inspection, move request: SearchRequest)
     needs { std.sys.Clock } fails { InvalidNumber } {
+    if job.routes.is_some() { fail InvalidNumber { message: "参照候補を調査中です" } }
     let space = search_space(job.layout, request.area, request.span, request.kind, request.unaligned)?
     job.scan.begin(space, request.filter, request.refine, INSPECTION_RESERVE)?
     job.during = Marks {}
@@ -80,6 +82,7 @@ pub fn Inspection.begin(mut job: Inspection, move request: SearchRequest)
 pub fn Inspection.cancel(mut job: Inspection) {
     job.scan.cancel()
     job.request = .None
+    job.routes = .None
 }
 
 pub fn Inspection.page(job: Inspection, offset: u64, limit: u64) -> SearchPage {
