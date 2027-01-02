@@ -60,7 +60,11 @@ test "indirect references retain identity and reject cycles and live aliases" {
     provide { std.sys.MemFs } {
         let layout = memory_layout()
         let build = reference_build()?
-        let features = [example_item("item", .I32), example_item("alias", .I16)]
+        let item = restorable_counter()
+        item.target = "item"
+        let alias = example_item("alias", .I16)
+        alias.restore = .Some(Limits { min: integer_value(.I16, "0")?, max: integer_value(.I16, "100")? })
+        let features = [item, alias]
         let bytes = std.bytes.Bytes.zeroed(0x2030)
         bytes.put_u32_le(0x1010, 7)
         bytes.put_u64_le(0x1018, 0x2004)
@@ -75,6 +79,24 @@ test "indirect references retain identity and reject cycles and live aliases" {
         let _ = std.sys.Fs.write_at(fd, 0x1020, [8, 32, 0, 0, 0, 0, 0, 0])?
         let next = read_items(layout, fd, build, features)
         assert !next[0].conflict && !next[1].conflict
+        let s = session()
+        let gate = transfer_gate()
+        assert s.attach(sample_selection("1"), features) && s.confirm(.Change)
+        assert accept_samples(mut s, features, Snapshot { rows: next.clone(), measured: 10, time: "" })
+        for i in 0..features.len() {
+            let .Some(value) = s.items[i].current() else { assert false; return }
+            s.items[i].access = .Writable
+            s.items[i].origin = .Saved(value)
+        }
+        assert s.begin_hold(gate, features, 0, .Current, 11) == .Accepted
+        assert s.change(features, 1, .Apply)? == .Accepted
+        s.schedule(false, 12)
+        assert accept_samples(mut s, features, Snapshot { rows: overlap, measured: 13, time: "" })
+        assert s.hold_count() == 0 && s.dispatch(gate, 14).is_none() && s.connection == .ReadOnly
+        assert s.items[0].origin == .Empty && s.items[1].origin == .Empty
+        assert accept_samples(mut s, features, Snapshot { rows: next.clone(), measured: 15, time: "" })
+        s.schedule(false, 16)
+        assert s.connection == .Unverified && s.hold_count() == 0 && s.dispatch(gate, 16).is_none()
         let _ = std.sys.Fs.write_at(fd, 0x1010, [8, 0, 0, 0])?
         let changed = read_items(layout, fd, build, features)
         assert changed[0].reference != next[0].reference && changed[0].value == next[0].value
