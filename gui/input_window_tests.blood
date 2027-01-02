@@ -64,3 +64,19 @@ test "row movement repeats while focus follows the selected numeric field" {
         assert w.key_state.repeat(102, 100000000).is_none()
     }
 }
+
+test "the last device disappearing reports input loss even with both surfaces hidden" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (endpoint, peer) = std.os.unix_pair()?
+        let other = std.os.into_raw(move peer)
+        defer close_fd(other)
+        let w = Window {
+            wire: Wire { fd: std.os.into_raw(move endpoint), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) },
+            seat: 4, keyboard: 6, pointer: 7,
+        }
+        defer close(move w)
+        assert dispatch(mut w, input_words(4, 0, [1]))?.is_none()
+        assert dispatch(mut w, input_words(4, 0, [0]))? is .Some(.InputLost)
+        assert dispatch(mut w, input_words(4, 0, [0]))?.is_none()
+    }
+}

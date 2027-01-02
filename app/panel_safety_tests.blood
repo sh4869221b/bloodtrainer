@@ -1,0 +1,60 @@
+namespace bloodtrainer
+
+test "hiding a pending panel edit leaves one admitted operation and no candidate to replay" {
+    let def = control_example()
+    let gate = core.transfer_gate()
+    let view = Desktop {
+        session: core.history_test_session(def.features),
+        panel: Panel { mode: .Control, output: 1, available: true },
+    }
+    view.session.items[0].reading = .Some(core.control_test_reading(27, 1))
+    control_key(mut view, gate, def, true, 0xff53, false, 10)
+    assert view.session.requested(0) is .Some(target) && target.bits == 28
+    display_panel(mut view, .Hidden)
+    display_panel(mut view, .Control)
+    control_key(mut view, gate, def, false, 0xff51, false, 11)
+    assert view.session.requested(0) is .Some(target) && target.bits == 28
+    let work = view.session.dispatch(gate, 12).get()?
+    assert work.kind == .Manual
+    control_key(mut view, gate, def, true, 0xff53, false, 13)
+    assert view.session.complete(gate, work.id, 14) == .Current
+    assert view.session.dispatch(gate, 15).is_none()
+    control_key(mut view, gate, def, true, 0xff0d, false, 16)
+    assert view.editor.editing
+    display_panel(mut view, .View)
+    assert !candidate_open(view.editor) && view.session.requested(0).is_none()
+}
+
+test "a target-wide unsupported play mode report interrupts holds and queued changes without resuming on redisplay" {
+    provide { std.sys.Host } {
+        let def = control_example()
+        let d = engine()
+        defer release_engine(move d)
+        let view = Desktop { session: core.history_test_session(def.features), panel: Panel { mode: .Control } }
+        assert view.session.submit(0, .Observe) == .Accepted
+        let work = view.session.dispatch(d.gate, 10).get()?
+        assert view.session.begin_hold(d.gate, def.features, 0, .Preset, 11) == .Accepted
+        assert view.session.change(def.features, 1, .Apply)? == .Accepted
+        let error = core.GameError { reason: "非対応のプレイモード" }
+        assert d.replies.try_send(.Observed { id: work.id, result: .Err(error) }).is_ok()
+        update_engine(mut view, d, .Some(def.clone()), [def], 12)
+        assert view.paused && view.session.connection == .Unavailable
+        assert d.gate.stopped() && view.session.consent.is_none() && view.session.hold_count() == 0
+        assert view.session.requested(1).is_none() && view.panel.mode == .Hidden
+        view.session.redisplay()
+        assert view.session.dispatch(d.gate, 13).is_none() && view.session.selected.is_none()
+    }
+}
+
+test "filtering a held item out of the panel never exempts it from all-release" {
+    let def = control_example()
+    let gate = core.transfer_gate()
+    let view = Desktop { session: core.history_test_session(def.features), panel: Panel { mode: .Control } }
+    assert view.session.begin_hold(gate, def.features, 0, .Preset, 1) == .Accepted
+    toggle_shown(mut view.panel, def.features.len(), 0)
+    let layout = panel_layout(view, def.features, 330.0, 246.0)
+    assert view.session.hold_count() == 1 && layout.widget(FEATURE_ROW).is_none()
+    assert layout.widget(RELEASE_BUTTON).is_some()
+    release_all(mut view, gate, 2)
+    assert view.session.hold_count() == 0 && view.session.consent.is_some()
+}

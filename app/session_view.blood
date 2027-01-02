@@ -96,7 +96,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
             c.text(r.x + 16.0, r.y + 29.0, text, 15.0, 0.90, 0.94, 0.99)?
         }
         if height > 390.0 {
-            watch_cell(c, 28.0, 307.0, width - 56.0, "F2  パネル開閉      ${view.panel.caption}", 14.0)?
+            watch_cell(c, 28.0, 307.0, width - 56.0, "F2  パネル開閉      ${panel_status(view.panel)}", 14.0)?
             watch_cell(c, 28.0, 332.0, width - 56.0, "選択したモニターに表示し、ゲームの移動やワークスペースには追従しません。", 13.0)?
         }
         c.text(28.0, height - 17.0, "Esc   戻る     F1   ライブラリ", 13.0, 0.75, 0.80, 0.87)?
@@ -197,7 +197,8 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         if result != help && result != (feature.description ?? "") {
             watch_cell(c, 28.0, height-44.0, width-56.0, result, 13.0)?
         }
-        let footer = "M 監視    I 調査    F2 パネル     ${view.panel.caption}"
+        let footer = if view.panel.failure.is_empty() { "M 監視    I 調査    F2 パネル     ${view.panel.caption}" }
+            else { view.panel.failure.clone() }
         watch_cell(c, 28.0, height-17.0, width-(if width >= 760.0 { 280.0 } else { 56.0 }), footer, 12.0)?
         if !view.session.time.is_empty() && width >= 760.0 {
             watch_cell(c, width-246.0, height-17.0, 226.0, "観測  ${view.session.time}", 11.0)?

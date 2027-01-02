@@ -5,6 +5,7 @@ priv struct Panel {
     output: u32 = 0,
     output_lost: bool = false,
     caption: str = "",
+    failure: str = "",
     shown: Option<Vec<u64>> = .None,
     available: bool = false,
     cursor: u64 = 0,
@@ -47,6 +48,10 @@ priv fn panel_allowed(view: Desktop) -> bool {
         view.session.stopping == .Ready && !view.paused && !view.closing && !view.previous_exit
 }
 
+priv fn panel_status(panel: Panel) -> str {
+    if panel.failure.is_empty() { panel.caption.clone() } else { panel.failure.clone() }
+}
+
 priv fn choose_output(mut panel: Panel, outputs: [gui.Output], advance: bool) {
     let selected = for i in 0..outputs.len() {
         if outputs[i].id == panel.output {
@@ -59,7 +64,10 @@ priv fn choose_output(mut panel: Panel, outputs: [gui.Output], advance: bool) {
         else if !panel.output_lost && outputs.len() == 1 { panel.output = outputs[0].id }
         else { panel.output = 0 }
     }
-    if advance { panel.output_lost = false }
+    if advance && panel.output != 0 {
+        panel.output_lost = false
+        panel.failure = ""
+    }
     panel.caption = "F3  表示先を選択"
     if !panel.available { panel.caption = "Layer Shell v4 非対応"; return }
     if outputs.is_empty() { panel.caption = "表示先なし"; return }
@@ -85,6 +93,7 @@ priv fn display_panel(mut view: Desktop, mode: gui.PanelMode) {
         view.message = "F3 で表示先を選択してください"
     } else {
         panel_mode(mut view.panel, mode)
+        view.panel.failure = ""
         view.message = ""
     }
     view.redraw = true
@@ -100,7 +109,7 @@ priv fn panel_failure(mut view: Desktop, window: gui.Window, gate: core.Transfer
     cancel_panel_review(mut view)
     panel_mode(mut view.panel, .Hidden)
     if window.manager_usable() {
-        view.message = reason.clone()
+        view.panel.failure = reason.clone()
         view.redraw = true
     } else { halt(mut view, gate, now, reason) }
 }
