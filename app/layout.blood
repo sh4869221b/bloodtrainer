@@ -3,6 +3,9 @@ namespace bloodtrainer
 priv const STOP_BUTTON: u64 = 1
 priv const RELEASE_BUTTON: u64 = 2
 priv const RESTORE_BUTTON: u64 = 3
+priv const MENU_BUTTON: u64 = 4
+priv const HIDE_BUTTON: u64 = 5
+priv const EXIT_BUTTON: u64 = 6
 priv const FEATURE_ROW: u64 = 16
 priv const RESTORE_ROW: u64 = 17
 
@@ -35,7 +38,10 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
     let layout = gui.Layout {}
     if view.previous_exit { return layout }
     let review = view.session.review
-    if review.phase == .Choosing {
+    if view.menu {
+        layout.widgets.push(widget(HIDE_BUTTON, gui.Rect { x: 28.0, y: 174.0, width: width - 56.0, height: 46.0 }, .Select))
+        layout.widgets.push(widget(EXIT_BUTTON, gui.Rect { x: 28.0, y: 229.0, width: width - 56.0, height: 46.0 }, .Select))
+    } else if review.phase == .Choosing {
         let (first, end) = review_bounds(view, height)
         for i in first..end {
             let y = 208.0 + 42.0 * (i - first).to_f64()
@@ -65,11 +71,28 @@ priv fn desktop_layout(view: Desktop, width: f64, height: f64) -> gui.Layout {
     }
     let stop = gui.Rect { x: width - 208.0, y: 13.0, width: 104.0, height: 36.0 }
     layout.widgets.push(widget(STOP_BUTTON, stop, .Urgent))
+    if menu_available(view) {
+        layout.widgets.push(widget(MENU_BUTTON, gui.Rect { x: width - 100.0, y: 13.0, width: 92.0, height: 36.0 }, .Select))
+    }
     if view.session.consent.is_some() && width >= 560.0 {
         let release = gui.Rect { x: width - 356.0, y: 13.0, width: 138.0, height: 36.0 }
         layout.widgets.push(widget(RELEASE_BUTTON, release, .Urgent))
     }
     layout
+}
+
+priv fn menu_available(view: Desktop) -> bool {
+    !view.previous_exit && !view.closing && view.session.stopping != .Unconfirmed &&
+        view.session.review.phase == .Idle
+}
+
+priv fn toggle_menu(mut view: Desktop) {
+    reset_pointer(mut view)
+    clear_input(mut view)
+    view.probe.trial = .None
+    view.probe.saving = .None
+    view.menu = !view.menu
+    view.redraw = true
 }
 
 priv fn reset_pointer(mut view: Desktop) {
@@ -106,6 +129,9 @@ priv fn button_input(mut view: Desktop, gate: core.TransferGate, input: gui.Even
     let .Some(click) = view.pointer.release(x, y, visibility) else { return }
     view.redraw = true
     match click {
+        .Select(id) if id == MENU_BUTTON => toggle_menu(mut view),
+        .Select(id) if id == HIDE_BUTTON => view.hide_requested = true,
+        .Select(id) if id == EXIT_BUTTON => { view.menu = false; view.exit_requested = true },
         .Activate(id) if id == STOP_BUTTON => halt(mut view, gate, now, "全停止しました"),
         .Activate(id) if id == RELEASE_BUTTON => {
             view.session.release(gate, .None, now)
@@ -163,5 +189,7 @@ priv fn header_buttons(c: gui.Canvas, view: Desktop, width: f64)
         c.fill(b.x, b.y, b.width, b.height, 0.18, 0.19, 0.23)
         c.text(b.x + 12.0, b.y + 23.0, "U   全解除    ${view.session.hold_count()} 件", 13.0, 0.90, 0.91, 0.93)?
     }
-    c.text(width - 85.0, 37.0, "Esc   終了", 13.0, 0.84, 0.85, 0.89)?
+    if view.pointer.widget(MENU_BUTTON) is .Some(menu) {
+        c.text(menu.bounds.x + 7.0, 37.0, "F10 メニュー", 12.0, 0.84, 0.85, 0.89)?
+    }
 }

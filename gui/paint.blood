@@ -36,7 +36,11 @@ priv fn allocate_buffer(mut wire: Wire, shm: u32, width: u32, height: u32)
 }
 
 pub fn Window.begin(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe } fails { WindowError } {
-    if !w.configured { return .None }
+    begin_frame(mut w.wire, mut w.main, w.shm)?
+}
+
+priv fn begin_frame(mut wire: Wire, mut w: Surface, shm: u32) -> Option<Canvas> needs { Native, std.Unsafe } fails { WindowError } {
+    if !w.configured || w.frame != 0 { return .None }
     if w.drawing != 0 { fail WindowError { reason: "A window frame is already being drawn" } }
 
     // Recycle only buffers released by the compositor. Old-sized busy buffers
@@ -45,8 +49,8 @@ pub fn Window.begin(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe 
     while i < w.buffers.len() {
         let b = w.buffers[i]
         if !b.busy && (b.width != w.width || b.height != w.height) {
-            request(w.wire, b.id, 0, [])?
-            retire_id(mut w.wire, b.id, false)
+            request(wire, b.id, 0, [])?
+            retire_id(mut wire, b.id, false)
             let _ = w.buffers.try_remove(i)
             destroy_mapping(b)
         } else {
@@ -58,7 +62,7 @@ pub fn Window.begin(mut w: Window) -> Option<Canvas> needs { Native, std.Unsafe 
     } else { .None }
     let b = if selected is .Some(b) { b } else {
         if w.buffers.len() >= 2 { return .None }
-        let b = allocate_buffer(mut w.wire, w.shm, w.width, w.height)?
+        let b = allocate_buffer(mut wire, shm, w.width, w.height)?
         w.buffers.push(b)
         b
     }
@@ -105,10 +109,10 @@ pub fn Canvas.text(canvas: Canvas, x: f64, y: f64, text: str, size: f64,
 pub fn Window.cancel(mut w: Window, move canvas: Canvas) needs { Native } {
     let Canvas { buffer, context } = move canvas
     Native.paint_destroy(context)
-    if w.drawing == buffer { w.drawing = 0 }
+    if w.main.drawing == buffer { w.main.drawing = 0 }
 }
 
-priv fn present_frame(mut w: Window, move canvas: Canvas, revision: Option<u64>)
+priv fn present_frame(mut wire: Wire, mut w: Surface, presentation: u32, move canvas: Canvas, revision: Option<u64>)
     needs { Native, std.Unsafe } fails { WindowError } {
     let Canvas { buffer, context } = move canvas
     defer Native.paint_destroy(context)
@@ -122,10 +126,12 @@ priv fn present_frame(mut w: Window, move canvas: Canvas, revision: Option<u64>)
             fail WindowError { reason: "Window frame was replaced during drawing" }
         }
         Native.image_flush(b.image)
-        request(w.wire, w.surface, 1, [b.id, 0, 0])? // wl_surface.attach
-        request(w.wire, w.surface, 9, [0, 0, w.width, w.height])? // wl_surface.damage_buffer
-        request_layout_feedback(mut w, revision)?
-        request(w.wire, w.surface, 6, [])?
+        request(wire, w.id, 1, [b.id, 0, 0])? // wl_surface.attach
+        request(wire, w.id, 9, [0, 0, w.width, w.height])? // wl_surface.damage_buffer
+        request_layout_feedback(mut wire, mut w, presentation, revision)?
+        w.frame = object_id(mut wire)?
+        request(wire, w.id, 3, [w.frame])?
+        request(wire, w.id, 6, [])?
         w.buffers[i].busy = true
         return
     }
@@ -134,10 +140,10 @@ priv fn present_frame(mut w: Window, move canvas: Canvas, revision: Option<u64>)
 
 pub fn Window.present(mut w: Window, move canvas: Canvas)
     needs { Native, std.Unsafe } fails { WindowError } {
-    present_frame(mut w, move canvas, .None)?
+    present_frame(mut w.wire, mut w.main, w.presentation, move canvas, .None)?
 }
 
 pub fn Window.present_layout(mut w: Window, move canvas: Canvas, revision: u64)
     needs { Native, std.Unsafe } fails { WindowError } {
-    present_frame(mut w, move canvas, .Some(revision))?
+    present_frame(mut w.wire, mut w.main, w.presentation, move canvas, .Some(revision))?
 }

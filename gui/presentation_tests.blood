@@ -10,43 +10,43 @@ priv fn discarded(id: u32) -> WireEvent {
 
 test "only presentation of the submitted layout opens positioned actions" {
     provide { Native } {
-        let window = Window { wire: Wire { fd: -1, scratch: 0 }, configured: true, presentation: 9 }
+        let window = Window { wire: Wire { fd: -1, scratch: 0 }, main: Surface { configured: true }, presentation: 9 }
         defer close(move window)
-        let first = record_layout(mut window, .Some(1)) ?? fail WindowError { reason: "missing layout" }
+        let first = record_layout(mut window.main, .Some(1)) ?? fail WindowError { reason: "missing layout" }
         let first_id = object_id(mut window.wire)?
-        window.feedbacks.insert(first_id, first)
+        window.main.feedbacks.insert(first_id, first)
         assert window.layout_visibility(1) == .Pending
-        let second = record_layout(mut window, .Some(2)) ?? fail WindowError { reason: "missing layout" }
+        let second = record_layout(mut window.main, .Some(2)) ?? fail WindowError { reason: "missing layout" }
         let second_id = object_id(mut window.wire)?
-        window.feedbacks.insert(second_id, second)
-        assert layout_feedback(mut window, shown(first_id))?.is_none()
+        window.main.feedbacks.insert(second_id, second)
+        assert layout_feedback(mut window.wire, mut window.main, shown(first_id))?.is_none()
         assert window.layout_visibility(1) == .Pending && window.layout_visibility(2) == .Pending
-        assert layout_feedback(mut window, discarded(second_id))? is .Some(.LayoutDiscarded { revision }) && revision == 2
+        assert layout_feedback(mut window.wire, mut window.main, discarded(second_id))? is .Some(.LayoutDiscarded { revision }) && revision == 2
         assert window.layout_visibility(2) == .Pending
         let retry = object_id(mut window.wire)?
-        window.feedbacks.insert(retry, second)
-        assert layout_feedback(mut window, shown(retry))?.is_none()
+        window.main.feedbacks.insert(retry, second)
+        assert layout_feedback(mut window.wire, mut window.main, shown(retry))?.is_none()
         assert window.layout_visibility(2) == .Presented
-        assert record_layout(mut window, .Some(2)) == .Some(second)
+        assert record_layout(mut window.main, .Some(2)) == .Some(second)
         assert window.layout_visibility(2) == .Presented
     }
 }
 
 test "a remapped surface does not adopt late presentation from the earlier mapping" {
     provide { Native } {
-        let window = Window { wire: Wire { fd: -1, scratch: 0 }, configured: true, presentation: 9 }
+        let window = Window { wire: Wire { fd: -1, scratch: 0 }, main: Surface { configured: true }, presentation: 9 }
         defer close(move window)
-        let first = record_layout(mut window, .Some(1)) ?? fail WindowError { reason: "missing layout" }
+        let first = record_layout(mut window.main, .Some(1)) ?? fail WindowError { reason: "missing layout" }
         let first_id = object_id(mut window.wire)?
-        window.feedbacks.insert(first_id, first)
-        let _ = record_layout(mut window, .None)
-        let remapped = record_layout(mut window, .Some(1)) ?? fail WindowError { reason: "missing remapped layout" }
+        window.main.feedbacks.insert(first_id, first)
+        let _ = record_layout(mut window.main, .None)
+        let remapped = record_layout(mut window.main, .Some(1)) ?? fail WindowError { reason: "missing remapped layout" }
         assert remapped != first
-        assert layout_feedback(mut window, shown(first_id))?.is_none()
+        assert layout_feedback(mut window.wire, mut window.main, shown(first_id))?.is_none()
         assert window.layout_visibility(1) == .Pending
         window.presentation = 0
         assert window.layout_visibility(1) == .Drawn
-        window.configured = false
+        window.main.configured = false
         assert window.layout_visibility(1) == .Pending
     }
 }
@@ -58,15 +58,15 @@ test "removing the bound presentation global enables separate confirmation on ne
         defer close_fd(peer)
         let window = Window {
             wire: Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) },
-            configured: true, globals: Globals { registry: 4 }, presentation: 6, presentation_global: 18,
+            main: Surface { configured: true }, globals: Globals { registry: 4 }, presentation: 6, presentation_global: 18,
         }
         defer close(move window)
-        let _ = record_layout(mut window, .Some(1))
+        let _ = record_layout(mut window.main, .Some(1))
         assert dispatch(mut window, removed(17))?.is_none()
         assert window.layout_visibility(1) == .Pending
         assert dispatch(mut window, removed(18))?.is_none()
         assert window.layout_visibility(1) == .Drawn
-        request_layout_feedback(mut window, .Some(2))?
-        assert window.layout_visibility(2) == .Drawn && window.feedbacks.is_empty()
+        request_layout_feedback(mut window.wire, mut window.main, window.presentation, .Some(2))?
+        assert window.layout_visibility(2) == .Drawn && window.main.feedbacks.is_empty()
     }
 }

@@ -35,13 +35,30 @@ priv struct Buffer {
     busy: bool = false,
 }
 
+pub struct Surface {
+    priv id: u32 = 0,
+    priv frame: u32 = 0,
+    priv feedbacks: Map<u32, LayoutStamp> = Map.new<u32, LayoutStamp>(),
+    priv submitted_layout: Option<LayoutStamp> = .None,
+    priv presented_layout: Option<LayoutStamp> = .None,
+    priv next_layout_epoch: u64 = 1,
+    priv configured: bool = false,
+    priv pending_width: u32 = 840,
+    priv pending_height: u32 = 580,
+    pub width: u32 = 840,
+    pub height: u32 = 580,
+    priv buffers: Vec<Buffer> = [],
+    priv drawing: u32 = 0,
+}
+
 pub linear struct Window {
     priv wire: Wire,
     priv globals: Globals = Globals {},
     priv compositor: u32 = 0,
     priv shm: u32 = 0,
     priv wm_base: u32 = 0,
-    priv surface: u32 = 0,
+    pub main: Surface = Surface {},
+    priv decoration: u32 = 0,
     priv xdg_surface: u32 = 0,
     priv toplevel: u32 = 0,
     priv seat: u32 = 0,
@@ -52,22 +69,10 @@ pub linear struct Window {
     priv cursor_device: u32 = 0,
     priv presentation: u32 = 0,
     priv presentation_global: u32 = 0,
-    priv feedbacks: Map<u32, LayoutStamp> = Map.new<u32, LayoutStamp>(),
-    priv submitted_layout: Option<LayoutStamp> = .None,
-    priv presented_layout: Option<LayoutStamp> = .None,
-    priv next_layout_epoch: u64 = 1,
-    priv remap: u32 = 0,
     priv pointer_active: bool = false,
     priv keyboard_active: bool = false,
     priv cursor_x: f64 = -1.0,
     priv cursor_y: f64 = -1.0,
-    priv configured: bool = false,
-    priv pending_width: u32 = 840,
-    priv pending_height: u32 = 580,
-    pub width: u32 = 840,
-    pub height: u32 = 580,
-    priv buffers: Vec<Buffer> = [],
-    priv drawing: u32 = 0,
 }
 
 priv fn update_registry(mut globals: Globals, event: WireEvent) fails { WindowError } {
@@ -156,29 +161,29 @@ priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     if find_global(w.globals, "wp_cursor_shape_manager_v1", 1).is_some() {
         w.cursor_manager = bind_global(mut w.wire, mut w.globals, "wp_cursor_shape_manager_v1", 1, false)?
     }
-    w.surface = object_id(mut w.wire)?
+    map_window(mut w)?
+}
+
+priv fn map_window(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    w.main.id = object_id(mut w.wire)?
     w.xdg_surface = object_id(mut w.wire)?
     w.toplevel = object_id(mut w.wire)?
-    request(w.wire, w.compositor, 0, [w.surface])?
-    request(w.wire, w.wm_base, 2, [w.xdg_surface, w.surface])?
+    request(w.wire, w.compositor, 0, [w.main.id])?
+    request(w.wire, w.wm_base, 2, [w.xdg_surface, w.main.id])?
     request(w.wire, w.xdg_surface, 1, [w.toplevel])?
     if find_global(w.globals, "zxdg_decoration_manager_v1", 1).is_some() {
         let manager = bind_global(mut w.wire, mut w.globals, "zxdg_decoration_manager_v1", 1, false)?
-        let decoration = object_id(mut w.wire)?
-        request(w.wire, manager, 1, [decoration, w.toplevel])?
-        request(w.wire, decoration, 1, [2])?
+        w.decoration = object_id(mut w.wire)?
+        request(w.wire, manager, 1, [w.decoration, w.toplevel])?
+        request(w.wire, w.decoration, 1, [2])?
         request(w.wire, manager, 0, [])?
         retire_id(mut w.wire, manager, false)
     }
-    map_window(w)?
-}
-
-priv fn map_window(w: Window) needs { Native, std.Unsafe } fails { WindowError } {
     request_string(w.wire, w.toplevel, 2, "BloodTrainer")?
     request_string(w.wire, w.toplevel, 3, "bloodtrainer")?
     request(w.wire, w.toplevel, 8, [480, 320])?
     // Initial commit has no buffer. The compositor must configure first.
-    request(w.wire, w.surface, 6, [])?
+    request(w.wire, w.main.id, 6, [])?
 }
 
 pub fn endpoint() -> str needs { std.sys.Env } fails { WindowError } {
@@ -201,11 +206,11 @@ pub fn open() -> Window needs { Native, std.Unsafe, std.sys.Env } fails { Window
 }
 
 pub fn close(move w: Window) needs { Native } {
-    let Window { wire, buffers, xkb, .. } = move w
+    let Window { wire, main, xkb, .. } = move w
     // Disconnect before releasing mappings so pending compositor references
     // cannot cause another client-side drawing operation.
     close_wire(wire)
-    for buffer in buffers { destroy_mapping(buffer) }
+    for buffer in main.buffers { destroy_mapping(buffer) }
     if xkb != 0 { Native.xkb_state_unref(xkb) }
 }
 
@@ -279,7 +284,7 @@ priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
             if state == 0 { return .Some(.FocusLost) }
         },
         1 => {
-            w.keyboard_active = arg(event, 1)? == w.surface
+            w.keyboard_active = arg(event, 1)? == w.main.id
         },
         2 => {
             w.keyboard_active = false
@@ -312,7 +317,7 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
     needs { Native, std.Unsafe } fails { WindowError } {
     match event.opcode {
         0 => {
-            w.pointer_active = arg(event, 1)? == w.surface
+            w.pointer_active = arg(event, 1)? == w.main.id
             w.cursor_x = fixed(arg(event, 2)?)
             w.cursor_y = fixed(arg(event, 3)?)
             if w.pointer_active {
@@ -342,18 +347,52 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
     .None
 }
 
-// A background window cannot grant itself keyboard focus. Re-map the same
-// toplevel on a second launch, keeping the active session in this process.
+priv fn destroy_object(mut wire: Wire, id: u32) needs { Native, std.Unsafe } fails { WindowError } {
+    if id == 0 { return }
+    request(wire, id, 0, [])?
+    retire_id(mut wire, id, false)
+}
+
+pub fn Surface.visible(surface: Surface) -> bool { surface.id != 0 }
+
+priv fn unmap(mut wire: Wire, mut surface: Surface) needs { Native, std.Unsafe } fails { WindowError } {
+    if surface.frame != 0 {
+        retire_id(mut wire, surface.frame, false)
+        surface.frame = 0
+    }
+    destroy_object(mut wire, surface.id)?
+    surface.id = 0
+    surface.configured = false
+    surface.submitted_layout = .None
+    surface.presented_layout = .None
+    surface.pending_width = surface.width
+    surface.pending_height = surface.height
+}
+
+pub fn Window.hide(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
+    if !w.main.visible() { return }
+    w.keyboard_active = false
+    w.pointer_active = false
+    destroy_object(mut w.wire, w.decoration)?
+    destroy_object(mut w.wire, w.toplevel)?
+    destroy_object(mut w.wire, w.xdg_surface)?
+    w.decoration = 0
+    w.toplevel = 0
+    w.xdg_surface = 0
+    unmap(mut w.wire, mut w.main)?
+}
+
+// A new role gets fresh configure and input events. The existing connection
+// continues to service ping and release even when the manager is hidden.
 pub fn Window.reshow(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
-    if w.keyboard_active || !w.configured || w.remap != 0 { return }
-    w.configured = false
-    w.submitted_layout = .None
-    w.presented_layout = .None
-    request(w.wire, w.surface, 1, [0, 0, 0])?
-    request(w.wire, w.surface, 6, [])?
-    // Drain configure events from the previous mapping before the new commit.
-    w.remap = object_id(mut w.wire)?
-    request(w.wire, 1, 0, [w.remap])?
+    if w.main.visible() && (w.keyboard_active || !w.main.configured) { return }
+    w.hide()?
+    map_window(mut w)?
+}
+
+priv fn frame_done(mut wire: Wire, mut surface: Surface) {
+    retire_id(mut wire, surface.frame, false)
+    surface.frame = 0
 }
 
 priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
@@ -371,12 +410,10 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
             w.presentation = 0
             w.presentation_global = 0
         }
-    } else if w.feedbacks.contains(id) {
-        return layout_feedback(mut w, event)?
-    } else if id == w.remap {
-        retire_id(mut w.wire, w.remap, false)
-        w.remap = 0
-        map_window(w)?
+    } else if w.main.feedbacks.contains(id) {
+        return layout_feedback(mut w.wire, mut w.main, event)?
+    } else if id == w.main.frame {
+        frame_done(mut w.wire, mut w.main)
     } else if id == w.wm_base && event.opcode == 0 {
         request(w.wire, w.wm_base, 3, [arg(event, 0)?])?
     } else if id == w.toplevel {
@@ -387,14 +424,14 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
             if width > 8192 || height > 8192 {
                 fail WindowError { reason: "Window dimensions exceed the rendering limit" }
             }
-            w.pending_width = if width == 0 { w.width } else { width }
-            w.pending_height = if height == 0 { w.height } else { height }
+            w.main.pending_width = if width == 0 { w.main.width } else { width }
+            w.main.pending_height = if height == 0 { w.main.height } else { height }
         }
-    } else if id == w.xdg_surface && event.opcode == 0 && w.remap == 0 {
+    } else if id == w.xdg_surface && event.opcode == 0 {
         request(w.wire, w.xdg_surface, 4, [arg(event, 0)?])?
-        w.width = w.pending_width
-        w.height = w.pending_height
-        w.configured = true
+        w.main.width = w.main.pending_width
+        w.main.height = w.main.pending_height
+        w.main.configured = true
         return .Some(.Resize)
     } else if id == w.seat && event.opcode == 0 {
         let capabilities = arg(event, 0)?
@@ -409,8 +446,8 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         return pointer_event(mut w, event)?
     } else if event.opcode == 0 {
         // wl_buffer.release is the only point where a committed buffer can be reused.
-        for i in 0..w.buffers.len() {
-            if w.buffers[i].id == id { w.buffers[i].busy = false; break }
+        for i in 0..w.main.buffers.len() {
+            if w.main.buffers[i].id == id { w.main.buffers[i].busy = false; break }
         }
     }
     .None

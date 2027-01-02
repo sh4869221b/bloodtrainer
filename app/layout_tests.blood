@@ -1,5 +1,15 @@
 namespace bloodtrainer
 
+test "a restoration review cannot be replaced by a menu exit with a different destination" {
+    let view = Desktop {}
+    view.session.review.phase = .Choosing
+    view.session.review.destination = .Switch
+    assert !menu_available(view)
+    assert desktop_layout(view, 840.0, 580.0).widget(MENU_BUTTON).is_none()
+    view.session.review.phase = .Idle
+    assert menu_available(view)
+}
+
 test "a restore click without presentation feedback cannot confirm a changed selection" {
     let view = Desktop {}
     let gate = core.transfer_gate()

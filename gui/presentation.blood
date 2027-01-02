@@ -6,7 +6,7 @@ priv struct LayoutStamp {
     epoch: u64,
 }
 
-priv fn record_layout(mut w: Window, revision: Option<u64>) -> Option<LayoutStamp> {
+priv fn record_layout(mut w: Surface, revision: Option<u64>) -> Option<LayoutStamp> {
     if revision.is_none() {
         w.submitted_layout = .None
         w.presented_layout = .None
@@ -23,24 +23,24 @@ priv fn record_layout(mut w: Window, revision: Option<u64>) -> Option<LayoutStam
     .Some(stamp)
 }
 
-priv fn request_layout_feedback(mut w: Window, revision: Option<u64>)
+priv fn request_layout_feedback(mut wire: Wire, mut w: Surface, presentation: u32, revision: Option<u64>)
     needs { Native, std.Unsafe } fails { WindowError } {
     let stamp = record_layout(mut w, revision) ?? return
-    if w.presentation == 0 || w.presented_layout == .Some(stamp) { return }
-    let id = object_id(mut w.wire)?
+    if presentation == 0 || w.presented_layout == .Some(stamp) { return }
+    let id = object_id(mut wire)?
     // Applies only to the next commit on this surface.
-    request(w.wire, w.presentation, 1, [w.surface, id])?
+    request(wire, presentation, 1, [w.id, id])?
     w.feedbacks.insert(id, stamp)
 }
 
-priv fn layout_feedback(mut w: Window, event: WireEvent) -> Option<Event> fails { WindowError } {
+priv fn layout_feedback(mut wire: Wire, mut w: Surface, event: WireEvent) -> Option<Event> fails { WindowError } {
     if event.opcode == 0 { return .None } // sync_output
     if event.opcode != 1 && event.opcode != 2 {
         fail WindowError { reason: "Invalid presentation feedback event" }
     }
     let stamp = w.feedbacks.remove(event.object) ?? return .None
     // Both presented and discarded destroy the feedback object on the server.
-    retire_id(mut w.wire, event.object, false)
+    retire_id(mut wire, event.object, false)
     if w.submitted_layout != .Some(stamp) { return .None }
     if event.opcode == 1 {
         if event.data.len() != 28 || arg(event, 2)? >= 1000000000 {
@@ -61,9 +61,13 @@ priv fn layout_feedback(mut w: Window, event: WireEvent) -> Option<Event> fails 
 /// presented. If the protocol is unavailable, a committed drawing may open a
 /// separate confirmation via Input instead.
 pub fn Window.layout_visibility(w: Window, revision: u64) -> LayoutVisibility {
-    if !w.configured || w.remap != 0 { return .Pending }
+    surface_visibility(w.main, w.presentation, revision)
+}
+
+priv fn surface_visibility(w: Surface, presentation: u32, revision: u64) -> LayoutVisibility {
+    if !w.configured { return .Pending }
     let submitted = w.submitted_layout ?? return .Pending
     if submitted.revision != revision { return .Pending }
-    if w.presentation == 0 { return .Drawn }
+    if presentation == 0 { return .Drawn }
     if w.presented_layout == .Some(submitted) { .Presented } else { .Pending }
 }
