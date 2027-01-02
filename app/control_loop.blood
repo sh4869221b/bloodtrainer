@@ -44,6 +44,7 @@ priv fn service_stop(mut view: Desktop, mut owner: Owner, gate: core.TransferGat
 
 priv fn overlay_availability(view: Desktop, gate: core.TransferGate) -> OverlayAvailability {
     if gate.pending_stop().is_some() || view.closing { return .Discarding }
+    if !gate.stopped() && view.panel.mode == .Control && view.session.consent.is_some() { return .Ready }
     if gate.stopped() || !panel_allowed(view) { return .Disconnected }
     if !view.panel.available { return .Unsupported }
     if view.panel.output == 0 { return .Unselected }

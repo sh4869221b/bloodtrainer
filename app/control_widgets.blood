@@ -1,0 +1,218 @@
+namespace bloodtrainer
+
+priv const PART_BASE: u64 = 0x1000000000
+priv const PART_MINUS: u64 = 1
+priv const PART_PLUS: u64 = 2
+priv const PART_VALUE: u64 = 3
+priv const PART_SLIDER: u64 = 4
+priv const PART_APPLY: u64 = 5
+priv const PART_HOLD: u64 = 6
+priv const PART_RELEASE: u64 = 7
+priv const PART_RESTORE: u64 = 8
+priv const PART_ACK: u64 = 9
+
+priv fn part_id(index: u64, part: u64) -> u64 { PART_BASE + index * 64 + part }
+
+@derive(Copy)
+priv struct ControlPart {
+    part: u64,
+    width: f64,
+    role: gui.Role,
+    enabled: bool,
+}
+
+priv fn bounds_restore_compact(control: core.Control, held: bool) -> bool {
+    if control is .Number(n) | .Slider(n) { return held || !n.freeze_modes.is_empty() }
+    false
+}
+
+priv fn control_parts(feature: core.Feature, row: core.LiveItem, editing: bool) -> Vec<ControlPart> {
+    let parts: Vec<ControlPart> = []
+    let held = row.hold.is_some()
+    let current = row.current()
+    let writable = !row.uncertain && current.is_some() && row.access == .Writable
+    let manual = !held && !row.uncertain && current.is_some() && (row.access is .Writable | .Unverified)
+    if row.uncertain {
+        parts.push(ControlPart { part: PART_ACK, width: 0.0, role: .Select,
+            enabled: !row.reconnect && current.is_some() })
+    } else {
+        match feature.control {
+            .Number(n) | .Slider(n) => {
+                let adjust = manual && (!editing || feature.control is .Slider(_))
+                let decrease = adjust && current is .Some(v) && n.adjacent(v, false).is_some()
+                let increase = adjust && current is .Some(v) && n.adjacent(v, true).is_some()
+                let slider = feature.control is .Slider(_)
+                parts.push(ControlPart { part: PART_MINUS, width: 26.0, role: .Action, enabled: decrease })
+                parts.push(ControlPart { part: if slider { PART_SLIDER } else { PART_VALUE }, width: 0.0,
+                    role: if slider { .Action } else { .Select }, enabled: manual && (!slider || n.last > 0) })
+                parts.push(ControlPart { part: PART_PLUS, width: 26.0, role: .Action, enabled: increase })
+                if !n.freeze_modes.is_empty() {
+                    parts.push(ControlPart { part: PART_HOLD, width: 62.0, role: .Select, enabled: writable })
+                }
+            },
+            .Toggle { .. } => {
+                let allowed = manual && current is .Some(v) && feature.control.toggle(v).is_some()
+                parts.push(ControlPart { part: PART_APPLY, width: 0.0, role: .Action, enabled: allowed })
+            },
+            .Button(_) => parts.push(ControlPart { part: PART_APPLY, width: 0.0, role: .Action, enabled: manual }),
+            .Freeze(_) => if !held {
+                parts.push(ControlPart { part: PART_APPLY, width: 0.0, role: .Action, enabled: manual })
+            },
+            .Select(options) => parts.push(ControlPart { part: PART_VALUE, width: 0.0, role: .Select,
+                enabled: manual && !options.is_empty() }),
+            .Display => (),
+        }
+    }
+    if held { parts.push(ControlPart { part: PART_RELEASE, width: 46.0, role: .Select, enabled: true }) }
+    if row.origin is .Saved(_) {
+        parts.push(ControlPart { part: PART_RESTORE, width: if bounds_restore_compact(feature.control, held) { 46.0 } else { 103.0 }, role: .Select, enabled: writable })
+    }
+    parts
+}
+
+priv fn controls_row(mut layout: gui.Layout, index: u64, bounds: gui.Rect, feature: core.Feature,
+    row: core.LiveItem, editing: bool) {
+    layout.widgets.push(widget(FEATURE_ROW + 2 * index, bounds, .Select))
+    let parts = control_parts(feature, row, editing)
+    if parts.is_empty() { return }
+    let fixed = 0.0
+    let flexible = 0u64
+    for part in parts {
+        if part.width == 0.0 { flexible += 1 } else { fixed += part.width }
+    }
+    let width = std.num.max(0.0, bounds.width - 16.0 - 4.0 * (parts.len() - 1).to_f64())
+    let extra = if flexible > 0 { std.num.max(0.0, width - fixed) / flexible.to_f64() } else { 0.0 }
+    let x = bounds.x + 8.0
+    for part in parts {
+        let w = if part.width == 0.0 { extra } else { part.width }
+        let rect = gui.Rect { x, y: bounds.y + 33.0, width: w, height: 22.0 }
+        layout.widgets.push(gui.Widget { id: part_id(index, part.part), bounds: rect, clip: bounds,
+            role: part.role, enabled: part.enabled, focusable: part.role == .Select })
+        x += w + 4.0
+    }
+}
+
+priv fn control_value_text(feature: core.Feature, value: core.Scalar) -> str {
+    if feature.control is .Toggle { on, off } {
+        if value.number_equal(on) { return "オン" }
+        if value.number_equal(off) { return "オフ" }
+    }
+    if feature.control is .Select(options) {
+        for option in options {
+            if option.value.number_equal(value) { return option.name.clone() }
+        }
+    }
+    if feature.unit is .Some(unit) { return "${value.display()} $unit" }
+    value.display()
+}
+
+priv fn control_status_text(feature: core.Feature, row: core.LiveItem) -> str {
+    if row.uncertain { return if row.reconnect { "再接続が必要" } else { "結果の確認待ち" } }
+    if row.hold is .Some(hold) {
+        let status = match hold.state { .Starting => "開始中", .Running => "固定中", .Adjusting => "調整中" }
+        return "$status ${control_value_text(feature, hold.target)}"
+    }
+    if row.reading is .Some(reading) && !reading.reason.is_empty() { return reading.reason.clone() }
+    if row.cannot_restore(feature) { return "元の値に復元不可" }
+    connection_name(row.access)
+}
+
+priv fn control_action_text(feature: core.Feature, row: core.LiveItem) -> str {
+    match feature.control {
+        .Toggle { on, off } => {
+            if row.current() is .Some(value) {
+                if value.number_equal(on) { return "オフにする" }
+                if value.number_equal(off) { return "オンにする" }
+            }
+            "切り替え"
+        },
+        .Button(value) => "${control_value_text(feature, value)} を適用",
+        .Freeze(value) => {
+            let action = if row.access == .Unverified { "一回適用" } else { "固定開始" }
+            "$action ${control_value_text(feature, value)}"
+        },
+        _ => "適用",
+    }
+}
+
+priv fn paint_control_part(c: gui.Canvas, item: gui.Widget, text: str, editing: bool = false)
+    needs { gui.Native } fails { gui.WindowError } {
+    let r = item.bounds
+    if !item.enabled { c.fill(r.x, r.y, r.width, r.height, 0.14, 0.15, 0.18) }
+    else if editing { c.fill(r.x, r.y, r.width, r.height, 0.22, 0.28, 0.34) }
+    else { c.fill(r.x, r.y, r.width, r.height, 0.20, 0.23, 0.28) }
+    if item.enabled { watch_cell(c, r.x + 5.0, r.y + 15.0, r.width - 10.0, text, 12.0)? }
+    else {
+        c.clip(r)
+        defer c.unclip()
+        c.text(r.x + 5.0, r.y + 15.0, text, 12.0, 0.49, 0.52, 0.57)?
+    }
+}
+
+priv fn paint_slider_part(c: gui.Canvas, item: gui.Widget, n: core.NumberControl, current: Option<core.Scalar>,
+    candidate: Option<core.Scalar>) needs { gui.Native } {
+    let r = item.bounds
+    c.fill(r.x, r.y, r.width, r.height, 0.13, 0.15, 0.19)
+    c.fill(r.x, r.y + 9.0, r.width, 4.0, 0.29, 0.32, 0.37)
+    c.clip(r)
+    defer c.unclip()
+    if current is .Some(value) && n.slider_position(value) is .Some(pos) {
+        let x = r.x + pos.relative * r.width
+        c.fill(r.x, r.y + 9.0, pos.relative * r.width, 4.0, 0.34, 0.69, 0.65)
+        if pos.outside == .Within {
+            c.fill(x - 3.0, r.y + 4.0, 6.0, 14.0, 0.56, 0.88, 0.80)
+        } else {
+            let left = if pos.outside == .Below { r.x } else { r.x + r.width - 5.0 }
+            c.fill(left, r.y + 2.0, 5.0, 18.0, 1.0, 0.36, 0.32)
+        }
+    }
+    if candidate is .Some(value) && n.slider_position(value) is .Some(pos) {
+        c.fill(r.x + pos.relative * r.width - 2.0, r.y + 1.0, 4.0, 20.0, 1.0, 0.74, 0.56)
+    }
+}
+
+priv fn paint_controls_row(c: gui.Canvas, input: gui.Input, index: u64, feature: core.Feature,
+    row: core.LiveItem, selected: bool, entry: Option<str>, candidate: Option<core.Scalar>, pending: Option<core.Scalar>)
+    needs { gui.Native } fails { gui.WindowError } {
+    let base = input.widget(FEATURE_ROW + 2 * index) ?? return
+    let r = base.bounds
+    c.clip(r)
+    defer c.unclip()
+    if selected {
+        c.fill(r.x, r.y, r.width, r.height, 0.18, 0.20, 0.24)
+        c.fill(r.x, r.y, 3.0, r.height, 1.0, 0.36, 0.32)
+    } else { c.fill(r.x, r.y, r.width, r.height, 0.11, 0.13, 0.16) }
+    let name = if row.watch { "${feature.name}  監視" } else { feature.name.clone() }
+    watch_cell(c, r.x + 8.0, r.y + 14.0, r.width * 0.52 - 12.0, name, 13.0)?
+    watch_cell(c, r.x + r.width * 0.52, r.y + 14.0, r.width * 0.48 - 8.0, control_status_text(feature, row), 11.0)?
+    let actual = measured_text(row, feature, false)
+    let available = row.current()
+    let outside = if feature.control is .Slider(n) && available is .Some(value) &&
+        n.slider_position(value) is .Some(position) && position.outside != .Within { " 範囲外" } else { "" }
+    let value = if pending is .Some(target) { "$actual$outside → ${control_value_text(feature, target)} 確認中" }
+        else if candidate is .Some(target) { "$actual$outside → ${control_value_text(feature, target)}" }
+        else { "$actual$outside" }
+    watch_cell(c, r.x + 8.0, r.y + 29.0, r.width - 16.0, value, 13.0)?
+    for part in [PART_MINUS, PART_PLUS, PART_VALUE, PART_SLIDER, PART_APPLY, PART_HOLD, PART_RELEASE, PART_RESTORE, PART_ACK] {
+        let item = input.widget(part_id(index, part)) ?? continue
+        if part == PART_SLIDER {
+            if entry is .Some(text) { paint_control_part(c, item, text, true)? }
+            else if feature.control is .Slider(n) {
+                paint_slider_part(c, item, n, available, if pending.is_some() { pending } else { candidate })
+            }
+            continue
+        }
+        let text = if part == PART_MINUS { "−" }
+            else if part == PART_PLUS { "+" }
+            else if part == PART_VALUE {
+                if entry is .Some(text) { text.clone() }
+                else if feature.control is .Select(_) { "リストを選択" } else { "数値を入力" }
+            }
+            else if part == PART_APPLY { control_action_text(feature, row) }
+            else if part == PART_HOLD { if row.hold.is_some() { "目標変更" } else { "固定" } }
+            else if part == PART_RELEASE { "解除" }
+            else if part == PART_RESTORE { if item.bounds.width >= 100.0 { "元の値に戻す" } else { "復元" } }
+            else { "結果を確認" }
+        paint_control_part(c, item, text, part == PART_VALUE && entry.is_some())?
+    }
+}

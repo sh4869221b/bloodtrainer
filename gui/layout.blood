@@ -110,6 +110,8 @@ pub fn input() -> Input { Input {} }
 
 pub fn Input.revision(input: Input) -> u64 { input.generation }
 
+pub fn Input.pressed_id(input: Input) -> Option<u64> { input.pressed }
+
 pub fn Input.focused(input: Input) -> Option<u64> { input.selected }
 
 pub fn Input.widget(input: Input, id: u64) -> Option<Widget> { input.layout.widget(id) }

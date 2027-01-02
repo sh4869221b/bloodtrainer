@@ -26,6 +26,7 @@ priv fn invalidate_item(mut s: Session, index: u64) {
     if s.items[index].uncertain { s.items[index].reconnect = true }
     s.items[index].writable_on_ack = false
     s.items[index].hold = .None
+    s.items[index].hold_choice = .None
     s.items[index].last = .None
     s.items[index].origin = .Empty
     s.items[index].access = .ReadOnly

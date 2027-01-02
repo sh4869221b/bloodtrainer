@@ -1,0 +1,265 @@
+namespace bloodtrainer
+
+priv const PART_CURRENT: u64 = 10
+priv const PART_CUSTOM: u64 = 11
+priv const PART_PRESET: u64 = 12
+priv const PART_RETAKE: u64 = 13
+priv const PART_CONFIRM: u64 = 14
+priv const PART_CANCEL: u64 = 15
+priv const PART_RETURN: u64 = 16
+priv const PART_RESELECT: u64 = 17
+priv const PART_PICK: u64 = 20
+
+priv struct ControlPress {
+    id: u64,
+    panel: bool,
+    reading: Option<core.Reading>,
+    value: Option<core.Scalar>,
+}
+
+priv struct Proposal {
+    press: ControlPress,
+    action: core.Action,
+    requested: core.Scalar,
+}
+
+priv fn part_index(id: u64) -> u64 { (id - PART_BASE) / 64 }
+priv fn part_type(id: u64) -> u64 { (id - PART_BASE) % 64 }
+
+priv fn select_control(mut view: Desktop, panel: bool, index: u64) {
+    if view.editor.panel != panel || index != active_row(view, panel) {
+        clear_input(mut view)
+        view.editor.panel = panel
+    }
+    if panel { view.panel.cursor = index } else { view.cursor = index }
+    view.redraw = true
+}
+
+priv fn valid_press(press: ControlPress, row: core.LiveItem) -> bool {
+    if part_type(press.id) is PART_RELEASE | PART_CANCEL | PART_ACK { return true }
+    let .Some(prior) = press.reading else { return false }
+    let .Some(current) = row.reading else { return false }
+    prior.same_target(current) && row.current().is_some() && !row.uncertain
+}
+
+priv fn applicable(control: core.Control, row: core.LiveItem) -> Option<core.Action> {
+    match control {
+        .Toggle { .. } => .Some(.Toggle),
+        .Button(_) => .Some(.Apply),
+        .Freeze(_) => if row.access == .Writable { .Some(.Hold(.Preset)) } else { .Some(.Apply) },
+        _ => .None,
+    }
+}
+
+priv fn requested_value(view: Desktop, index: u64, control: core.Control, command: core.Action)
+    -> core.Scalar fails { core.InvalidNumber } {
+    let item = view.session.items[index]
+    if command == .Restore && item.origin is .Saved(original) { return original }
+    if command is .Hold(_) {
+        if control is .Freeze(value) { return value }
+        return hold_target(view, control, index) ?? fail core.InvalidNumber { message: "固定目標を確認してください" }
+    }
+    let value = item.current() ?? fail core.InvalidNumber { message: "現在値を確認できません" }
+    core.desired(control, command, value, item.access)?
+}
+
+priv fn execute_control(mut view: Desktop, gate: core.TransferGate, def: core.Definition,
+    index: u64, command: core.Action, now: u64) {
+    if command == .Restore {
+        if view.session.review.phase == .Choosing && view.session.review.destination == .Item(index) {
+            view.session.restore_selected()
+        }
+        view.redraw = true
+        return
+    }
+    let result = match command {
+        .Hold(.Current) => view.session.begin_selected_hold(gate, def.features, index, now),
+        .Hold(mode) => view.session.begin_hold(gate, def.features, index, mode, now),
+        _ => view.session.change(def.features, index, command) catch { e => {
+            view.message = e.message
+            view.redraw = true
+            return
+        } },
+    }
+    if result == .Accepted { clear_input(mut view) }
+    view.message = match result {
+        .Accepted => "反映を確認中",
+        .Busy => "処理中です。完了後にもう一度操作してください",
+        .Stopped => "停止中です",
+        .Disabled => "現在はこの操作を実行できません",
+    }
+    view.redraw = true
+}
+
+priv fn activate_control(mut view: Desktop, gate: core.TransferGate, def: core.Definition,
+    press: ControlPress, action: core.Action, confirm: bool, now: u64) {
+    let index = part_index(press.id)
+    let row = view.session.items[index]
+    let relative = action is .Step(_) | .Toggle | .Restore
+    if !valid_press(press, row) || (relative && row.current() != press.value) {
+        clear_input(mut view)
+        view.message = "実測値または対象が変わりました。再操作してください"
+        return
+    }
+    if confirm {
+        let target = requested_value(view, index, def.features[index].control, action) catch { e => {
+            view.message = e.message
+            return
+        } }
+        view.proposal = .Some(Proposal { press: press.clone(), action, requested: target })
+        view.redraw = true
+        return
+    }
+    execute_control(mut view, gate, def, index, action, now)
+}
+
+priv fn accept_proposal(mut view: Desktop, gate: core.TransferGate, def: core.Definition,
+    panel: bool, key: u32, now: u64) -> bool {
+    let .Some(pending) = view.proposal else { return false }
+    if pending.press.panel != panel { return false }
+    if key == 0xff1b { clear_input(mut view); return true }
+    if key != 0xff0d && key != 0xff8d { return true }
+    let id = if panel { view.panel.pointer.confirm() } else { view.pointer.confirm() }
+    if id != .Some(pending.press.id) { return true }
+    let proposal = pending.clone()
+    view.proposal = .None
+    let index = part_index(proposal.press.id)
+    if index < view.session.items.len() && editor_still_valid(view) {
+        activate_control(mut view, gate, def, proposal.press, proposal.action, false, now)
+    }
+    view.redraw = true
+    true
+}
+
+priv fn slider_motion(mut view: Desktop, def: core.Definition, panel: bool, x: f64) {
+    let .Some(press) = view.control_press else { return }
+    if press.panel != panel || part_type(press.id) != PART_SLIDER { return }
+    let id = press.id
+    let index = part_index(id)
+    let widget = if panel { view.panel.pointer.widget(id) } else { view.pointer.widget(id) }
+    let .Some(track) = widget else { return }
+    let .Slider(number) = def.features[index].control else { return }
+    if track.bounds.width <= 0.0 { return }
+    view.editor.slider = number.slider_candidate((x - track.bounds.x)/track.bounds.width)
+    view.redraw = true
+}
+
+priv fn press_control(mut view: Desktop, def: core.Definition, panel: bool, x: f64) {
+    let id = if panel { view.panel.pointer.pressed_id() } else { view.pointer.pressed_id() }
+    view.proposal = .None
+    view.control_press = .None
+    let .Some(hit) = id else { return }
+    if hit < PART_BASE { return }
+    let index = part_index(hit)
+    if index >= view.session.items.len() { return }
+    select_control(mut view, panel, index)
+    let row = view.session.items[index]
+    if part_type(hit) == PART_SLIDER {
+        view.editor = Editor { panel, basis: row.reading.clone() }
+    }
+    view.control_press = .Some(ControlPress {
+        id: hit, panel, reading: row.reading.clone(), value: row.current(),
+    })
+    slider_motion(mut view, def, panel, x)
+}
+
+priv fn cancel_drag(mut view: Desktop, panel: bool) {
+    if view.control_press is .Some(press) && press.panel == panel {
+        if part_type(press.id) == PART_SLIDER { clear_input(mut view) }
+        view.control_press = .None
+    }
+}
+
+priv fn begin_number(mut view: Desktop, panel: bool, index: u64, n: core.NumberControl) {
+    let entry = if n.initial is .Some(value) { value.display() } else { "" }
+    let number = gui.text_edit(entry)
+    number.anchor = 0
+    view.editor = Editor { panel, number, editing: true, basis: view.session.items[index].reading.clone() }
+}
+
+priv fn begin_restore(mut view: Desktop, gate: core.TransferGate, panel: bool, index: u64, now: u64) {
+    start_review(mut view, gate, .Item(index), now)
+    view.panel.restoring = panel && view.session.review.phase != .Idle
+    view.panel.cancel_restore = false
+    view.redraw = true
+}
+
+priv fn cancel_panel_review(mut view: Desktop) {
+    if !view.panel.restoring { return }
+    if view.session.review.phase == .Choosing { view.session.cancel_review() }
+    if view.session.review.phase is .Pausing | .Reading { view.panel.cancel_restore = true }
+    else { view.panel.restoring = false }
+    view.redraw = true
+}
+
+priv fn accept_candidate(view: Desktop, control: core.Control, index: u64) -> core.Action
+    fails { core.InvalidNumber } {
+    if view.editor.mode.is_some() {
+        return hold_command(view, control, index) ?? fail core.InvalidNumber { message: "固定目標と刻みを確認してください" }
+    }
+    if control is .Select(_) {
+        return .Choose(view.editor.choice ?? fail core.InvalidNumber { message: "候補を選んでください" })
+    }
+    if view.editor.slider is .Some(value) { return .Set(value) }
+    let .Number(n) | .Slider(n) = control else { fail core.InvalidNumber { message: "操作対象を確認してください" } }
+    .Set(n.parse_input(view.editor.number.text)?)
+}
+
+priv fn click_control(mut view: Desktop, gate: core.TransferGate, def: core.Definition,
+    panel: bool, click: gui.Click, x: f64, now: u64) {
+    let id = match click { .Activate(value) | .Select(value) | .Confirm(value) => value }
+    slider_motion(mut view, def, panel, x)
+    let press = std.mem.replace(mut view.control_press, .None) ?? return
+    if press.id != id || press.panel != panel { return }
+    let index = part_index(id)
+    let part = part_type(id)
+    if index >= view.session.items.len() || index != active_row(view, panel) { return }
+    let row = view.session.items[index]
+    if !valid_press(press, row) { clear_input(mut view); return }
+    let control = def.features[index].control
+    view.redraw = true
+    let action: Option<core.Action> = .None
+    match part {
+        PART_MINUS | PART_PLUS => action = .Some(.Step(part == PART_PLUS)),
+        PART_VALUE => {
+            if control is .Number(n) | .Slider(n) { begin_number(mut view, panel, index, n) }
+            if control is .Select(_) {
+                view.editor = Editor { panel, expanded: true, basis: row.reading.clone() }
+            }
+        },
+        PART_HOLD => hold_draft(mut view, def, panel, .None, false),
+        PART_RELEASE => release_one(mut view, gate, index, now),
+        PART_RESTORE => begin_restore(mut view, gate, panel, index, now),
+        PART_ACK => if view.session.acknowledge(index) { clear_input(mut view); view.message = "結果を確認しました" },
+        PART_APPLY => action = applicable(control, row),
+        PART_SLIDER => if view.editor.slider is .Some(value) { action = .Some(.Set(value)) },
+        PART_CURRENT | PART_RETAKE => hold_draft(mut view, def, panel, .Some(.Current), part == PART_RETAKE),
+        PART_CUSTOM => hold_draft(mut view, def, panel, .Some(.Custom), false),
+        PART_PRESET => for mode in hold_options(control) {
+            if mode is .Preset(_) { hold_draft(mut view, def, panel, .Some(mode), false); break }
+        },
+        PART_CONFIRM => {
+            let command = accept_candidate(view, control, index) catch { e => { view.message = e.message; return } }
+            action = .Some(command)
+        },
+        PART_RETURN => action = .Some(.Restore),
+        PART_RESELECT => if view.session.review.phase == .Choosing && view.session.review.destination == .Item(index) {
+            view.session.toggle_restore(0)
+        },
+        PART_CANCEL => { cancel_panel_review(mut view); clear_input(mut view) },
+        _ => if part >= PART_PICK && control is .Select(options) {
+            let slot = part - PART_PICK
+            let i = choice_start(view.editor.choice) + slot
+            if i < options.len() { view.editor.choice = .Some(i) }
+        },
+    }
+    if action is .Some(command) { activate_control(mut view, gate, def, press, command, click is .Confirm(_), now) }
+}
+
+priv fn invalidate_controls(mut view: Desktop, panel: bool) {
+    cancel_drag(mut view, panel)
+    if view.proposal is .Some(pending) && pending.press.panel == panel {
+        view.proposal = .None
+        view.message = "配置が変わったため確認を取り消しました"
+    }
+}

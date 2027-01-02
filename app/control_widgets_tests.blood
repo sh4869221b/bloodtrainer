@@ -1,0 +1,132 @@
+namespace bloodtrainer
+
+test "shared numeric and slider parts use exact enabled steps and leave room at the narrowest row" {
+    let features = core.history_test_features()
+    let session = core.history_test_session(features)
+    let feature = features[0].clone()
+    let row = session.items[0].clone()
+    row.origin = .Saved(core.Scalar { kind: .I32, bits: 25 })
+    let bounds = gui.Rect { x: 16.0, y: 68.0, width: 298.0, height: 58.0 }
+    let layout = gui.Layout {}
+    controls_row(mut layout, 2, bounds, feature, row, false)
+    assert layout.widget(FEATURE_ROW + 4).is_some()
+    assert !layout.widget(part_id(2, PART_MINUS)).get()?.enabled
+    let plus = layout.widget(part_id(2, PART_PLUS)).get()?
+    assert plus.enabled && plus.role == .Action
+    assert layout.widget(part_id(2, PART_VALUE)).get()?.role == .Select
+    assert layout.widget(part_id(2, PART_HOLD)).get()?.role == .Select
+    assert layout.widget(part_id(2, PART_RESTORE)).get()?.enabled
+    let .Number(n) = feature.control else { assert false; return }
+    feature.control = .Slider(n.clone())
+    let gate = core.transfer_gate()
+    assert session.begin_hold(gate, features, 0, .Current, 1) == .Accepted
+    row.hold = session.items[0].hold
+    layout.widgets.clear()
+    controls_row(mut layout, 2, bounds, feature, row, false)
+    let track = layout.widget(part_id(2, PART_SLIDER)).get()?
+    assert !track.enabled && track.role == .Action && track.bounds.width >= 50.0
+    assert !layout.widget(part_id(2, PART_PLUS)).get()?.enabled
+    assert layout.widget(part_id(2, PART_RELEASE)).get()?.enabled && layout.widget(part_id(2, PART_HOLD)).get()?.enabled
+    for i in 1..layout.widgets.len() {
+        let r = layout.widgets[i].bounds
+        assert r.x >= bounds.x && r.x + r.width <= bounds.x + bounds.width
+        assert r.y >= bounds.y + 33.0 && r.y + r.height <= bounds.y + bounds.height
+        for j in 1..i { assert r.intersection(layout.widgets[j].bounds).is_none() }
+    }
+    // An inactive or unavailable observation must never stop the release control.
+    row.reading = .None
+    row.access = .ReadOnly
+    layout.widgets.clear()
+    controls_row(mut layout, 2, bounds, feature, row, false)
+    assert layout.widget(part_id(2, PART_RELEASE)).get()?.enabled
+    assert !layout.widget(part_id(2, PART_HOLD)).get()?.enabled
+}
+
+test "action roles distinguish unverified one-time apply, disabled toggles, and result acknowledgment" {
+    let features = core.history_test_features()
+    let session = core.history_test_session(features)
+    let feature = features[1].clone()
+    let row = session.items[1].clone()
+    let bounds = gui.Rect { x: 28.0, y: 238.0, width: 424.0, height: 58.0 }
+    let layout = gui.Layout {}
+    feature.control = .Freeze(core.Scalar { kind: .I32, bits: 50 })
+    row.access = .Unverified
+    controls_row(mut layout, 1, bounds, feature, row, false)
+    let apply = layout.widget(part_id(1, PART_APPLY)).get()?
+    assert apply.enabled && apply.role == .Action
+    assert control_action_text(feature, row).starts_with("一回適用")
+    let click = gui.input()
+    let _ = click.update(layout)
+    click.press(apply.bounds.x + 1.0, apply.bounds.y + 1.0, .Drawn)
+    assert click.release(apply.bounds.x + 1.0, apply.bounds.y + 1.0, .Drawn) == .Some(.Confirm(part_id(1, PART_APPLY)))
+    feature.control = .Toggle { on: core.Scalar { kind: .I32, bits: 1 }, off: core.Scalar { kind: .I32, bits: 0 } }
+    layout.widgets.clear()
+    controls_row(mut layout, 1, bounds, feature, row, false)
+    assert !layout.widget(part_id(1, PART_APPLY)).get()?.enabled
+    row.uncertain = true
+    layout.widgets.clear()
+    controls_row(mut layout, 1, bounds, feature, row, false)
+    assert layout.widget(part_id(1, PART_APPLY)).is_none()
+    let ack = layout.widget(part_id(1, PART_ACK)).get()?
+    assert ack.enabled && ack.role == .Select
+    row.reconnect = true
+    layout.widgets.clear()
+    controls_row(mut layout, 1, bounds, feature, row, false)
+    assert !layout.widget(part_id(1, PART_ACK)).get()?.enabled
+}
+
+priv fn control_example() -> core.Definition {
+    let def = library_test_local("port", "Port")
+    def.features = core.history_test_features()
+    def
+}
+
+test "a slider candidate is local until confirmation and list choices cannot apply unknown values implicitly" {
+    let def = control_example()
+    let .Number(number) = def.features[0].control else { assert false; return }
+    def.features[0].control = .Slider(number.clone())
+    def.features[1].control = .Select([
+        core.Choice { name: "A", value: core.Scalar { kind: .I32, bits: 30 } },
+        core.Choice { name: "B", value: core.Scalar { kind: .I32, bits: 40 } },
+    ])
+    let gate = core.transfer_gate()
+    let view = Desktop { session: core.history_test_session(def.features), panel: Panel { mode: .Control } }
+    for i in 0..2 { view.session.items[i].reading = .Some(core.control_test_reading(25, 1)) }
+    control_key(mut view, gate, def, true, 0xff53, false, 1)
+    assert view.editor.slider is .Some(value) && value.bits == 26
+    assert view.session.requested(0).is_none()
+    control_key(mut view, gate, def, true, 0xff1b, false, 2)
+    assert view.panel.mode == .Control && view.editor.slider.is_none()
+    control_key(mut view, gate, def, true, 0xff53, false, 3)
+    control_key(mut view, gate, def, true, 0xff0d, false, 4)
+    assert view.session.requested(0) is .Some(value) && value.bits == 26
+    control_key(mut view, gate, def, true, 0xff54, false, 5)
+    control_key(mut view, gate, def, true, 0xff0d, false, 6)
+    control_key(mut view, gate, def, true, 0xff0d, false, 7)
+    assert view.editor.expanded && view.session.requested(1).is_none()
+    control_key(mut view, gate, def, true, 0xff53, false, 8)
+    control_key(mut view, gate, def, true, 0xff0d, false, 9)
+    assert view.session.requested(1) is .Some(value) && value.bits == 30
+}
+
+test "a pointer confirmation belongs to the displayed target and a separate drawn confirmation" {
+    let def = control_example()
+    let gate = core.transfer_gate()
+    let view = Desktop { session: core.history_test_session(def.features) }
+    view.session.items[0].reading = .Some(core.control_test_reading(25, 1))
+    update_layout(mut view, 840.0, 580.0, .Some(def.clone()))
+    let bounds = view.pointer.widget(part_id(0, PART_PLUS)).get()?.bounds
+    let down = gui.Event.Button { x: bounds.x+5.0, y: bounds.y+5.0, button: 0x110, pressed: true }
+    let up = gui.Event.Button { x: bounds.x+5.0, y: bounds.y+5.0, button: 0x110, pressed: false }
+    button_input(mut view, gate, down, .Presented, 1, .Some(def.clone()))
+    view.session.items[0].reading = .Some(core.control_test_reading(25, 2))
+    button_input(mut view, gate, up, .Presented, 2, .Some(def.clone()))
+    assert view.session.requested(0).is_none()
+    button_input(mut view, gate, down, .Drawn, 3, .Some(def.clone()))
+    button_input(mut view, gate, up, .Drawn, 4, .Some(def.clone()))
+    assert accept_proposal(mut view, gate, def, false, 0xff0d, 5)
+    assert view.session.requested(0).is_none()
+    view.pointer.confirmation_drawn()
+    assert accept_proposal(mut view, gate, def, false, 0xff0d, 6)
+    assert view.session.requested(0) is .Some(value) && value.bits == 26
+}

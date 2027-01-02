@@ -41,21 +41,71 @@ pub fn Session.hold_count(s: Session) -> u64 {
     count
 }
 
+/// Capture the observation at the moment the current-value mode is selected.
+/// Repeating this operation is the explicit request to take a new value.
+pub fn Session.capture_hold_current(mut s: Session, features: [Feature], index: u64) -> Option<Scalar> {
+    if index >= s.items.len() { return .None }
+    s.items[index].hold_choice = .None
+    if index >= features.len() || s.review.phase != .Idle || s.stopping != .Ready || s.consent != .Some(.Change) {
+        return .None
+    }
+    let row = s.items[index]
+    if row.access != .Writable || row.uncertain { return .None }
+    let reading = row.reading?
+    if reading.reference.is_none() || reading.conflict { return .None }
+    let .Ok(current) = reading.value else { return .None }
+    let target = hold_value(features[index].control, .Current, current)?
+    s.items[index].hold_choice = .Some(reading.clone())
+    .Some(target)
+}
+
+pub fn Session.selected_hold_current(s: Session, index: u64) -> Option<Scalar> {
+    if index >= s.items.len() || s.review.phase != .Idle || s.stopping != .Ready || s.consent != .Some(.Change) {
+        return .None
+    }
+    let row = s.items[index]
+    if row.access != .Writable || row.uncertain || row.current().is_none() { return .None }
+    let choice = row.hold_choice?
+    let reading = row.reading?
+    if !choice.same_target(reading) { return .None }
+    let .Ok(value) = choice.value else { return .None }
+    .Some(value)
+}
+
+pub fn Session.clear_hold_current(mut s: Session, index: u64) {
+    if index < s.items.len() { s.items[index].hold_choice = .None }
+}
+
+/// Confirm the saved target, while the actual value prior to transfer will
+/// still be captured by the normal first hold cycle for restoration.
+pub fn Session.begin_selected_hold(mut s: Session, gate: TransferGate, features: [Feature], index: u64,
+    now: u64) -> Admission {
+    if s.review.phase != .Idle || s.stopping != .Ready || s.consent != .Some(.Change) { return .Stopped }
+    let selected = s.selected_hold_current(index) ?? return .Disabled
+    start_hold(mut s, gate, features, index, .Current, .Some(selected), now)
+}
+
 /// Capture the displayed goal once. If a previous cycle is still in flight,
 /// release cancels its transfer and dispatch waits for worker completion.
 pub fn Session.begin_hold(mut s: Session, gate: TransferGate, features: [Feature], index: u64,
     goal: Goal, now: u64) -> Admission {
+    start_hold(mut s, gate, features, index, goal, .None, now)
+}
+
+priv fn start_hold(mut s: Session, gate: TransferGate, features: [Feature], index: u64,
+    goal: Goal, selected: Option<Scalar>, now: u64) -> Admission {
     if s.review.phase != .Idle || s.stopping != .Ready || s.consent != .Some(.Change) { return .Stopped }
     if index >= s.items.len() || index >= features.len() { return .Disabled }
     let row = s.items[index]
     if row.access != .Writable || row.uncertain { return .Disabled }
     let current = row.current() ?? return .Disabled
-    let target = hold_value(features[index].control, goal, current) ?? return .Disabled
+    let target = hold_value(features[index].control, goal, selected ?? current) ?? return .Disabled
     if s.active is .Some(w) && w.item == index && w.kind == .Manual { return .Busy }
     for work in s.pending {
         if work.item == index && work.kind == .Manual { return .Busy }
     }
     if row.hold.is_some() { s.release(gate, .Some(index), now) }
+    s.items[index].hold_choice = .None
     s.items[index].hold = .Some(Hold { goal, target, due: now })
     s.items[index].last = .None
     .Accepted

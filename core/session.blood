@@ -39,6 +39,7 @@ pub struct LiveItem {
     pub access: Connection = .ReadOnly,
     pub watch: bool = false,
     pub hold: Option<Hold> = .None,
+    priv hold_choice: Option<Reading> = .None,
     pub uncertain: bool = false,
 }
 
@@ -183,7 +184,10 @@ priv fn cancel_active(mut s: Session, gate: TransferGate, now: u64) {
 /// Release is immediate, even with a manual change or search queued ahead of it.
 pub fn Session.release(mut s: Session, gate: TransferGate, item: Option<u64>, now: u64) {
     for i in 0..s.items.len() {
-        if item.is_none() || item == .Some(i) { s.items[i].hold = .None }
+        if item.is_none() || item == .Some(i) {
+            s.items[i].hold = .None
+            s.items[i].hold_choice = .None
+        }
     }
     s.pending.retain(|w| w.kind != .Freeze || (item.is_some() && item != .Some(w.item)))
     s.next_read = 0
@@ -209,6 +213,7 @@ pub fn Session.stop(mut s: Session, gate: TransferGate, now: u64) {
     for i in 0..s.items.len() {
         s.items[i].watch = false
         s.items[i].hold = .None
+        s.items[i].hold_choice = .None
         s.items[i].access = .ReadOnly
     }
     if s.active.is_none() { disconnected(mut s); return }
@@ -224,6 +229,7 @@ pub fn Session.check_time(mut s: Session, gate: TransferGate, now: u64) {
         if changes(work.kind) {
             s.items[work.item].uncertain = true
             s.items[work.item].hold = .None
+            s.items[work.item].hold_choice = .None
         }
         cancel_active(mut s, gate, now)
     }
@@ -231,7 +237,7 @@ pub fn Session.check_time(mut s: Session, gate: TransferGate, now: u64) {
         s.stopping = .Unconfirmed
         s.review = RestoreReview {}
         s.pending.clear()
-        for i in 0..s.items.len() { s.items[i].hold = .None }
+        for i in 0..s.items.len() { s.items[i].hold = .None; s.items[i].hold_choice = .None }
     }
 }
 
