@@ -1,0 +1,44 @@
+namespace core
+
+/// Save only the fact that an operation could not be confirmed before
+/// the user chose to exit. There is no operation to replay on startup.
+pub fn note_unconfirmed_exit(data_home: str)
+    needs { std.sys.Fs } fails { RegistrationError } {
+    std.sys.Fs.make_dir_all(std.path.join(data_home, "bloodtrainer")) catch { e => fail .Io(e) }
+    try {
+        let db = bsqlite.Database.open_rw(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec(LOCAL_TABLE_SQL)?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS unconfirmed_exit (id INTEGER PRIMARY KEY CHECK (id = 1))")?
+        let _ = db.exec("INSERT OR IGNORE INTO unconfirmed_exit (id) VALUES (1)")?
+    } catch { e => fail .Database(bsqlite.error_text(e)) }
+}
+
+/// Called by the GUI owner after opening its window. A normal startup
+/// with no pending notice neither creates the database nor writes to it.
+pub fn has_unconfirmed_exit(data_home: str) -> bool
+    needs { std.sys.Fs } fails { RegistrationError } {
+    let path = database_path(data_home)
+    let exists = std.sys.Fs.exists(path) catch { e => fail .Io(e) }
+    if !exists { return false }
+    try {
+        let db = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move db)
+        let tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'unconfirmed_exit'")?
+        if tables.rows.is_empty() {
+            false
+        } else {
+            let notice = db.query("SELECT id FROM unconfirmed_exit WHERE id = 1")?
+            !notice.rows.is_empty()
+        }
+    } catch { e => fail .Database(bsqlite.error_text(e)) }
+}
+
+/// Closing the window without acknowledging must leave the notice intact.
+pub fn acknowledge_exit(data_home: str) needs { std.sys.Fs } fails { RegistrationError } {
+    try {
+        let db = bsqlite.Database.open_rw(database_path(data_home))?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM unconfirmed_exit WHERE id = 1")?
+    } catch { e => fail .Database(bsqlite.error_text(e)) }
+}

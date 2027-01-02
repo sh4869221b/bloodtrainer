@@ -1,0 +1,43 @@
+namespace core
+
+test "a normal startup creates no database and closing an unread warning leaves it pending" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-unconfirmed")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        assert !has_unconfirmed_exit(data)?
+        assert !std.sys.Fs.exists(data)?
+        note_unconfirmed_exit(data)?
+        note_unconfirmed_exit(data)?
+        let library = discover(temp.path(), data)
+        assert library.local.is_empty() && library.warnings.is_empty()
+        assert has_unconfirmed_exit(data)?
+        assert has_unconfirmed_exit(data)?
+        acknowledge_exit(data)?
+        assert !has_unconfirmed_exit(data)?
+    }
+}
+
+test "notice coexists with an existing local library until explicitly acknowledged" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtrainer-unconfirmed-library")?
+        defer std.r#test.TempDir.close(move temp)?
+        let data = temp.join("data")?
+        let file = temp.join("Game.exe")?
+        std.sys.write_text(file, "fixture")?
+        register(data, "game", file)?
+        assert !has_unconfirmed_exit(data)?
+        note_unconfirmed_exit(data)?
+        assert has_unconfirmed_exit(data)?
+        assert has_unconfirmed_exit(data)?
+        acknowledge_exit(data)?
+        assert !has_unconfirmed_exit(data)?
+        let library = discover(temp.path(), data)
+        assert library.warnings.is_empty()
+        assert library.local.len() == 1 && library.local[0].executable == file
+        unregister(data, "game")?
+        note_unconfirmed_exit(data)?
+        assert has_unconfirmed_exit(data)?
+        assert discover(temp.path(), data).local.is_empty()
+    }
+}

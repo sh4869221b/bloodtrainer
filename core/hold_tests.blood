@@ -1,0 +1,92 @@
+namespace core
+
+priv fn hold_item() -> Feature {
+    let item = counter()
+    if item.control is .Number(original) {
+        let n = original.clone()
+        n.freeze_modes = [.Current, .Custom, .Preset(Scalar { kind: .I32, bits: 300 })]
+        item.control = .Number(n)
+    }
+    item
+}
+
+priv fn next_cycle(mut s: Session, gate: TransferGate, now: u64) -> Operation fails { InvalidNumber } {
+    s.schedule(false, now)
+    let work = s.dispatch(gate, now) ?? fail InvalidNumber { message: "no hold scheduled" }
+    assert work.kind == .Freeze
+    s.operation() ?? fail InvalidNumber { message: "expected hold operation" }
+}
+
+test "hold goals keep the selected value while a fresh observation may have changed" {
+    let items = [hold_item()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    assert s.begin_hold(gate, items, 0, .Current, 12) == .Disabled
+    s.items[0].access = .Writable
+    assert s.begin_hold(gate, items, 0, .Current, 13) == .Accepted
+    assert s.change(items, 0, .Step(true))? == .Disabled
+    let op = next_cycle(mut s, gate, 14)?
+    let row = sample_frame(15, 1).rows[0].clone()
+    row.value = .Ok(integer_value(.I32, "498")?)
+    assert op.order.target.bits == 500
+    assert before_change(op.order, items[0].control, op.access, op.reference, row).is_none()
+    assert s.finished_change(gate, items, observed_move(op, .Applied, sample_frame(16, 1)), 17) == .Current
+    assert s.items[0].hold is .Some(h) && h.state == .Running && h.target.bits == 500
+    s.schedule(false, 49999999)
+    assert s.dispatch(gate, 49999999).is_none()
+    let check = next_cycle(mut s, gate, 50000014)?
+    assert before_change(check.order, items[0].control, check.access, check.reference, sample_frame(18, 1).rows[0]) == .Some(.Unchanged)
+}
+
+test "only three consecutive complete mismatches stop a hold and a partial transfer stops immediately" {
+    let items = [hold_item()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    s.items[0].access = .Writable
+    assert s.begin_hold(gate, items, 0, .Preset, 10) == .Accepted
+    let now = 20u64
+    for effect in [Effect.Mismatch, Effect.Mismatch, Effect.Applied, Effect.Mismatch, Effect.Mismatch, Effect.Mismatch] {
+        let op = next_cycle(mut s, gate, now)?
+        assert op.order.target.bits == 300 && gate.claim(op.work, now)
+        let frame = sample_frame(now, 1)
+        if effect == .Applied { frame.rows[0].value = .Ok(op.order.target) }
+        let reply = observed_move(op, effect, move frame)
+        assert s.finished_change(gate, items, move reply, now + 1) == .Current
+        if effect == .Applied { assert s.items[0].hold is .Some(h) && h.misses == 0 && h.state == .Running }
+        now += 50000000
+    }
+    assert s.hold_count() == 0 && s.items[0].last is .Some(r) && r.effect == .HoldFailed
+    s.schedule(false, now)
+    assert s.dispatch(gate, now).is_none()
+    let custom = Goal.Custom(integer_value(.I32, "250")?)
+    assert s.begin_hold(gate, items, 0, custom, now) == .Accepted
+    let change = next_cycle(mut s, gate, now)?
+    assert change.order.target.bits == 250 && gate.claim(change.work, now)
+    assert s.finished_change(gate, items, report(change, .Partial), now + 1) == .Current
+    assert s.hold_count() == 0 && s.items[0].uncertain
+}
+
+test "release overrides a pending retarget and no late response restarts the old goal" {
+    let items = [hold_item()]
+    let s = editable(items)
+    let gate = transfer_gate()
+    s.items[0].access = .Writable
+    assert s.begin_hold(gate, items, 0, .Current, 20) == .Accepted
+    let old = next_cycle(mut s, gate, 25)?
+    assert s.begin_hold(gate, items, 0, .Preset, 30) == .Accepted
+    assert !gate.claim(old.work, 35) && s.stopping == .Draining
+    s.release(gate, .None, 40)
+    assert s.finished_change(gate, items, report(old, .Cancelled), 45) == .Cancelled
+    s.schedule(false, 100)
+    assert s.hold_count() == 0 && s.dispatch(gate, 100).is_none()
+    assert s.begin_hold(gate, items, 0, .Preset, 110) == .Accepted
+    let running = next_cycle(mut s, gate, 120)?
+    assert gate.claim(running.work, 121)
+    s.release(gate, .Some(0), 125)
+    s.check_time(gate, 1000000125)
+    assert s.stopping == .Unconfirmed && s.begin_hold(gate, items, 0, .Current, 1000000126) == .Stopped
+    let late = observed_move(running, .Applied, sample_frame(200, 1))
+    assert s.finished_change(gate, items, move late, 1000000200) == .Expired
+    assert s.hold_count() == 0 && s.items[0].uncertain
+    assert s.items[0].current() is .Some(v) && v.bits == 500
+}

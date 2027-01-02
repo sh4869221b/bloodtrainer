@@ -36,7 +36,7 @@ pub struct LiveItem {
     priv denied: bool = false,
     pub access: Connection = .ReadOnly,
     pub watch: bool = false,
-    pub hold: Option<Scalar> = .None,
+    pub hold: Option<Hold> = .None,
     pub uncertain: bool = false,
 }
 
@@ -144,6 +144,7 @@ pub fn Session.release(mut s: Session, gate: TransferGate, item: Option<u64>, no
         if item.is_none() || item == .Some(i) { s.items[i].hold = .None }
     }
     s.pending.retain(|w| w.kind != .Freeze || (item.is_some() && item != .Some(w.item)))
+    s.next_read = 0
     if s.active is .Some(work) && work.kind == .Freeze && (item.is_none() || item == .Some(work.item)) {
         cancel_active(mut s, gate, now)
     }

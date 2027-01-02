@@ -42,7 +42,7 @@ test "missing or replaced observations discard queued changes and do not revive 
     assert s.attach(sample_selection("4"), items) && s.confirm(.Change)
     assert accept_samples(mut s, items, sample_frame(20, 1))
     s.items[0].access = .Writable
-    s.items[0].hold = .Some(integer_value(.I32, "500")?)
+    s.items[0].hold = .Some(Hold { goal: .Current, target: integer_value(.I32, "500")? })
     assert s.submit(0, .Freeze) == .Accepted
     assert !accept_samples(mut s, items, sample_frame(19, 2))
     assert s.items[0].hold.is_some()

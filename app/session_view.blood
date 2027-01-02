@@ -69,6 +69,20 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     if width >= 460.0 {
         c.text(width - 190.0, 37.0, "F12   全停止       Esc   終了", 13.0, 0.84, 0.85, 0.89)?
     }
+    if view.previous_exit {
+        c.text(30.0, 128.0, "前回の操作結果は未確認です", 23.0, 1.0, 0.72, 0.54)?
+        c.text(30.0, 172.0, "前回の操作は再送しません。ゲーム側の値を確認してください。", 15.0, 0.92, 0.93, 0.96)?
+        c.text(30.0, 223.0, "A   確認して続行", 16.0, 0.58, 0.87, 0.80)?
+        c.text(30.0, 267.0, label(view.message, 96), 14.0, 1.0, 0.65, 0.55)?
+        return
+    }
+    if view.session.stopping == .Unconfirmed {
+        c.text(30.0, 128.0, "停止未確認", 25.0, 1.0, 0.72, 0.54)?
+        c.text(30.0, 172.0, "実行担当の処理がまだ終了していません。変更・再開・復元はできません。", 15.0, 0.92, 0.93, 0.96)?
+        let prompt = if view.closing { "Q   追加変更や復元をせずに終了する" } else { "F12   全停止        Esc   終了を選択" }
+        c.text(30.0, 225.0, prompt, 16.0, 0.98, 0.84, 0.73)?
+        return
+    }
     let .Some(def) = definition else {
         c.text(32.0, 124.0, "ゲーム別定義を開く", 26.0, 0.98, 0.98, 1.0)?
         c.text(32.0, 175.0, "定義ファイルを指定して起動すると、ゲームの起動と対応ビルドを確認できます。", 15.0, 0.76, 0.79, 0.84)?
@@ -90,6 +104,9 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.text(30.0, 176.0, "Build  ${label(s.build, 18)}      PID  ${s.game.pid}      ${s.game.route}  /  ${s.game.launch_order}", 14.0, 0.56, 0.87, 0.78)?
     } else {
         c.text(30.0, 176.0, label(view.detail, 112), 15.0, 0.95, 0.70, 0.59)?
+    }
+    if view.session.consent.is_some() && width >= 720.0 {
+        c.text(width - 163.0, 164.0, "固定  ${view.session.hold_count()} 件    U   全解除", 13.0, 0.77, 0.84, 0.86)?
     }
     if !view.candidates.is_empty() {
         for i in 0..view.candidates.len() {
@@ -130,6 +147,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
             let row = view.session.items[i]
             if row.watch { c.text(width * 0.35, y + 29.0, "監視", 12.0, 0.54, 0.88, 0.80)? }
             if row.uncertain { "結果の確認待ち" }
+            else if row.hold is .Some(hold) { hold_label(hold) }
             else if row.reading is .Some(r) && !r.reason.is_empty() { label(r.reason, 39) }
             else if row.reading.is_none() { "確認中" }
             else { connection_name(row.access) }
