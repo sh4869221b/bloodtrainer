@@ -1,0 +1,111 @@
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Goal { Current, Custom(Scalar), Preset }
+
+@derive(Copy, Eq, Show)
+pub enum Holding { Starting, Running, Adjusting }
+
+@derive(Copy, Eq, Show)
+pub struct Hold {
+    pub goal: Goal,
+    pub target: Scalar,
+    pub state: Holding = .Starting,
+    pub misses: u8 = 0,
+    priv due: u64 = 0,
+}
+
+priv fn hold_value(control: Control, goal: Goal, selected: Scalar) -> Option<Scalar> {
+    match control {
+        .Freeze(v) if goal == .Preset => .Some(v),
+        .Number(n) | .Slider(n) => {
+            for mode in n.freeze_modes {
+                match (mode, goal) {
+                    (.Current, .Current) if n.limits.contains(selected) => return .Some(selected),
+                    (.Custom, .Custom(value)) if n.accepts(value) => return .Some(value),
+                    (.Preset(value), .Preset) => return .Some(value),
+                    _ => (),
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Session.hold_count(s: Session) -> u64 {
+    let count = 0u64
+    for item in s.items {
+        if item.hold.is_some() { count += 1 }
+    }
+    count
+}
+
+/// Capture the displayed goal once. If a previous cycle is still in flight,
+/// release cancels its transfer and dispatch waits for worker completion.
+pub fn Session.begin_hold(mut s: Session, gate: TransferGate, features: [Feature], index: u64,
+    goal: Goal, now: u64) -> Admission {
+    if s.stopping != .Ready || s.consent != .Some(.Change) { return .Stopped }
+    if index >= s.items.len() || index >= features.len() { return .Disabled }
+    let row = s.items[index]
+    if row.access != .Writable || row.uncertain { return .Disabled }
+    let current = row.current() ?? return .Disabled
+    let target = hold_value(features[index].control, goal, current) ?? return .Disabled
+    if s.active is .Some(w) && w.item == index && w.kind == .Manual { return .Busy }
+    for work in s.pending {
+        if work.item == index && work.kind == .Manual { return .Busy }
+    }
+    if row.hold.is_some() { s.release(gate, .Some(index), now) }
+    s.items[index].hold = .Some(Hold { goal, target, due: now })
+    s.items[index].last = .None
+    .Accepted
+}
+
+pub fn Session.schedule(mut s: Session, visible: bool, now: u64) {
+    if s.active.is_some() || s.stopping != .Ready || s.consent.is_none() { return }
+    for i in 0..s.items.len() {
+        let .Some(hold) = s.items[i].hold else { continue }
+        if now < hold.due { continue }
+        let admission = s.submit(i, .Freeze)
+        if admission == .Accepted {
+            let order = Order { action: .Hold(hold.goal), from: hold.target, target: hold.target }
+            let last = s.pending.len() - 1
+            s.pending[last].order = .Some(order)
+        } else if admission != .Busy {
+            s.items[i].hold = .None
+        }
+    }
+    if s.refresh_due(visible, now) { let _ = s.submit(0, .Observe) }
+}
+
+priv fn finish_hold(mut row: LiveItem, move result: ChangeResult, started: u64, now: u64) {
+    let .Some(hold) = row.hold else {
+        row.last = .Some(result)
+        return
+    }
+    let previous = hold.state
+    match result.effect {
+        .Applied | .Unchanged => {
+            hold.state = .Running
+            hold.misses = 0
+        },
+        .Mismatch => {
+            hold.state = .Adjusting
+            hold.misses += 1
+            if hold.misses == 3 {
+                row.hold = .None
+                row.last = .Some(ChangeResult { effect: .HoldFailed, ..result })
+                return
+            }
+        },
+        _ => {
+            row.hold = .None
+            row.last = .Some(result)
+            return
+        },
+    }
+    // Missed checks do not accumulate a backlog of writes.
+    hold.due = if now - started >= 50000000 { now + 50000000 } else { started + 50000000 }
+    row.hold = .Some(hold)
+    if hold.state != previous { row.last = .Some(result) }
+}

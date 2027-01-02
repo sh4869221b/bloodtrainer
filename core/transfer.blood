@@ -32,6 +32,9 @@ priv fn failed_move(op: Operation, move error: GameError, started: bool) -> Tran
 priv fn observed_move(op: Operation, effect: Effect, move frame: Snapshot) -> TransferReport {
     let reply = report(op, effect)
     reply.result.observed = frame.rows[op.work.item].value
+    if effect == .Unchanged && op.work.kind == .Freeze && reply.result.observed is .Ok(original) {
+        reply.prior = .Some(original)
+    }
     reply.frame = .Some(frame)
     reply
 }

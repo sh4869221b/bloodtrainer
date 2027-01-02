@@ -42,8 +42,8 @@ test "manual work runs in order before holding, monitoring and search without du
 test "release cancels only matching holds and waits for a worker without admitting more writes" {
     let s = active_session()
     let gate = transfer_gate()
-    s.items[0].hold = .Some(integer_value(.I32, "42")?)
-    s.items[1].hold = .Some(integer_value(.I32, "8")?)
+    s.items[0].hold = .Some(Hold { goal: .Current, target: integer_value(.I32, "42")? })
+    s.items[1].hold = .Some(Hold { goal: .Current, target: integer_value(.I32, "8")? })
     assert s.submit(0, .Freeze) == .Accepted && s.submit(1, .Freeze) == .Accepted
     assert s.submit(0, .Observe) == .Accepted
     let .Some(work) = s.dispatch(gate, 0) else { assert false; return }

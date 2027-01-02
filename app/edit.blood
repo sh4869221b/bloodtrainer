@@ -101,6 +101,7 @@ priv fn input_change(mut view: Desktop, def: core.Definition, key: u32) {
 priv fn outcome(result: core.ChangeResult) -> str {
     let message = match result.effect {
         .Applied => "反映確認済み",
+        .HoldFailed => "固定できません。3周期連続で不一致",
         .Unchanged => "同じ値のため変更なし",
         .ChangedSinceDisplay => "実測値が変わりました。再操作してください",
         .Mismatch => "転送完了・反映未確認",
@@ -126,7 +127,9 @@ priv fn instruction(view: Desktop, def: core.Definition) -> str {
     match item.control {
         .Number(n) | .Slider(n) => {
             let value = if view.editor.text.is_empty() { "数値を入力" } else { view.editor.text.clone() }
-            "$value    Enter   確定     ← →   増減     ${n.limits.min.display()} ～ ${n.limits.max.display()}   刻み ${n.step.display()}"
+            let hint = if row.access == .Writable { hold_hint(n, row.hold.is_some()) } else { "" }
+            if row.hold.is_some() { return "$value    $hint" }
+            "$value    Enter  確定   ← →  増減   ${n.limits.min.display()} ～ ${n.limits.max.display()}   $hint"
         },
         .Toggle { .. } => {
             if row.current() is .Some(v) && item.control.toggle(v).is_some() { "Enter   切り替え" }
@@ -136,7 +139,9 @@ priv fn instruction(view: Desktop, def: core.Definition) -> str {
             let name = if view.editor.choice is .Some(i) { options[i].name.clone() } else { "未選択" }
             "← →   選択     $name       Enter   確定"
         },
-        .Freeze(v) => if row.access == .Unverified { "Enter   目標値 ${v.display()} を一度だけ適用" } else { "変更可能" },
+        .Freeze(v) => if row.access == .Unverified { "Enter   目標値 ${v.display()} を一度だけ適用" }
+            else if row.hold.is_some() { "Enter   固定を解除" }
+            else { "Enter   定義値 ${v.display()} に固定" },
         .Button(v) => "Enter   ${v.display()} を一度だけ適用",
         .Display => "読み取り専用",
     }

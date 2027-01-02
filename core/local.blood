@@ -23,6 +23,8 @@ priv fn database_path(data_home: str) -> str {
     std.path.join(data_home, "bloodtrainer/library.sqlite3")
 }
 
+priv const LOCAL_TABLE_SQL: str = "CREATE TABLE IF NOT EXISTS local_games (local_id TEXT PRIMARY KEY NOT NULL, executable TEXT NOT NULL)"
+
 pub fn register(data_home: str, local_id: str, executable: str)
     needs { std.sys.Fs } fails { RegistrationError } {
     validate_id(local_id)?
@@ -34,7 +36,7 @@ pub fn register(data_home: str, local_id: str, executable: str)
     try {
         let db = bsqlite.Database.open_rw(database_path(data_home))?
         defer bsqlite.Database.close(move db)
-        let _ = db.exec("CREATE TABLE IF NOT EXISTS local_games (local_id TEXT PRIMARY KEY NOT NULL, executable TEXT NOT NULL)")?
+        let _ = db.exec(LOCAL_TABLE_SQL)?
         let args = [bsqlite.OwnedVal.text(local_id), bsqlite.OwnedVal.text(executable)]
         let _ = db.exec_params("INSERT INTO local_games VALUES (?, ?) ON CONFLICT(local_id) DO UPDATE SET executable = excluded.executable", args)?
     } catch { e => fail .Database(bsqlite.error_text(e)) }

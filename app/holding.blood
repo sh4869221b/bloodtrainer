@@ -1,0 +1,52 @@
+namespace bloodtrainer
+
+priv fn hold_action(mut view: Desktop, gate: core.TransferGate, def: core.Definition, preset: bool, now: u64)
+    fails { core.InvalidNumber } {
+    let index = view.cursor
+    let row = view.session.items[index]
+    let unverified = row.access == .Unverified
+    if row.hold.is_some() && view.editor.text.is_empty() && !preset {
+        view.session.release(gate, .Some(index), now)
+        clear_input(mut view)
+        view.message = if view.session.stopping == .Ready { "固定を解除しました" } else { "固定を解除中" }
+        return
+    }
+    if !editor_still_valid(view) { clear_input(mut view); return }
+    let control = def.features[index].control
+    let goal = if preset || control is .Freeze(_) { core.Goal.Preset }
+        else if view.editor.text.is_empty() { core.Goal.Current }
+        else {
+            let .Number(n) | .Slider(n) = control else { return }
+            core.Goal.Custom(n.parse_input(view.editor.text)?)
+        }
+    let result = view.session.begin_hold(gate, def.features, index, goal, now)
+    clear_input(mut view)
+    view.message = match result {
+        .Accepted => "",
+        .Busy => "変更処理が完了してから操作してください",
+        .Stopped => "停止中です",
+        .Disabled => if unverified { "先に一回変更して、変更できることを確認してください" }
+            else { "この項目では指定した固定方法を使えません" },
+    }
+}
+
+priv fn hold_label(hold: core.Hold) -> str {
+    let status = match hold.state {
+        .Starting => "開始中",
+        .Running => "固定中",
+        .Adjusting => "調整中",
+    }
+    "$status   ${hold.target.display()}"
+}
+
+priv fn hold_hint(n: core.NumberControl, held: bool) -> str {
+    let text: str = if held { "F  解除" } else { "" }
+    for mode in n.freeze_modes {
+        match mode {
+            .Current => if !held { text.push("   F  現在値固定") },
+            .Custom => text.push(if held { "    数値 → F  目標変更" } else { "    数値 → F  指定固定" }),
+            .Preset(value) => text.push("    P  ${value.display()}に固定"),
+        }
+    }
+    text
+}

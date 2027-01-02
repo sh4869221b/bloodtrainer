@@ -1,7 +1,7 @@
 namespace core
 
 @derive(Copy, Eq, Show)
-pub enum Action { Set(Scalar), Step(bool), Toggle, Choose(u64), Apply }
+pub enum Action { Set(Scalar), Step(bool), Toggle, Choose(u64), Apply, Hold(Goal) }
 
 @derive(Copy, Eq, Show)
 priv struct Order {
@@ -13,7 +13,7 @@ priv struct Order {
 @derive(Copy, Eq, Show)
 pub enum Effect {
     Applied, Unchanged, ChangedSinceDisplay, Mismatch, Denied, Refused,
-    Partial, Unknown, Replaced, Cancelled,
+    Partial, Unknown, Replaced, Cancelled, HoldFailed,
 }
 
 pub struct ChangeResult {
@@ -78,7 +78,12 @@ priv fn before_change(order: Order, control: Control, access: Connection, expect
     if order.action is .Step(_) | .Toggle && !order.from.number_equal(actual) {
         return .Some(.ChangedSinceDisplay)
     }
-    let target = desired(control, order.action, actual, access) ?? return .Some(.Refused)
+    let target = if order.action is .Hold(goal) {
+        if access != .Writable { return .Some(.Refused) }
+        hold_value(control, goal, order.from) ?? return .Some(.Refused)
+    } else {
+        desired(control, order.action, actual, access) ?? return .Some(.Refused)
+    }
     if !target.number_equal(order.target) { return .Some(.Refused) }
     if actual.number_equal(target) { return .Some(.Unchanged) }
     .None

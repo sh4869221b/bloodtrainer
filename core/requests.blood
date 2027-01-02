@@ -2,6 +2,7 @@ namespace core
 
 pub fn Session.change(mut s: Session, features: [Feature], index: u64, action: Action)
     -> Admission fails { InvalidNumber } {
+    if action is .Hold(_) { return .Disabled }
     if index >= s.items.len() || index >= features.len() || s.consent != .Some(.Change) { return .Disabled }
     let row = s.items[index]
     if row.hold.is_some() || row.uncertain || row.access == .ReadOnly { return .Disabled }
@@ -22,6 +23,7 @@ pub fn Session.operation(s: Session) -> Option<Operation> {
     let work = s.active?
     let row = s.items[work.item]
     let reading = row.reading?
+    if work.kind == .Freeze && (row.hold.is_none() || row.access != .Writable) { return .None }
     if row.uncertain || reading.conflict || !(row.access is .Writable | .Unverified) { return .None }
     .Some(Operation {
         work: work.clone(), selection: s.selected.clone()?, access: row.access, order: work.order?,
@@ -54,12 +56,26 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
     if done == .Obsolete || s.selected.is_none() { return done }
     let index = reply.work.item
     if done != .Current {
-        if done == .Expired {
+        if reply.result.effect == .Denied {
+            s.items[index].access = .ReadOnly
+            s.items[index].denied = true
+            s.items[index].hold = .None
+            refresh_access(mut s)
+        }
+        if done == .Expired || (reply.result.effect is .Partial | .Unknown) {
             block_unknown(mut s, index)
+            if reply.frame is .Some(frame) && s.items[index].reading is .Some(before) &&
+                !before.same_target(frame.rows[index]) {
+                invalidate_item(mut s, index)
+            }
             refresh_access(mut s)
             s.items[index].last = .Some(ChangeResult {
-                effect: .Unknown, requested: reply.result.requested, reason: "応答期限を超えました",
+                effect: if reply.result.effect == .Partial { .Partial } else { .Unknown },
+                requested: reply.result.requested, reason: if done == .Expired { "応答期限を超えました" } else { "" },
             })
+        }
+        if reply.work.kind == .Freeze && !(reply.result.effect is .Applied | .Unchanged | .Mismatch | .Cancelled) {
+            s.items[index].hold = .None
         }
         return done
     }
@@ -80,7 +96,11 @@ pub fn Session.finished_change(mut s: Session, gate: TransferGate, features: [Fe
         },
         _ => (),
     }
-    s.items[index].last = .Some(reply.result)
+    if reply.work.kind == .Freeze {
+        finish_hold(mut s.items[index], reply.result, reply.work.started, now)
+    } else {
+        s.items[index].last = .Some(reply.result)
+    }
     refresh_access(mut s)
     done
 }
