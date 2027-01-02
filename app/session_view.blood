@@ -66,9 +66,7 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
         c.fill(28.0 + i.to_f64() * 8.0, 31.0 - h / 2.0, 5.0, h, 1.0, 0.36, 0.32)
     }
     c.text(62.0, 39.0, "BloodTrainer", 21.0, 1.0, 1.0, 1.0)?
-    if width >= 460.0 {
-        c.text(width - 190.0, 37.0, "F12   全停止       Esc   終了", 13.0, 0.84, 0.85, 0.89)?
-    }
+    header_buttons(c, view, width)?
     if view.previous_exit {
         c.text(30.0, 128.0, "前回の操作結果は未確認です", 23.0, 1.0, 0.72, 0.54)?
         c.text(30.0, 172.0, "前回の操作は再送しません。ゲーム側の値を確認してください。", 15.0, 0.92, 0.93, 0.96)?
@@ -104,14 +102,11 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     c.text(30.0, 140.0, "${label(def.game.executable, 32)}       ${label(def.trainer.id, 24)}   v${version.major}.${version.minor}.${version.patch}", 14.0, 0.68, 0.72, 0.79)?
     c.fill(width - 181.0, 85.0, 153.0, 36.0, 0.17, 0.19, 0.23)
     c.text(width - 164.0, 109.0, status, 15.0, 1.0, 0.76, 0.64)?
-    if view.has_next && width >= 625.0 { c.text(246.0, 38.0, "Tab   次の定義", 14.0, 0.74, 0.79, 0.84)? }
+    if view.has_next && width >= 720.0 { c.text(246.0, 38.0, "Tab   次の定義", 14.0, 0.74, 0.79, 0.84)? }
     if view.session.selected is .Some(s) {
         c.text(30.0, 176.0, "Build  ${label(s.build, 18)}      PID  ${s.game.pid}      ${s.game.route}  /  ${s.game.launch_order}", 14.0, 0.56, 0.87, 0.78)?
     } else {
         c.text(30.0, 176.0, label(view.detail, 112), 15.0, 0.95, 0.70, 0.59)?
-    }
-    if view.session.consent.is_some() && width >= 720.0 {
-        c.text(width - 163.0, 164.0, "固定  ${view.session.hold_count()} 件    U   全解除", 13.0, 0.77, 0.84, 0.86)?
     }
     if !view.candidates.is_empty() {
         for i in 0..view.candidates.len() {
@@ -137,10 +132,10 @@ priv fn paint_desktop(c: gui.Canvas, view: Desktop, definition: Option<core.Defi
     let monitoring = view.session.consent.is_some()
     c.text(width * 0.42, 226.0, if monitoring { "操作権限" } else { "種類" }, 13.0, 0.68, 0.72, 0.79)?
     c.text(width * 0.73, 226.0, "現在値", 13.0, 0.68, 0.72, 0.79)?
-    let capacity = if height >= 350.0 { ((height - 350.0) / 45.0).to_u64() } else { 0u64 }
-    let first = if view.cursor < capacity { 0u64 } else { view.cursor + 1 - capacity }
-    for i in first..std.num.min(def.features.len(), first + capacity) {
-        let y = 238.0 + 45.0 * (i - first).to_f64()
+    let (first, end) = visible_rows(view.cursor, height, def.features.len())
+    for i in first..end {
+        let y = if view.pointer.widget(FEATURE_ROW + 2*i) is .Some(w) { w.bounds.y }
+            else { 238.0 + 45.0 * (i - first).to_f64() }
         let item = def.features[i]
         let title = label(item.name, 29)
         if monitoring && i == view.cursor {

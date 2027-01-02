@@ -6,13 +6,22 @@ pub enum Event {
     Resize,
     FocusLost,
     Pointer { x: f64, y: f64 },
+    PointerLeft,
     Button { x: f64, y: f64, button: u32, pressed: bool },
     Key { key: u32, pressed: bool, shift: bool, ctrl: bool },
+    LayoutDiscarded { revision: u64 },
+}
+
+priv struct Global {
+    id: u32,
+    name: str,
+    version: u32,
 }
 
 priv struct Globals {
-    registry: u32,
-    names: Map<str, (u32, u32)>,
+    registry: u32 = 0,
+    entries: Vec<Global> = [],
+    required: Vec<u32> = [],
 }
 
 @derive(Copy)
@@ -28,6 +37,7 @@ priv struct Buffer {
 
 pub linear struct Window {
     priv wire: Wire,
+    priv globals: Globals = Globals {},
     priv compositor: u32 = 0,
     priv shm: u32 = 0,
     priv wm_base: u32 = 0,
@@ -40,6 +50,12 @@ pub linear struct Window {
     priv xkb: u64 = 0,
     priv cursor_manager: u32 = 0,
     priv cursor_device: u32 = 0,
+    priv presentation: u32 = 0,
+    priv presentation_global: u32 = 0,
+    priv feedbacks: Map<u32, LayoutStamp> = Map.new<u32, LayoutStamp>(),
+    priv submitted_layout: Option<LayoutStamp> = .None,
+    priv presented_layout: Option<LayoutStamp> = .None,
+    priv next_layout_epoch: u64 = 1,
     priv remap: u32 = 0,
     priv pointer_active: bool = false,
     priv keyboard_active: bool = false,
@@ -54,12 +70,45 @@ pub linear struct Window {
     priv drawing: u32 = 0,
 }
 
+priv fn update_registry(mut globals: Globals, event: WireEvent) fails { WindowError } {
+    if event.opcode == 0 {
+        let id = arg(event, 0)?
+        let name = read_string(event, 1)?
+        let version = arg(event, event.data.len() / 4 - 1)?
+        globals.entries.push(Global { id, name, version })
+    } else if event.opcode == 1 {
+        let id = arg(event, 0)?
+        globals.entries.retain(|entry| entry.id != id)
+        if globals.required.contains(id) {
+            fail WindowError { reason: "A required Wayland global disappeared" }
+        }
+    }
+}
+
+priv fn find_global(globals: Globals, name: str, version: u32) -> Option<u32> {
+    for entry in globals.entries {
+        if entry.name == name && entry.version >= version { return .Some(entry.id) }
+    }
+    .None
+}
+
+/// Advertised version, updated as the compositor announces or removes globals.
+pub fn Window.protocol_version(w: Window, name: str) -> Option<u32> {
+    let latest: Option<u32> = .None
+    for entry in w.globals.entries {
+        if entry.name == name && entry.version > (latest ?? 0) {
+            latest = .Some(entry.version)
+        }
+    }
+    latest
+}
+
 priv fn discover(mut wire: Wire) -> Globals needs { Native, std.Unsafe } fails { WindowError } {
     let registry = object_id(mut wire)?
     let done = object_id(mut wire)?
     request(wire, 1, 1, [registry])?
     request(wire, 1, 0, [done])?
-    let names = Map.new<str, (u32, u32)>()
+    let globals = Globals { registry }
     loop {
         let before = wire.pending.len() - wire.head
         let .Some(event) = next_event(mut wire, 1000)? else {
@@ -67,39 +116,45 @@ priv fn discover(mut wire: Wire) -> Globals needs { Native, std.Unsafe } fails {
             if wire.pending.len() - wire.head > before { continue }
             fail WindowError { reason: "Wayland registry did not respond" }
         }
-        if event.object == done { break }
+        if event.object == done {
+            retire_id(mut wire, done, false)
+            break
+        }
         if event.object == 1 {
             handle_display(mut wire, event)?
-        } else if event.object == registry && event.opcode == 0 {
-            let name = read_string(event, 1)?
-            let version = arg(event, event.data.len() / 4 - 1)?
-            if !names.contains(name) { names.insert(name, (arg(event, 0)?, version)) }
+        } else if event.object == registry {
+            update_registry(mut globals, event)?
         }
     }
-    Globals { registry, names }
+    globals
 }
 
-priv fn bind_global(mut wire: Wire, globals: Globals, name: str, version: u32)
+priv fn bind_global(mut wire: Wire, mut globals: Globals, name: str, version: u32, required: bool)
     -> u32 needs { Native, std.Unsafe } fails { WindowError } {
-    let item = globals.names.lookup(name) ?? fail WindowError { reason: "Wayland global $name unavailable" }
-    if item.1 < version { fail WindowError { reason: "Wayland global $name requires v$version" } }
+    let global = find_global(globals, name, version) ??
+        fail WindowError { reason: "Wayland global $name v$version unavailable" }
     let id = object_id(mut wire)?
-    let data = words([item.0])
+    let data = words([global])
     append_string(mut data, name)
     data.push_u32_le(version)
     data.push_u32_le(id)
     wire_send(wire, globals.registry, 0, data, .None)?
+    if required { globals.required.push(global) }
     id
 }
 
 priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
-    let globals = discover(mut w.wire)?
-    w.compositor = bind_global(mut w.wire, globals, "wl_compositor", 4)?
-    w.shm = bind_global(mut w.wire, globals, "wl_shm", 1)?
-    w.wm_base = bind_global(mut w.wire, globals, "xdg_wm_base", 1)?
-    w.seat = bind_global(mut w.wire, globals, "wl_seat", 5)?
-    if globals.names.contains("wp_cursor_shape_manager_v1") {
-        w.cursor_manager = bind_global(mut w.wire, globals, "wp_cursor_shape_manager_v1", 1)?
+    w.globals = discover(mut w.wire)?
+    w.compositor = bind_global(mut w.wire, mut w.globals, "wl_compositor", 4, true)?
+    w.shm = bind_global(mut w.wire, mut w.globals, "wl_shm", 1, true)?
+    w.wm_base = bind_global(mut w.wire, mut w.globals, "xdg_wm_base", 1, true)?
+    w.seat = bind_global(mut w.wire, mut w.globals, "wl_seat", 5, true)?
+    if find_global(w.globals, "wp_presentation", 1) is .Some(global) {
+        w.presentation_global = global
+        w.presentation = bind_global(mut w.wire, mut w.globals, "wp_presentation", 1, false)?
+    }
+    if find_global(w.globals, "wp_cursor_shape_manager_v1", 1).is_some() {
+        w.cursor_manager = bind_global(mut w.wire, mut w.globals, "wp_cursor_shape_manager_v1", 1, false)?
     }
     w.surface = object_id(mut w.wire)?
     w.xdg_surface = object_id(mut w.wire)?
@@ -107,12 +162,13 @@ priv fn initialize(mut w: Window) needs { Native, std.Unsafe } fails { WindowErr
     request(w.wire, w.compositor, 0, [w.surface])?
     request(w.wire, w.wm_base, 2, [w.xdg_surface, w.surface])?
     request(w.wire, w.xdg_surface, 1, [w.toplevel])?
-    if globals.names.contains("zxdg_decoration_manager_v1") {
-        let manager = bind_global(mut w.wire, globals, "zxdg_decoration_manager_v1", 1)?
+    if find_global(w.globals, "zxdg_decoration_manager_v1", 1).is_some() {
+        let manager = bind_global(mut w.wire, mut w.globals, "zxdg_decoration_manager_v1", 1, false)?
         let decoration = object_id(mut w.wire)?
         request(w.wire, manager, 1, [decoration, w.toplevel])?
         request(w.wire, decoration, 1, [2])?
         request(w.wire, manager, 0, [])?
+        retire_id(mut w.wire, manager, false)
     }
     map_window(w)?
 }
@@ -157,14 +213,17 @@ priv fn update_devices(mut w: Window, capabilities: u32) needs { Native, std.Uns
     if (capabilities & 1) == 0 && w.pointer != 0 {
         if w.cursor_device != 0 {
             request(w.wire, w.cursor_device, 0, [])?
+            retire_id(mut w.wire, w.cursor_device, false)
             w.cursor_device = 0
         }
         request(w.wire, w.pointer, 1, [])?
+        retire_id(mut w.wire, w.pointer, false)
         w.pointer = 0
         w.pointer_active = false
     }
     if (capabilities & 2) == 0 && w.keyboard != 0 {
         request(w.wire, w.keyboard, 0, [])?
+        retire_id(mut w.wire, w.keyboard, true)
         w.keyboard = 0
         w.keyboard_active = false
         if w.xkb != 0 {
@@ -188,8 +247,10 @@ priv fn update_devices(mut w: Window, capabilities: u32) needs { Native, std.Uns
 
 priv fn load_keymap(fd: i32, format: u32, length: u32) -> u64 needs { Native } fails { WindowError } {
     defer close_fd(fd)
+    // A seat can temporarily have no mapping when its keyboard changes.
+    if format == 0 { return 0 }
     if format != 1 || length < 2 || length > 16 * 1024 * 1024 {
-        fail WindowError { reason: "Unsupported Wayland keyboard map" }
+        fail WindowError { reason: "Unsupported Wayland keyboard map (format $format, $length bytes)" }
     }
     let address = Native.map(0, length.to_u64(), 1, 2, fd, 0)
     if address == std.u64.MAX { fail WindowError { reason: "Cannot map Wayland keyboard map" } }
@@ -215,6 +276,7 @@ priv fn keyboard_event(mut w: Window, event: WireEvent) -> Option<Event>
             let state = load_keymap(fd, format, length)?
             if w.xkb != 0 { Native.xkb_state_unref(w.xkb) }
             w.xkb = state
+            if state == 0 { return .Some(.FocusLost) }
         },
         1 => {
             w.keyboard_active = arg(event, 1)? == w.surface
@@ -260,7 +322,7 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
         },
         1 => {
             w.pointer_active = false
-            return .Some(.Pointer { x: -1.0, y: -1.0 })
+            return .Some(.PointerLeft)
         },
         2 => {
             if w.pointer_active {
@@ -285,6 +347,8 @@ priv fn pointer_event(mut w: Window, event: WireEvent) -> Option<Event>
 pub fn Window.reshow(mut w: Window) needs { Native, std.Unsafe } fails { WindowError } {
     if w.keyboard_active || !w.configured || w.remap != 0 { return }
     w.configured = false
+    w.submitted_layout = .None
+    w.presented_layout = .None
     request(w.wire, w.surface, 1, [0, 0, 0])?
     request(w.wire, w.surface, 6, [])?
     // Drain configure events from the previous mapping before the new commit.
@@ -297,7 +361,20 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
     let id = event.object
     if id == 1 {
         handle_display(mut w.wire, event)?
+    } else if discard_retired(mut w.wire, event)? {
+        return .None
+    } else if id == w.globals.registry {
+        update_registry(mut w.globals, event)?
+        if event.opcode == 1 && w.presentation != 0 && arg(event, 0)? == w.presentation_global {
+            request(w.wire, w.presentation, 0, [])?
+            retire_id(mut w.wire, w.presentation, false)
+            w.presentation = 0
+            w.presentation_global = 0
+        }
+    } else if w.feedbacks.contains(id) {
+        return layout_feedback(mut w, event)?
     } else if id == w.remap {
+        retire_id(mut w.wire, w.remap, false)
         w.remap = 0
         map_window(w)?
     } else if id == w.wm_base && event.opcode == 0 {
@@ -321,10 +398,11 @@ priv fn dispatch(mut w: Window, event: WireEvent) -> Option<Event>
         return .Some(.Resize)
     } else if id == w.seat && event.opcode == 0 {
         let capabilities = arg(event, 0)?
-        let lost = ((capabilities & 2) == 0 && w.keyboard_active) ||
-            ((capabilities & 1) == 0 && w.pointer_active)
+        let keyboard_lost = (capabilities & 2) == 0 && w.keyboard_active
+        let pointer_lost = (capabilities & 1) == 0 && w.pointer_active
         update_devices(mut w, capabilities)?
-        if lost { return .Some(.FocusLost) }
+        if keyboard_lost { return .Some(.FocusLost) }
+        if pointer_lost { return .Some(.PointerLeft) }
     } else if id == w.keyboard {
         return keyboard_event(mut w, event)?
     } else if id == w.pointer {

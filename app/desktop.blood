@@ -3,6 +3,9 @@ namespace bloodtrainer
 bundle DesktopIO = { gui.Native, std.Unsafe, OwnerUnix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 
 priv struct Desktop {
+    pointer: gui.Input = gui.input(),
+    captured: Vec<(u64, core.Scalar, core.Scalar)> = [],
+    confirmation: Confirmation = .Idle,
     session: core.Session = core.session(),
     editor: Editor = Editor {},
     message: str = "",
@@ -21,6 +24,7 @@ priv struct Desktop {
 }
 
 priv fn halt(mut view: Desktop, gate: core.TransferGate, now: u64, reason: str) {
+    reset_pointer(mut view)
     clear_input(mut view)
     view.session.stop(gate, now)
     view.chosen = .None
@@ -207,10 +211,16 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         let now = std.sys.Clock.now()
         if event is .Some(input) {
             if input is .Resize { view.redraw = true }
-            if input is .FocusLost { clear_input(mut view) }
+            if input is .FocusLost { clear_input(mut view); reset_pointer(mut view) }
+            button_input(mut view, engine.gate, input, window.layout_visibility(view.pointer.revision()), now)
             let exiting = input is .Close
             if input is .Key { key, pressed, .. } && pressed {
-                if view.closing && view.session.stopping == .Unconfirmed && key == 'q' {
+                if view.confirmation == .Pending && (key == 0xff0d || key == 0xff8d) {
+                    confirm_click(mut view)
+                } else if view.confirmation != .Idle && key == 0xff1b {
+                    reset_pointer(mut view)
+                    view.confirmation = .Idle
+                } else if view.closing && view.session.stopping == .Unconfirmed && key == 'q' {
                     core.note_unconfirmed_exit(data) catch { e => std.sys.Stdio.eprintln("Could not save the unresolved session status: $e") }
                     std.os.exit(1)
                 } else if key == 0xff1b {
@@ -226,6 +236,7 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
                         view.previous_exit = false
                     }
                 } else if !view.closing && definition is .Some(def) {
+                    reset_pointer(mut view)
                     desktop_key(mut view, engine.gate, def, key, now)
                 }
             }
@@ -241,12 +252,14 @@ priv fn desktop_loop(mut owner: Owner, engine: Engine, definition: Option<core.D
         if !view.previous_exit && definition is .Some(def) { update_engine(mut view, engine, def, now) }
         if view.closing && view.session.stopping == .Ready { return false }
         if view.session.review.phase == .Done { return view.session.review.destination == .Switch }
+        if view.redraw { update_layout(mut view, window.width.to_f64(), window.height.to_f64()) }
         if view.redraw && window.begin()? is .Some(canvas) {
             paint_desktop(canvas, view, definition, window.width.to_f64(), window.height.to_f64()) catch { e => {
                 window.cancel(move canvas)
                 fail e
             } }
-            window.present(move canvas)?
+            window.present_layout(move canvas, view.pointer.revision())?
+            if view.confirmation == .Pending { view.pointer.confirmation_drawn() }
             view.redraw = false
         }
     }

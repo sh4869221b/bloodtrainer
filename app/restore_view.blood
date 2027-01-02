@@ -7,8 +7,11 @@ priv fn review_key(mut view: Desktop, key: u32) {
     if count > 0 && view.review_cursor >= count { view.review_cursor = count - 1 }
     if key == 0xff52 && view.review_cursor > 0 { view.review_cursor -= 1 }
     if key == 0xff54 && view.review_cursor + 1 < count { view.review_cursor += 1 }
-    if key == 0x20 { view.session.toggle_restore(view.review_cursor) }
-    if key == 0xff0d || key == 0xff8d { view.session.restore_selected() }
+    if key == 0x20 && view.review_cursor < count && view.session.review.rows[view.review_cursor].available {
+        view.confirmation = .Idle
+        view.session.toggle_restore(view.review_cursor)
+    }
+    if (key == 0xff0d || key == 0xff8d) && view.confirmation == .Idle { view.session.restore_selected() }
     if key == 'l' { view.session.keep_changes() }
     if key == 0xff1b { view.session.cancel_review() }
     if key == 'a' && view.review_cursor < count {
@@ -45,12 +48,13 @@ priv fn paint_review(c: gui.Canvas, view: Desktop, def: core.Definition, width: 
     c.text(44.0, 196.0, "復元する項目", 13.0, 0.70, 0.76, 0.82)?
     c.text(width * 0.48, 196.0, "現在値", 13.0, 0.70, 0.76, 0.82)?
     c.text(width * 0.72, 196.0, "復元先", 13.0, 0.70, 0.76, 0.82)?
-    let max_rows = if height > 330.0 { ((height - 330.0) / 42.0).to_u64() } else { 0u64 }
     let cursor = if review.rows.is_empty() { 0u64 } else { std.num.min(view.review_cursor, review.rows.len()-1) }
-    let first = if cursor < max_rows { 0u64 } else { cursor + 1 - max_rows }
-    for i in first..std.num.min(review.rows.len(), first + max_rows) {
+    let (first, end) = review_bounds(view, height)
+    for i in first..end {
         let offer = review.rows[i]
-        let y = 208.0 + 42.0 * (i - first).to_f64()
+        let .Some(w) = view.pointer.widget(RESTORE_ROW + 2*offer.index) else { continue }
+        let y = w.bounds.y
+        c.clip(w.clip)
         if i == cursor {
             c.fill(28.0, y, width - 56.0, 41.0, 0.18, 0.19, 0.23)
             c.fill(28.0, y, 3.0, 41.0, 1.0, 0.36, 0.32)
@@ -64,6 +68,7 @@ priv fn paint_review(c: gui.Canvas, view: Desktop, def: core.Definition, width: 
         c.text(44.0, y + 28.0, "$mark    ${label(def.features[offer.index].name, 30)}", 16.0, 0.94, 0.94, 0.96)?
         c.text(width * 0.48, y + 28.0, current, 15.0, 0.83, 0.85, 0.90)?
         c.text(width * 0.72, y + 28.0, original, 15.0, 0.58, 0.90, 0.78)?
+        c.unclip()
     }
     let available = for offer in review.rows { if offer.available { break true } } else { false }
     let note = if review.message.is_empty() { "固定は自動で再開しません" } else { review.message.clone() }
@@ -75,7 +80,15 @@ priv fn paint_review(c: gui.Canvas, view: Desktop, def: core.Definition, width: 
                 else { "結果不明です。再取得した現在値を確認して A を押してください" }
         }
     }
+    if view.confirmation == .Invalidated { note = "確認を取り消しました。対象を再選択するか、復元ボタンを押してください" }
+    if view.confirmation == .Pending { note = "選択した項目と復元先を確認して Enter で確定  /  Esc で取消" }
     c.text(30.0, height - 90.0, label(note, 105), 14.0, 1.0, 0.75, 0.57)?
+    if view.pointer.widget(RESTORE_BUTTON) is .Some(button) {
+        let b = button.bounds
+        c.fill(b.x, b.y, b.width, b.height, 0.13, 0.33, 0.29)
+        let action = if view.confirmation == .Pending { "Enter で復元を確定" } else { "選択分を復元" }
+        c.text(b.x + 27.0, b.y + 23.0, action, 15.0, 0.85, 1.0, 0.93)?
+    }
     let keys = if available { "↑ ↓   項目移動     Space   選択     Enter   選択分を復元     Esc   取消" }
         else { "↑ ↓   項目移動     Esc   取消" }
     c.text(30.0, height - 56.0, keys, 14.0, 0.87, 0.90, 0.93)?

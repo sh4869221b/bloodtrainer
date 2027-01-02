@@ -16,6 +16,9 @@ priv struct Wire {
     descriptors: Vec<i32> = [],
     next_id: u32 = 2,
     released_ids: Vec<u32> = [],
+    // The server may still deliver events until delete_id acknowledges a
+    // destructor. Retired keyboards can carry descriptors in keymap events.
+    retired: Map<u32, bool> = Map.new<u32, bool>(),
 }
 
 priv struct WireEvent {
@@ -70,6 +73,19 @@ priv fn object_id(mut wire: Wire) -> u32 fails { WindowError } {
     id
 }
 
+priv fn retire_id(mut wire: Wire, id: u32, keyboard: bool) {
+    wire.retired.insert(id, keyboard)
+}
+
+priv fn discard_retired(mut wire: Wire, event: WireEvent) -> bool
+    needs { Native } fails { WindowError } {
+    let keyboard = wire.retired.lookup(event.object) ?? return false
+    if keyboard && event.opcode == 0 {
+        close_fd(take_descriptor(mut wire)?)
+    }
+    true
+}
+
 priv fn words(values: [u32]) -> std.bytes.Bytes {
     let data = std.bytes.Bytes.new()
     for value in values { data.push_u32_le(value) }
@@ -115,11 +131,17 @@ priv fn wire_send(wire: Wire, object: u32, opcode: u32, body: std.bytes.Bytes, f
         control.write_at(4, right.to_u32())
         control.write_at(5, 0)
         let _ = Native.copy_to(wire.scratch + DATA_OFFSET, packet.view_of(), size)
-        let count = Native.sendmsg(wire.fd, message, NO_SIGNAL | DONT_WAIT) catch { e =>
-            fail io_error("Wayland descriptor send failed", e)
+        loop {
+            let count = Native.sendmsg(wire.fd, message, NO_SIGNAL | DONT_WAIT) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    fail io_error("Wayland descriptor send failed", std.os.Errno { code })
+                },
+            }
+            if count == 0 { fail WindowError { reason: "Wayland socket closed" } }
+            sent = count.to_u64()
+            break
         }
-        if count == 0 { fail WindowError { reason: "Wayland socket closed" } }
-        sent = count.to_u64()
     }
     while sent < size {
         let count = Native.send(wire.fd, packet.view_range(sent, size), size - sent, NO_SIGNAL | DONT_WAIT) catch {
@@ -227,6 +249,9 @@ priv fn read_string(event: WireEvent, i: u64) -> str fails { WindowError } {
 priv fn handle_display(mut wire: Wire, event: WireEvent) fails { WindowError } {
     if event.opcode == 1 {
         let id = arg(event, 0)?
+        if wire.retired.remove(id).is_none() {
+            fail WindowError { reason: "Wayland delete_id does not name a retired object" }
+        }
         wire.released_ids.push(id)
     } else if event.opcode == 0 {
         let message = read_string(event, 2)?

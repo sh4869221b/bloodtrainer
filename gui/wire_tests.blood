@@ -34,3 +34,92 @@ test "Wayland strings preserve UTF-8 and reject invalid framing" {
     wire.pending.push_u32_le(6 << 16)
     assert (try take_frame(mut wire)) is .Err(_)
 }
+
+test "Wayland IDs are not reused until delete_id and an active or twice-deleted ID is rejected" {
+    let wire = Wire { fd: -1, scratch: 0 }
+    let first = object_id(mut wire)?
+    let second = object_id(mut wire)?
+    let deleted = WireEvent { object: 1, opcode: 1, data: [byte for byte in words([first]).view_of()] }
+    assert (try handle_display(mut wire, deleted)) is .Err(_)
+    retire_id(mut wire, first, false)
+    assert object_id(mut wire)? != first
+    handle_display(mut wire, deleted)?
+    assert (try handle_display(mut wire, deleted)) is .Err(_)
+    assert object_id(mut wire)? == first
+    assert object_id(mut wire)? != second
+}
+
+test "losing a keymap cancels focus without disconnecting the seat" {
+    provide { Native, std.os.Libc } {
+        let descriptor = Native.memfd(c"empty-keymap", 1)?
+        let w = Window { wire: Wire { fd: -1, scratch: 0, descriptors: [descriptor] } }
+        defer close(move w)
+        let empty = WireEvent { object: 3, opcode: 0, data: Vec.filled<u8>(8, 0) }
+        assert keyboard_event(mut w, empty)? is .Some(.FocusLost)
+        assert w.xkb == 0 && w.wire.descriptors.is_empty()
+        assert (try std.os.Libc.fcntl(descriptor, 1, 0)) is .Err(_)
+    }
+}
+
+test "Wayland drops retired keymap rights and closes pending rights on disconnect" {
+    provide { Native, std.Unsafe, std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        let sender = Wire { fd: std.os.into_raw(move a), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) }
+        defer close_wire(sender)
+        assert sender.scratch != 0
+        let receiver = Wire { fd: std.os.into_raw(move b), scratch: Native.malloc(DATA_OFFSET + IO_BYTES) }
+        let closed = false
+        defer if !closed { close_wire(receiver) }
+        assert receiver.scratch != 0
+        let original = Native.memfd(c"wayland-test", 1)?
+        defer close_fd(original)
+        let old_keyboard = object_id(mut receiver)?
+        retire_id(mut receiver, old_keyboard, true)
+        let new_keyboard = object_id(mut receiver)?
+        wire_send(sender, old_keyboard, 0, words([1, 1]), .Some(original))?
+        wire_send(sender, new_keyboard, 0, words([1, 2]), .Some(original))?
+        let old = next_event(mut receiver, 1000)? ?? fail WindowError { reason: "missing keymap" }
+        let fd = receiver.descriptors[0]
+        assert old.object == old_keyboard
+        assert (std.os.Libc.fcntl(fd, 1, 0)? & 1) != 0
+        assert discard_retired(mut receiver, old)?
+        assert (try std.os.Libc.fcntl(fd, 1, 0)) is .Err(_)
+        let fresh = next_event(mut receiver, 1000)? ?? fail WindowError { reason: "missing replacement keymap" }
+        assert fresh.object == new_keyboard
+        assert !discard_retired(mut receiver, fresh)?
+        let pending = receiver.descriptors[0]
+        assert (std.os.Libc.fcntl(pending, 1, 0)? & 1) != 0
+        let conn = receiver.fd
+        close_wire(receiver)
+        closed = true
+        assert (try std.os.Libc.fcntl(pending, 1, 0)) is .Err(_)
+        assert (try std.os.Libc.fcntl(conn, 1, 0)) is .Err(_)
+    }
+}
+
+priv fn advertised(id: u32, name: str, version: u32) -> WireEvent {
+    let body = words([id])
+    append_string(mut body, name)
+    body.push_u32_le(version)
+    WireEvent { object: 4, opcode: 0, data: [byte for byte in body.view_of()] }
+}
+
+priv fn removed(id: u32) -> WireEvent {
+    WireEvent { object: 4, opcode: 1, data: [byte for byte in words([id]).view_of()] }
+}
+
+test "Wayland can distinguish global versions, multiple instances and removal of a required global" {
+    let globals = Globals {}
+    update_registry(mut globals, advertised(11, "wl_seat", 3))?
+    update_registry(mut globals, advertised(12, "wl_seat", 5))?
+    assert find_global(globals, "wl_seat", 5) == .Some(12)
+    assert find_global(globals, "wl_seat", 6).is_none()
+    update_registry(mut globals, advertised(13, "zwlr_layer_shell_v1", 3))?
+    update_registry(mut globals, advertised(14, "zwlr_layer_shell_v1", 4))?
+    assert find_global(globals, "zwlr_layer_shell_v1", 4) == .Some(14)
+    update_registry(mut globals, removed(14))?
+    assert find_global(globals, "zwlr_layer_shell_v1", 4).is_none()
+    globals.required.push(12)
+    update_registry(mut globals, removed(11))?
+    assert (try update_registry(mut globals, removed(12))) is .Err(_)
+}

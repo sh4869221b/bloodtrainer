@@ -1,0 +1,69 @@
+namespace gui
+
+@derive(Copy, Eq)
+priv struct LayoutStamp {
+    revision: u64,
+    epoch: u64,
+}
+
+priv fn record_layout(mut w: Window, revision: Option<u64>) -> Option<LayoutStamp> {
+    if revision.is_none() {
+        w.submitted_layout = .None
+        w.presented_layout = .None
+        return .None
+    }
+    let current = revision ?? return .None
+    if w.submitted_layout is .Some(submitted) && submitted.revision == current {
+        return .Some(submitted)
+    }
+    let stamp = LayoutStamp { revision: current, epoch: w.next_layout_epoch }
+    w.next_layout_epoch += 1
+    w.submitted_layout = .Some(stamp)
+    w.presented_layout = .None
+    .Some(stamp)
+}
+
+priv fn request_layout_feedback(mut w: Window, revision: Option<u64>)
+    needs { Native, std.Unsafe } fails { WindowError } {
+    let stamp = record_layout(mut w, revision) ?? return
+    if w.presentation == 0 || w.presented_layout == .Some(stamp) { return }
+    let id = object_id(mut w.wire)?
+    // Applies only to the next commit on this surface.
+    request(w.wire, w.presentation, 1, [w.surface, id])?
+    w.feedbacks.insert(id, stamp)
+}
+
+priv fn layout_feedback(mut w: Window, event: WireEvent) -> Option<Event> fails { WindowError } {
+    if event.opcode == 0 { return .None } // sync_output
+    if event.opcode != 1 && event.opcode != 2 {
+        fail WindowError { reason: "Invalid presentation feedback event" }
+    }
+    let stamp = w.feedbacks.remove(event.object) ?? return .None
+    // Both presented and discarded destroy the feedback object on the server.
+    retire_id(mut w.wire, event.object, false)
+    if w.submitted_layout != .Some(stamp) { return .None }
+    if event.opcode == 1 {
+        if event.data.len() != 28 || arg(event, 2)? >= 1000000000 {
+            fail WindowError { reason: "Invalid presentation timestamp" }
+        }
+        w.presented_layout = .Some(stamp)
+        return .None
+    }
+    if w.presented_layout == .Some(stamp) { return .None }
+    for pending in w.feedbacks.values_view() {
+        if pending == stamp { return .None }
+    }
+    // The current placement has no outstanding feedback and must be redrawn.
+    .Some(.LayoutDiscarded { revision: stamp.revision })
+}
+
+/// A placement is interactive only after its corresponding commit has been
+/// presented. If the protocol is unavailable, a committed drawing may open a
+/// separate confirmation via Input instead.
+pub fn Window.layout_visibility(w: Window, revision: u64) -> LayoutVisibility {
+    if !w.configured || w.remap != 0 { return .Pending }
+    let submitted = w.submitted_layout ?? return .Pending
+    if submitted.revision != revision { return .Pending }
+    if w.presentation == 0 { return .Drawn }
+    if w.presented_layout == .Some(submitted) { .Presented } else { .Pending }
+}

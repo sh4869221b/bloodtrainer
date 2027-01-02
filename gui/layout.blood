@@ -1,0 +1,214 @@
+namespace gui
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn Rect.contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+pub fn Rect.intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let width = std.num.min(a.x + a.width, b.x + b.width) - x
+    let height = std.num.min(a.y + a.height, b.y + b.height) - y
+    if width <= 0.0 || height <= 0.0 { return .None }
+    .Some(Rect { x, y, width, height })
+}
+
+priv fn same_rect(a: Rect, b: Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+}
+
+@derive(Copy, Eq)
+pub enum Role {
+    Select,
+    Action,
+    Urgent,
+}
+
+pub struct Widget {
+    pub id: u64,
+    pub bounds: Rect,
+    pub clip: Rect,
+    pub role: Role,
+    pub enabled: bool = true,
+    pub focusable: bool = true,
+}
+
+pub struct Layout {
+    // Drawing and focus order are back to front.
+    pub widgets: Vec<Widget> = [],
+}
+
+pub fn Layout.widget(layout: Layout, id: u64) -> Option<Widget> {
+    for widget in layout.widgets {
+        if widget.id == id { return .Some(widget.clone()) }
+    }
+    .None
+}
+
+pub fn Layout.hit(layout: Layout, x: f64, y: f64) -> Option<Widget> {
+    let index = layout.widgets.len()
+    while index != 0 {
+        index -= 1
+        let widget = layout.widgets[index]
+        if widget.bounds.contains(x, y) && widget.clip.contains(x, y) {
+            // A disabled foreground widget still prevents clicks through it.
+            return if widget.enabled { .Some(widget.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn can_focus(w: Widget) -> bool {
+    w.enabled && w.focusable && w.bounds.intersection(w.clip).is_some()
+}
+
+priv fn same_widget(a: Widget, b: Widget) -> bool {
+    a.id == b.id && a.role == b.role && a.enabled == b.enabled && a.focusable == b.focusable &&
+        same_rect(a.bounds, b.bounds) && same_rect(a.clip, b.clip)
+}
+
+priv fn same_layout(a: Layout, b: Layout) -> bool {
+    if a.widgets.len() != b.widgets.len() { return false }
+    for i in 0..a.widgets.len() {
+        if !same_widget(a.widgets[i], b.widgets[i]) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum LayoutVisibility {
+    Pending,
+    Drawn,
+    Presented,
+}
+
+@derive(Copy, Eq)
+pub enum Click {
+    Select(u64),
+    Activate(u64),
+    Confirm(u64),
+}
+
+pub struct Input {
+    priv layout: Layout = Layout {},
+    priv generation: u64 = 0,
+    priv selected: Option<u64> = .None,
+    priv pressed: Option<u64> = .None,
+    priv confirmation: Option<u64> = .None,
+    priv drawn_confirmation: bool = false,
+}
+
+pub fn input() -> Input { Input {} }
+
+pub fn Input.revision(input: Input) -> u64 { input.generation }
+
+pub fn Input.focused(input: Input) -> Option<u64> { input.selected }
+
+pub fn Input.widget(input: Input, id: u64) -> Option<Widget> { input.layout.widget(id) }
+
+pub fn Input.update(mut input: Input, layout: Layout) -> bool {
+    input.update_actions(layout, false)
+}
+
+pub fn Input.update_actions(mut input: Input, layout: Layout, changed: bool) -> bool {
+    if !changed && same_layout(input.layout, layout) { return false }
+    // The urgent controls are fixed outside the changing list. Keep their
+    // press if the same enabled control occupies the same rectangle.
+    let urgent: Option<u64> = if input.pressed is .Some(id) &&
+        input.layout.widget(id) is .Some(old) && old.role == .Urgent &&
+        layout.widget(id) is .Some(current) && same_widget(old, current) {
+        .Some(id)
+    } else { .None }
+    input.cancel()
+    input.pressed = urgent
+    input.generation += 1
+    if input.selected is .Some(id) {
+        let keep = layout.widget(id) is .Some(widget) && can_focus(widget)
+        if !keep { input.selected = .None }
+    }
+    input.layout = layout.clone()
+    true
+}
+
+pub fn Input.focus(mut input: Input, id: u64) -> bool {
+    let widget = input.layout.widget(id) ?? return false
+    if !can_focus(widget) { return false }
+    if input.selected != .Some(id) { input.cancel() }
+    input.selected = .Some(id)
+    true
+}
+
+pub fn Input.move_focus(mut input: Input, forward: bool) -> Option<u64> {
+    let candidates: Vec<u64> = [widget.id for widget in input.layout.widgets if can_focus(widget)]
+    if candidates.is_empty() { return .None }
+    let index = for i in 0..candidates.len() {
+        if input.selected == .Some(candidates[i]) {
+            break if forward { (i + 1) % candidates.len() }
+                else { (i + candidates.len() - 1) % candidates.len() }
+        }
+    } else { if forward { 0u64 } else { candidates.len() - 1 } }
+    let id = candidates[index]
+    let _ = input.focus(id)
+    .Some(id)
+}
+
+pub fn Input.cancel(mut input: Input) {
+    input.pressed = .None
+    input.confirmation = .None
+    input.drawn_confirmation = false
+}
+
+pub fn Input.pointer_leave(mut input: Input) {
+    input.pressed = .None
+}
+
+priv fn clickable(widget: Widget, visibility: LayoutVisibility) -> bool {
+    widget.role == .Urgent || visibility != .Pending
+}
+
+pub fn Input.press(mut input: Input, x: f64, y: f64, visibility: LayoutVisibility) {
+    input.pressed = .None
+    let widget = input.layout.hit(x, y) ?? return
+    if clickable(widget, visibility) { input.pressed = .Some(widget.id) }
+}
+
+pub fn Input.release(mut input: Input, x: f64, y: f64, visibility: LayoutVisibility) -> Option<Click> {
+    let pressed = input.pressed
+    input.pressed = .None
+    let widget = input.layout.hit(x, y) ?? return .None
+    if pressed != .Some(widget.id) || !clickable(widget, visibility) { return .None }
+    input.cancel()
+    if can_focus(widget) { input.selected = .Some(widget.id) }
+    match widget.role {
+        .Urgent => .Some(.Activate(widget.id)),
+        .Select => .Some(.Select(widget.id)),
+        .Action => {
+            if visibility == .Presented { return .Some(.Activate(widget.id)) }
+            // Without presentation feedback, the user must confirm a fixed
+            // target by a separate action after its confirmation is drawn.
+            input.confirmation = .Some(widget.id)
+            .Some(.Confirm(widget.id))
+        },
+    }
+}
+
+/// Call only after drawing a pending confirmation with its target and action.
+pub fn Input.confirmation_drawn(mut input: Input) {
+    if input.confirmation.is_some() { input.drawn_confirmation = true }
+}
+
+/// Call for the dedicated confirmation action, separately from the click.
+pub fn Input.confirm(mut input: Input) -> Option<u64> {
+    if !input.drawn_confirmation || input.pressed.is_some() { return .None }
+    let id = input.confirmation
+    input.cancel()
+    id
+}
