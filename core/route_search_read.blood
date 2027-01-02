@@ -109,12 +109,16 @@ pub fn ProposalCheck.record_reading(mut check: ProposalCheck, scene: ProposalSce
     if scene == .Reuse && actual == .Match && !check.scene_addresses.contains(sample.address) {
         fail InvalidNumber { message: "対象A・Bで使われた位置の再利用をまだ観測していません" }
     }
-    if !record_scene(mut check, scene, actual, reading.identity.value, restarted) {
+    // Pending means there was no live watch on this fresh game. A supplied
+    // watch must match, even when a different route also returned an integer.
+    let identity = if reading.identity.comparison is .Match | .Pending { reading.identity.value }
+        else { Observation.Missing }
+    if !record_scene(mut check, scene, actual, identity, restarted) {
         fail InvalidNumber { message: "ゲームの再起動と照合の順序を確認してください" }
     }
     if actual != .Match { return }
     if !sample.writable { check.read_only = true }
-    if check.proposal.identity.is_some() && !(reading.identity.value is .Ok(_)) { flag_identity(mut check, .Missing) }
+    if check.proposal.identity.is_some() && !(identity is .Ok(_)) { flag_identity(mut check, .Missing) }
     if scene is .A | .B | .ReturnA {
         if !check.scene_addresses.contains(sample.address) { check.scene_addresses.push(sample.address) }
     }

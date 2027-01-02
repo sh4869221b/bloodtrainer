@@ -102,6 +102,29 @@ test "an ambiguous or lost location cannot be exported even as a display" {
     }
 }
 
+test "an integer from a conflicting or unavailable identity watch cannot qualify a writable route" {
+    for comparison in [ProposalMatch.Mismatch, .Missing, .Ambiguous] {
+        let check = proposal_check(cargo_proposal("/pier"))
+        check.proposal.bounds = .Some(Limits { min: integer_value(.U64, "0")?, max: integer_value(.U64, "100")? })
+        let sample = RouteReading {
+            value: RouteSample { value: .Ok(integer_value(.U64, "5")?), address: 0x3000, comparison: .Match, writable: true },
+            identity: RouteSample { value: courier(1), address: 0x1010, comparison: .Match },
+        }
+        for scene in [ProposalScene.Initial, .Load, .Restart, .A] {
+            check.record_reading(scene, sample, .Match, scene == .Restart)?
+        }
+        sample.identity.comparison = comparison
+        sample.identity.value = courier(2)
+        check.record_reading(.B, sample, .Match, true)?
+        sample.identity.comparison = .Pending
+        sample.identity.value = courier(3)
+        check.record_reading(.ReturnA, sample, .Match, true)?
+        sample.identity.value = courier(4)
+        check.record_reading(.Reuse, sample, .Match, true)?
+        assert check.second_id.is_none() && check.verdict() == .Display
+    }
+}
+
 test "project proposals reopen as read-only relative routes with exact authored bounds and no session evidence" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("bloodtrainer-proposals")?
