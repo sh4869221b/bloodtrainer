@@ -105,6 +105,7 @@ priv fn update_engine(mut view: Desktop, engine: Engine, definition: Option<core
                 let work_id = report.work.id
                 let effect = report.result.effect
                 let done = view.session.finished_change(engine.gate, def.features, move report, now)
+                if !editor_still_valid(view) { clear_input(mut view) }
                 history_completed(mut view.history, view.data_home, work_id, effect, done)
                 if done != .Obsolete && !view.paused {
                     if failure is .Some(reason) { halt(mut view, engine.gate, now, reason) }

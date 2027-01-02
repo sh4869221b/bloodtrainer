@@ -215,7 +215,10 @@ priv fn click_control(mut view: Desktop, gate: core.TransferGate, def: core.Defi
     let part = part_type(id)
     if index >= view.session.items.len() || index != active_row(view, panel) { return }
     let row = view.session.items[index]
-    if !valid_press(press, row) { clear_input(mut view); return }
+    if !valid_press(press, row) || (part == PART_CONFIRM && !editor_still_valid(view)) {
+        clear_input(mut view)
+        return
+    }
     let control = def.features[index].control
     view.redraw = true
     let action: Option<core.Action> = .None

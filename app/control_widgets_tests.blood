@@ -109,6 +109,28 @@ test "a slider candidate is local until confirmation and list choices cannot app
     assert view.session.requested(1) is .Some(value) && value.bits == 30
 }
 
+test "a choice drafted before a target replacement cannot be applied by a fresh click" {
+    let def = control_example()
+    def.features[0].control = .Select([
+        core.Choice { name: "A", value: core.Scalar { kind: .I32, bits: 30 } },
+        core.Choice { name: "B", value: core.Scalar { kind: .I32, bits: 40 } },
+    ])
+    let gate = core.transfer_gate()
+    let view = Desktop { session: core.history_test_session(def.features) }
+    view.session.items[0].reading = .Some(core.control_test_reading(25, 1))
+    control_key(mut view, gate, def, false, 0xff53, false, 1)
+    assert view.editor.choice == .Some(0)
+    update_layout(mut view, 840.0, 580.0, .Some(def.clone()))
+    let bounds = view.pointer.widget(part_id(0, PART_CONFIRM)).get()?.bounds
+    view.session.items[0].reading = .Some(core.control_test_reading(25, 2))
+    view.session.items[0].access = .Unverified
+    for pressed in [true, false] {
+        let event = gui.Event.Button { x: bounds.x+5.0, y: bounds.y+5.0, button: 0x110, pressed }
+        button_input(mut view, gate, event, .Presented, 2, .Some(def.clone()))
+    }
+    assert !view.editor.expanded && view.session.requested(0).is_none()
+}
+
 test "a pointer confirmation belongs to the displayed target and a separate drawn confirmation" {
     let def = control_example()
     let gate = core.transfer_gate()
